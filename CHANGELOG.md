@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.9] — 2026-12-28 (Zero-Rate-Limit Pure Domestic CDN Auto-Update Channel)
+
+### Added
+- **Pure-CDN Domestic Update Discovery (`src/updater.rs`, `scripts/publish-gitcode.ps1`)**:
+  - Added zero-rate-limit static manifest discovery via `https://gitcode.com/honix/wispseek/releases/download/latest/latest.json` (`file-cdn.gitcode.com`), completely bypassing anonymous `api.gitcode.com` HTTP 429 rate limits on shared corporate/office NAT IPs while continuing to enforce strict SemVer tag validation and mandatory offline Ed25519 signature verification against `SHA256SUMS.txt.sig`.
+- **Cross-Source Domestic CDN Binary Acceleration (`src/updater.rs`)**:
+  - Even when a release tag is discovered via GitHub in `Auto` mode, WispSeek probes for the matching Ed25519-signed package on GitCode CDN and accelerates the multi-MB download through `file-cdn.gitcode.com` automatically.
+
+---
+
 ## [0.3.8] — 2026-12-28 (Real-User Pilot Polish: GBK ZIP Filenames, Full-Name Tooltips, Middle Ellipsis & Time-Aware Multi-Version Ranking)
 
 ### Added

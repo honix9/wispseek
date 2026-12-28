@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: WispSeek.WispSeek
-PackageVersion: 0.3.8
+PackageVersion: 0.3.9
 PackageLocale: en-US
 Publisher: WispSeek Open Source
 PublisherUrl: https://github.com/honix9/wispseek
@@ -23,8 +23,8 @@ Installers:
   - Architecture: x64
     InstallerType: inno
     Scope: user
-    InstallerUrl: https://github.com/honix9/wispseek/releases/download/v0.3.8/WispSeek-Setup-0.3.8-x64-Full.exe
-    InstallerSha256: 5D9DC9F021C15E9BADCB29A7A81C702291B0B8EFCFC19423B33655A6757C709A
+    InstallerUrl: https://github.com/honix9/wispseek/releases/download/v0.3.9/WispSeek-Setup-0.3.9-x64-Full.exe
+    InstallerSha256: EB4B8DD2731F47199E1D1AA87BD5192DE815333DE830BAB2339F680F89D7EE49
     InstallerSwitches:
       Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
       SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
