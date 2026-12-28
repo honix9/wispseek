@@ -632,3 +632,174 @@ fn golden_03_rename_move_and_delete_convergence() {
     drop(store);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Writes a minimal valid stored (method 0) ZIP archive whose entry filename uses raw GBK bytes
+/// with UTF-8 general-purpose bit 11 CLEARED (`flags = 0x0000`), matching Chinese Windows Explorer /
+/// WinRAR / 360Zip archives that previously displayed CP437 box-drawing mojibake (`╕╜╝■4ú║...`).
+fn write_raw_gbk_zip(path: &Path, raw_name_bytes: &[u8], body: &[u8]) {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    let crc = crc32(body);
+    let name_len = raw_name_bytes.len() as u16;
+    let data_len = body.len() as u32;
+    let mut buf: Vec<u8> = Vec::new();
+
+    // Local File Header (UTF-8 flag bit 11 = 0)
+    buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    buf.extend_from_slice(&0u16.to_le_bytes()); // flags = 0 (non-UTF8 GBK!)
+    buf.extend_from_slice(&0u16.to_le_bytes()); // method = store
+    buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    buf.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.extend_from_slice(&name_len.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    buf.extend_from_slice(raw_name_bytes);
+    buf.extend_from_slice(body);
+
+    // Central Directory Header
+    let cd_offset = buf.len() as u32;
+    buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes()); // version made by
+    buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    buf.extend_from_slice(&0u16.to_le_bytes()); // flags = 0 (non-UTF8 GBK!)
+    buf.extend_from_slice(&0u16.to_le_bytes()); // method = store
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.extend_from_slice(&name_len.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // extra
+    buf.extend_from_slice(&0u16.to_le_bytes()); // comment
+    buf.extend_from_slice(&0u16.to_le_bytes()); // disk start
+    buf.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+    buf.extend_from_slice(&0u32.to_le_bytes()); // external attr
+    buf.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    buf.extend_from_slice(raw_name_bytes);
+    let cd_size = (buf.len() as u32) - cd_offset;
+
+    // End of Central Directory Record
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    fs::write(path, &buf).expect("write raw gbk zip");
+}
+
+#[test]
+fn golden_04_gbk_zip_chinese_filenames_and_legacy_auto_heal() {
+    // Unit-check the exact CP437-vs-GB18030 mojibake bytes reported by real users:
+    // GBK `附件4：` = [0xB8, 0xBD, 0xBC, 0xFE, 0x34, 0xA3, 0xBA] (decoded as `╕╜╝■4ú║` in CP437).
+    assert_eq!(
+        wispseek::subproc::decode_archive_entry_name(
+            b"\xB8\xBD\xBC\xFE4\xA3\xBA\xB9\xD8\xD3\xDA.txt",
+            "╕╜╝■4ú║╣╪╙┌.txt"
+        ),
+        "附件4：关于.txt"
+    );
+    // Genuine Western CP437 bytes invalid in GB18030 preserve fallback cleanly.
+    assert_eq!(
+        wispseek::subproc::decode_archive_entry_name(b"caf\x82.txt", "café.txt"),
+        "café.txt"
+    );
+
+    let root = unique_temp_dir("gbk-zip");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir corpus");
+    let db_path = root.join("golden.db");
+
+    // Encode `附件4：案件审理工作规范.txt` as raw GBK bytes with UTF-8 flag bit 11 cleared.
+    let (gbk_name, _, had_err) = encoding_rs::GB18030.encode("附件4：案件审理工作规范.txt");
+    assert!(!had_err);
+    let zip_path = corpus.join("制度通知+附件.zip");
+    write_raw_gbk_zip(
+        &zip_path,
+        &gbk_name,
+        "第五章 案件审理与归档\n第二十条 凡经立案审查调查需要追究党纪政纪责任的案件，都要进行案件审理。\n".as_bytes(),
+    );
+
+    let mut store = open_golden_store(&db_path, &corpus);
+    let s1 = store.scan_with_control(false, None, None).expect("scan 1");
+    assert_eq!(s1.indexed, 1);
+
+    let hits = store
+        .search_filtered("案件审理", 20, 0, &SearchFilter::default())
+        .expect("search");
+    let inner_hit = hits
+        .hits
+        .iter()
+        .find(|h| h.path.contains("!/"))
+        .expect("expected virtual inner archive hit");
+    assert!(
+        inner_hit.path.ends_with("!/附件4：案件审理工作规范.txt"),
+        "expected clean Chinese archive entry path, got: {}",
+        inner_hit.path
+    );
+    assert!(
+        !inner_hit.path.contains('╕'),
+        "CP437 mojibake must not appear: {}",
+        inner_hit.path
+    );
+
+    // Preview read on the decoded virtual path must return the clean body text.
+    let preview = store
+        .read_file_text_by_path(&inner_hit.path, 16 * 1024)
+        .expect("preview inner zip entry");
+    assert!(preview.contains("案件审理与归档"), "preview={preview}");
+
+    // Simulate a legacy DB indexed BEFORE this fix (garbled CP437 child path, unchanged zip mtime/size),
+    // and verify incremental scan auto-heals ONLY that archive without touching the zip file!
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        let garbled = format!("{}!/╕╜╝■4ú║案件.txt", zip_path.to_string_lossy());
+        conn.execute(
+            "UPDATE files SET path = ?1 WHERE path LIKE '%!/%'",
+            [&garbled],
+        )
+        .expect("inject legacy garbled path");
+    }
+
+    let mut store2 = open_golden_store(&db_path, &corpus);
+    let s2 = store2
+        .scan_with_control(false, None, None)
+        .expect("auto-heal scan");
+    assert_eq!(
+        s2.updated, 1,
+        "archive with legacy CP437 child row should auto-heal on incremental scan"
+    );
+
+    let tracked = store2.list_tracked_files().expect("tracked");
+    assert!(
+        tracked.iter().all(|(p, _)| !p.contains('╕')),
+        "all garbled CP437 rows must be gone after auto-heal: {tracked:?}"
+    );
+    assert!(
+        tracked
+            .iter()
+            .any(|(p, _)| p.ends_with("!/附件4：案件审理工作规范.txt")),
+        "clean Chinese child row must exist after auto-heal: {tracked:?}"
+    );
+
+    println!("GOLDEN_BASELINE_04_PASS: gbk_zip_decoded=ok preview=ok legacy_auto_heal=ok");
+    drop(store2);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1526,6 +1526,24 @@ impl Store {
         };
 
         let existing = self.load_existing_files()?;
+        // Auto-heal legacy `.zip`/`.tar` archives whose already-indexed child paths contain
+        // DOS CP437 box-drawing mojibake (e.g. GBK `附件` decoded as `╕╜╝■`) or replacement chars,
+        // re-extracting ONLY those affected archives on the next incremental scan without forcing
+        // a full rebuild of unaffected files.
+        let archives_with_garbled_names: HashSet<&str> = existing
+            .keys()
+            .filter_map(|p| {
+                let (arc, inner) = p.split_once("!/")?;
+                if inner
+                    .chars()
+                    .any(|c| matches!(c as u32, 0x2500..=0x259F | 0xFFFD))
+                {
+                    Some(arc)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut alive: HashSet<String> = HashSet::with_capacity(scan_out.files.len());
         let mut name_only_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
         let mut fast_text_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
@@ -1563,6 +1581,9 @@ impl Store {
                     if cur_hash != prev.fast_hash {
                         unchanged = false;
                     }
+                }
+                if unchanged && archives_with_garbled_names.contains(path_str.as_str()) {
+                    unchanged = false;
                 }
                 if unchanged {
                     continue;
@@ -3178,11 +3199,15 @@ impl Store {
                     };
 
                 if !archive_entries.is_empty() {
-                    let like_pattern = format!("{}!/%", item.path_str);
+                    let escaped_prefix = format!("{}!/", item.path_str)
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_");
+                    let like_pattern = format!("{escaped_prefix}%");
                     let mut old_ids = Vec::new();
                     {
                         let mut stmt_find = tx
-                            .prepare_cached("SELECT id FROM files WHERE path LIKE ?1")
+                            .prepare_cached("SELECT id FROM files WHERE path LIKE ?1 ESCAPE '\\'")
                             .map_err(|err| {
                                 AppError::with_source(
                                     ErrorKind::Internal,

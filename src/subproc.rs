@@ -1513,7 +1513,16 @@ fn extract_chm(path: &Path, max_bytes: usize) -> ExtractResponse {
             .output()
         {
             if list_out.status.success() {
-                let listing = String::from_utf8_lossy(&list_out.stdout);
+                let listing = if let Ok(utf8) = std::str::from_utf8(&list_out.stdout) {
+                    std::borrow::Cow::Borrowed(utf8)
+                } else {
+                    let (gb, _, had_errors) = encoding_rs::GB18030.decode(&list_out.stdout);
+                    if !had_errors {
+                        gb
+                    } else {
+                        String::from_utf8_lossy(&list_out.stdout)
+                    }
+                };
                 let mut html_entries = Vec::new();
                 for line in listing.lines() {
                     if let Some(p) = line.strip_prefix("Path = ") {
@@ -2288,7 +2297,16 @@ fn extract_rar_via_plugin(path: &Path, max_bytes: usize) -> ExtractResponse {
         return err_response("parse", "external rar plugin failed to list archive");
     }
 
-    let listing = String::from_utf8_lossy(&list_out.stdout);
+    let listing = if let Ok(utf8) = std::str::from_utf8(&list_out.stdout) {
+        std::borrow::Cow::Borrowed(utf8)
+    } else {
+        let (gb, _, had_errors) = encoding_rs::GB18030.decode(&list_out.stdout);
+        if !had_errors {
+            gb
+        } else {
+            String::from_utf8_lossy(&list_out.stdout)
+        }
+    };
     let mut inner_names: Vec<String> = Vec::new();
     if is_7z {
         for line in listing.lines() {
@@ -2357,6 +2375,25 @@ fn extract_rar_via_plugin(path: &Path, max_bytes: usize) -> ExtractResponse {
     }
 }
 
+/// Decodes raw archive entry path bytes (ZIP/TAR) safely across UTF-8 and Chinese Windows GBK/GB18030.
+///
+/// Many Windows packers (Explorer, WinRAR, 360Zip) write Chinese ZIP entry names in GBK/GB18030
+/// without setting ZIP UTF-8 general-purpose bit 11, causing `zip::ZipFile::name()` to decode the
+/// raw bytes as DOS CP437 box-drawing characters (e.g. `附件4：` -> `╕╜╝■4ú║`).
+pub fn decode_archive_entry_name(raw_bytes: &[u8], fallback_name: &str) -> String {
+    let decoded = if let Ok(utf8) = std::str::from_utf8(raw_bytes) {
+        utf8.to_string()
+    } else {
+        let (gb, _, had_errors) = encoding_rs::GB18030.decode(raw_bytes);
+        if !had_errors {
+            gb.into_owned()
+        } else {
+            fallback_name.to_string()
+        }
+    };
+    decoded.replace('\\', "/")
+}
+
 /// Extracts inner text and nested OOXML/OFD/ODF documents from a `.zip` archive with zip-bomb protection.
 pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
     let file = match File::open(path) {
@@ -2380,7 +2417,7 @@ pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
         if entry.is_dir() {
             continue;
         }
-        let inner_name = entry.name().to_string();
+        let inner_name = decode_archive_entry_name(entry.name_raw(), entry.name());
         if is_zip_bomb(entry.size(), entry.compressed_size(), max_bytes) {
             return err_response(
                 "unsupported",
@@ -2566,10 +2603,9 @@ fn extract_tar_archive(path: &Path, gzipped: bool, max_bytes: usize) -> ExtractR
                 "tar archive rejected: uncompressed size exceeds safety cap",
             );
         }
-        let Ok(inner_path) = entry.path() else {
-            continue;
-        };
-        let inner_name = inner_path.to_string_lossy().into_owned();
+        let raw_path = entry.path_bytes();
+        let fallback = String::from_utf8_lossy(&raw_path).into_owned();
+        let inner_name = decode_archive_entry_name(&raw_path, &fallback);
         if !is_text_like(Path::new(&inner_name)) {
             continue;
         }
