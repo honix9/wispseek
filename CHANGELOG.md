@@ -5,6 +5,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.8] — 2026-12-28 (Real-User Pilot Polish: GBK ZIP Filenames, Full-Name Tooltips, Middle Ellipsis & Time-Aware Multi-Version Ranking)
+
+### Added
+- **Time-Aware Multi-Version Ranking, Persisted Sort & `最新` Badge (`src/index.rs`, `main.rs`, `tests/golden_baseline.rs`)**:
+  - Upgraded default `综合排序` (`SortOrder::Relevance`) to smooth time-decayed BM25 (90-day half-window, up to 1.35× recency boost + `f.mtime DESC` tie-breaker) so the latest revision of a repeatedly edited document ranks first while high-relevance older documents still beat low-relevance today noise.
+  - Persisted user sort selection (`ui.sort_by`) in SQLite so switching to strict `最新修改优先` stays across restarts.
+  - Automatically tags the newest revision inside multi-version document families (via `diff::normalize_version_stem`) with a subtle green **`最新`** (`NEW`) badge on result cards, alongside friendly relative timestamps (`今天 HH:MM`, `昨天 HH:MM`, `N 天前`).
+- **Native Full-Filename Hover Tooltips & Finder-Style Middle Ellipsis (`main.rs`)**:
+  - Added native Win32 multi-line hover tooltips (`tooltips_class32`) on both the left result list and the right preview title/path header displaying the complete untruncated filename, full path (including archive inner paths), size, and timestamp.
+  - Switched overflowing filenames in both left cards and right preview title to pixel-measured middle ellipsis (`丹东港口集团…（纪委书记-钟声）.xlsx`) so shared-prefix office documents are immediately distinguishable even before hovering.
+
+### Fixed
+- **Chinese Windows GBK/GB18030 ZIP / TAR / RAR Entry Filenames + Legacy Auto-Heal (`src/subproc.rs`, `src/index.rs`, `tests/golden_baseline.rs`)**:
+  - Decodes raw ZIP (`entry.name_raw()`), TAR (`entry.path_bytes()`), and external 7z/UnRAR listing bytes as UTF-8 first with automatic `GB18030` fallback, eliminating CP437 box-drawing mojibake (`╕╜╝■4ú║...` → `附件4：...`).
+  - Automatically detects and re-extracts ONLY legacy archives containing garbled CP437/replacement child paths on the next incremental `更新索引` without rebuilding unaffected files.
+- **Excel Card Snippets & Preview Toolbar Sync (`main.rs`)**:
+  - Stripped ASCII table-border separator lines (`-----+-----`) from compact 2-line left-list card snippets so Excel hits display real matched cells while preserving aligned tables in the full-text preview.
+  - Re-runs preview toolbar layout whenever the match-counter button changes visibility to eliminate duplicate `1 / N` overlap artifacts.
+
+---
+
 ## [0.3.7] — 2026-12-26 (Code Identifier Recall, Watcher Pruning, Golden Baseline & Open-Source Benchmark)
 
 ### Added

@@ -19,7 +19,7 @@
   <a href="THIRD_PARTY.md">第三方许可</a>
 </p>
 
-> **当前版本（`v0.3.7`）**：纯本地 Windows 原生桌面全文检索工作台 + 离线 CLI/MCP。基于真无冗余内容表 FTS5（`content='', contentless_delete=1`）、常驻隔离子进程池（`--extract-worker-batch`）、四通道分级优先建库、非阻塞异步检索、跨格式文档一键对比、中文整词与代码标识符精准召回，以及 Ed25519 离线验签的国内镜像可选更新。
+> **当前版本（`v0.3.8`）**：纯本地 Windows 原生桌面全文检索工作台 + 离线 CLI/MCP。基于真无冗余内容表 FTS5（`content='', contentless_delete=1`）、常驻隔离子进程池（`--extract-worker-batch`）、四通道分级优先建库、非阻塞异步检索、跨格式文档一键对比、中文整词与多版本时效加权排序、压缩包 GBK 中文文件名解码，以及 Ed25519 离线验签的国内镜像可选更新。
 
 ---
 
@@ -54,7 +54,7 @@
 
 ---
 
-## 版本选择（Windows，`v0.3.7`）
+## 版本选择（Windows，`v0.3.8`）
 
 | 版本 | 安装包 | 便携 zip | 说明 |
 |---|---:|---:|---|
@@ -85,7 +85,7 @@
 
 1. **运行前先核对校验值**（对照 Release 中的 `SHA256SUMS.txt` 与 Ed25519 签名 `SHA256SUMS.txt.sig`）：
    ```powershell
-   Get-FileHash .\WispSeek-Setup-0.3.7-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.3.8-x64-Full.exe -Algorithm SHA256
    ```
 2. **确认哈希一致后放行**：在 SmartScreen 弹窗点击 **更多信息** → **仍要运行**。
 3. **更放心的方式**：随时从源码自行编译：`cargo build --release`。
