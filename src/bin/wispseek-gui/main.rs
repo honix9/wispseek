@@ -651,6 +651,7 @@ mod win_gui {
         search_focused: bool,
         hovered_ctrl: HWND,
         hovered_row: i32,
+        hovered_header_tip: bool,
         splitter_hovered: bool,
         splitter_pct: i32,
         dragging_splitter: bool,
@@ -712,6 +713,7 @@ mod win_gui {
         ctx_diff_suggested_path: Option<PathBuf>,
         hwnd_preview: HWND,
         hwnd_thumb: HWND,
+        hwnd_tooltip: HWND,
         // Typography scale
         font_body: HFONT,
         font_bold: HFONT,
@@ -742,6 +744,224 @@ mod win_gui {
     const SWP_NOMOVE_FLAG: u32 = 0x0002;
     const SWP_NOSIZE_FLAG: u32 = 0x0001;
     const SWP_NOZORDER_FLAG: u32 = 0x0004;
+
+    // Native Win32 tooltip constants & V2 ABI struct (compatible with comctl32 v5 & v6)
+    const ICC_BAR_CLASSES_FLAG: u32 = 0x0000_0004;
+    const WS_EX_TOPMOST_FLAG: u32 = 0x0000_0008;
+    const WS_POPUP_FLAG: u32 = 0x8000_0000;
+    const TTS_ALWAYSTIP_FLAG: u32 = 0x0001;
+    const TTS_NOPREFIX_FLAG: u32 = 0x0002;
+    const TTF_IDISHWND_FLAG: u32 = 0x0001;
+    const TTF_SUBCLASS_FLAG: u32 = 0x0010;
+    const TTDT_RESHOW_VAL: usize = 1;
+    const TTDT_AUTOPOP_VAL: usize = 2;
+    const TTDT_INITIAL_VAL: usize = 3;
+    const TTM_SETDELAYTIME_MSG: u32 = 0x0403;
+    const TTM_SETMAXTIPWIDTH_MSG: u32 = 0x0418;
+    const TTM_POP_MSG: u32 = 0x041C;
+    const TTM_ADDTOOLW_MSG: u32 = 0x0432;
+    const TTM_UPDATETIPTEXTW_MSG: u32 = 0x0439;
+
+    #[repr(C)]
+    struct ToolInfoW {
+        cb_size: u32,
+        u_flags: u32,
+        hwnd: HWND,
+        u_id: usize,
+        rect: RECT,
+        hinst: HMODULE,
+        lpsz_text: *mut u16,
+        lparam: LPARAM,
+    }
+
+    unsafe fn create_main_tooltip(
+        hwnd_owner: HWND,
+        hinstance: HMODULE,
+        dpi: i32,
+        hwnd_list: HWND,
+    ) -> HWND {
+        let tt = CreateWindowExW(
+            WS_EX_TOPMOST_FLAG,
+            to_wide("tooltips_class32").as_ptr(),
+            null(),
+            WS_POPUP_FLAG | TTS_NOPREFIX_FLAG | TTS_ALWAYSTIP_FLAG,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            hwnd_owner,
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if tt.is_null() {
+            return null_mut();
+        }
+        SendMessageW(tt, TTM_SETMAXTIPWIDTH_MSG, 0, dip(540, dpi) as isize);
+        SendMessageW(tt, TTM_SETDELAYTIME_MSG, TTDT_INITIAL_VAL, 320);
+        SendMessageW(tt, TTM_SETDELAYTIME_MSG, TTDT_RESHOW_VAL, 100);
+        SendMessageW(tt, TTM_SETDELAYTIME_MSG, TTDT_AUTOPOP_VAL, 16_000);
+
+        let mut empty = to_wide("");
+        for target in [hwnd_list, hwnd_owner] {
+            let mut ti = ToolInfoW {
+                cb_size: size_of::<ToolInfoW>() as u32,
+                u_flags: TTF_IDISHWND_FLAG | TTF_SUBCLASS_FLAG,
+                hwnd: hwnd_owner,
+                u_id: target as usize,
+                rect: zeroed(),
+                hinst: hinstance,
+                lpsz_text: empty.as_mut_ptr(),
+                lparam: 0,
+            };
+            SendMessageW(tt, TTM_ADDTOOLW_MSG, 0, &mut ti as *mut _ as isize);
+        }
+        tt
+    }
+
+    unsafe fn update_tool_tip(hwnd_tt: HWND, hwnd_owner: HWND, target: HWND, text: &str) {
+        if hwnd_tt.is_null() {
+            return;
+        }
+        let mut wide = to_wide(text);
+        let mut ti = ToolInfoW {
+            cb_size: size_of::<ToolInfoW>() as u32,
+            u_flags: TTF_IDISHWND_FLAG,
+            hwnd: hwnd_owner,
+            u_id: target as usize,
+            rect: zeroed(),
+            hinst: null_mut(),
+            lpsz_text: wide.as_mut_ptr(),
+            lparam: 0,
+        };
+        SendMessageW(hwnd_tt, TTM_POP_MSG, 0, 0);
+        SendMessageW(
+            hwnd_tt,
+            TTM_UPDATETIPTEXTW_MSG,
+            0,
+            &mut ti as *mut _ as isize,
+        );
+    }
+
+    fn format_hit_tooltip(hit: &SearchHit, en: bool) -> String {
+        let (fname, location_line) = if let Some((arc, inner)) = hit.path.split_once("!/") {
+            let inner_name = Path::new(inner)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(inner);
+            let loc = if en {
+                format!("Archive: {arc} !/ {inner}")
+            } else {
+                format!("压缩包：{arc} !/ {inner}")
+            };
+            (inner_name.to_string(), loc)
+        } else {
+            let name = Path::new(&hit.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&hit.path);
+            let loc = if en {
+                format!("Path: {}", hit.path)
+            } else {
+                format!("路径：{}", hit.path)
+            };
+            (name.to_string(), loc)
+        };
+        let meta = format!(
+            "{}  ·  {}",
+            format_size(hit.size),
+            format_unix_mtime(hit.mtime)
+        );
+        format!("{fname}\r\n{location_line}\r\n{meta}")
+    }
+
+    /// Fits a long filename into `max_width` pixels using Finder-style middle ellipsis
+    /// (`丹东港口集团…（纪委书记-钟声）.xlsx`) so shared prefixes stay distinguishable at a glance.
+    unsafe fn format_middle_ellipsis_for_width(hdc: HDC, text: &str, max_width: i32) -> String {
+        if max_width <= 0 || text.is_empty() {
+            return text.to_string();
+        }
+        let w_full = to_wide(text);
+        let mut sz: SIZE = zeroed();
+        GetTextExtentPoint32W(hdc, w_full.as_ptr(), (w_full.len() - 1) as i32, &mut sz);
+        if sz.cx <= max_width {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= 6 {
+            return text.to_string();
+        }
+        let w_ell = to_wide("…");
+        let mut ell_sz: SIZE = zeroed();
+        GetTextExtentPoint32W(hdc, w_ell.as_ptr(), (w_ell.len() - 1) as i32, &mut ell_sz);
+        let budget = (max_width - ell_sz.cx).max(0);
+        // Reserve ~55% of width for the distinguishing tail (person/version/extension) and ~45% for prefix.
+        let tail_budget = (budget * 56) / 100;
+        let head_budget = budget - tail_budget;
+
+        let mut tail_len = 0usize;
+        let mut tail_w = 0i32;
+        for &ch in chars.iter().rev() {
+            let mut b = [0u16; 2];
+            let s = ch.encode_utf16(&mut b);
+            let mut csz: SIZE = zeroed();
+            GetTextExtentPoint32W(hdc, s.as_ptr(), s.len() as i32, &mut csz);
+            if tail_w + csz.cx > tail_budget && tail_len >= 4 {
+                break;
+            }
+            tail_w += csz.cx;
+            tail_len += 1;
+            if tail_len >= chars.len() - 2 {
+                break;
+            }
+        }
+
+        let rem_head_budget = (budget - tail_w).max(head_budget);
+        let max_head = chars.len().saturating_sub(tail_len + 1);
+        let mut head_len = 0usize;
+        let mut head_w = 0i32;
+        for &ch in chars.iter().take(max_head) {
+            let mut b = [0u16; 2];
+            let s = ch.encode_utf16(&mut b);
+            let mut csz: SIZE = zeroed();
+            GetTextExtentPoint32W(hdc, s.as_ptr(), s.len() as i32, &mut csz);
+            if head_w + csz.cx > rem_head_budget && head_len >= 2 {
+                break;
+            }
+            head_w += csz.cx;
+            head_len += 1;
+        }
+
+        if head_len + tail_len >= chars.len() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        for &ch in &chars[..head_len] {
+            out.push(ch);
+        }
+        out.push('…');
+        for &ch in &chars[chars.len() - tail_len..] {
+            out.push(ch);
+        }
+        out
+    }
+
+    /// Strips ASCII spreadsheet separator noise (`------+------`) from compact 2-line card snippets
+    /// so Excel hits show actual matched cells instead of dashed horizontal rules.
+    fn clean_card_snippet(raw: &str) -> String {
+        let normalized = raw.replace(['\r', '\n', '\t'], " ");
+        normalized
+            .split_whitespace()
+            .filter(|tok| {
+                let is_border = tok.len() >= 3
+                    && tok
+                        .chars()
+                        .all(|c| matches!(c, '-' | '+' | '=' | '_' | '|' | '.' | '…'));
+                !is_border && *tok != "|"
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 
     fn is_tabular_path(raw_path: &str) -> bool {
         let real = raw_path
@@ -1089,7 +1309,7 @@ mod win_gui {
             let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
             let icc = INITCOMMONCONTROLSEX {
                 dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_LISTVIEW_CLASSES,
+                dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES_FLAG,
             };
             InitCommonControlsEx(&icc);
 
@@ -1809,6 +2029,7 @@ mod win_gui {
             }
 
             add_tray_icon(hwnd);
+            let hwnd_tooltip = create_main_tooltip(hwnd, hinstance, dpi, hwnd_list);
             let _ = RegisterHotKey(hwnd, HOTKEY_ALT_Q, MOD_ALT, b'Q' as u32);
             let init_brushes = ThemeBrushes::create(palette(init_dark_mode));
 
@@ -1896,6 +2117,7 @@ mod win_gui {
                     search_focused: true,
                     hovered_ctrl: null_mut(),
                     hovered_row: -1,
+                    hovered_header_tip: false,
                     splitter_hovered: false,
                     splitter_pct: init_splitter_pct,
                     dragging_splitter: false,
@@ -1953,6 +2175,7 @@ mod win_gui {
                     ctx_diff_suggested_path: None,
                     hwnd_preview,
                     hwnd_thumb,
+                    hwnd_tooltip,
                     font_body,
                     font_bold,
                     font_search,
@@ -2280,12 +2503,20 @@ mod win_gui {
                     if st.hovered_row != row {
                         let old = st.hovered_row;
                         st.hovered_row = row;
-                        Some(old)
+                        let tip_txt = if row >= 0 {
+                            st.hits
+                                .get(row as usize)
+                                .map(|h| format_hit_tooltip(h, st.lang.is_en()))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        Some((old, st.hwnd_tooltip, st.hwnd_main, tip_txt))
                     } else {
                         None
                     }
                 });
-                if let Some(old_row) = prev {
+                if let Some((old_row, h_tt, h_main, tip_txt)) = prev {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -2295,21 +2526,23 @@ mod win_gui {
                     TrackMouseEvent(&mut tme);
                     invalidate_list_row(hwnd, old_row);
                     invalidate_list_row(hwnd, row);
+                    update_tool_tip(h_tt, h_main, hwnd, &tip_txt);
                 }
             }
             WM_MOUSELEAVE_MSG => {
-                let old = STATE.with(|c| {
+                let leave_info = STATE.with(|c| {
                     let Ok(mut b) = c.try_borrow_mut() else {
-                        return -1;
+                        return None;
                     };
-                    let Some(st) = b.as_mut() else {
-                        return -1;
-                    };
+                    let st = b.as_mut()?;
                     let prev = st.hovered_row;
                     st.hovered_row = -1;
-                    prev
+                    Some((prev, st.hwnd_tooltip, st.hwnd_main))
                 });
-                invalidate_list_row(hwnd, old);
+                if let Some((old, h_tt, h_main)) = leave_info {
+                    invalidate_list_row(hwnd, old);
+                    update_tool_tip(h_tt, h_main, hwnd, "");
+                }
             }
             _ => {}
         }
@@ -2802,7 +3035,12 @@ mod win_gui {
                     };
                     SelectObject(hdc, font_bold as HGDIOBJ);
                     SetTextColor(hdc, pal.ink_primary);
-                    let wn = to_wide(fname);
+                    let display_fname = format_middle_ellipsis_for_width(
+                        hdc,
+                        fname,
+                        (name_rc.right - name_rc.left).max(20),
+                    );
+                    let wn = to_wide(&display_fname);
                     DrawTextW(
                         hdc,
                         wn.as_ptr(),
@@ -2812,12 +3050,7 @@ mod win_gui {
                     );
 
                     // Line 2 & 3: Rich 2-line matched snippet (first line highlighted, second line continuation)
-                    let clean_snip = hit
-                        .snippet
-                        .replace(['\r', '\n', '\t'], " ")
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let clean_snip = clean_card_snippet(&hit.snippet);
                     let snip_top = line1_bot + dip(4, dpi);
                     let snip_mid = snip_top + dip(18, dpi);
                     let snip_bot = snip_mid + dip(18, dpi);
@@ -5018,7 +5251,12 @@ mod win_gui {
                     right: title_max_r,
                     bottom: line1_bot,
                 };
-                let wt = to_wide(title_txt);
+                let display_title = format_middle_ellipsis_for_width(
+                    hdc,
+                    title_txt,
+                    (trc.right - trc.left).max(40),
+                );
+                let wt = to_wide(&display_title);
                 DrawTextW(
                     hdc,
                     wt.as_ptr(),
@@ -5988,6 +6226,7 @@ mod win_gui {
                 st.hwnd_btn_open_dir,
                 st.hwnd_btn_copy_all,
                 st.hwnd_btn_doc_diff,
+                st.hwnd_main,
             ))
         });
         let Some((
@@ -6011,21 +6250,21 @@ mod win_gui {
             h_dir,
             h_copy,
             h_diff,
+            h_main,
         )) = snap
         else {
             return;
         };
         set_window_text(h_ml, &ml_label);
         set_window_text(h_mmatch, &matches_tab_label);
+        let mut need_relayout = false;
         if has_hits {
-            ShowWindow(
-                h_ml,
-                if !is_visual && has_matches {
-                    SW_SHOW
-                } else {
-                    SW_HIDE
-                },
-            );
+            let want_ml = !is_visual && has_matches;
+            let was_ml = IsWindowVisible(h_ml) != 0;
+            ShowWindow(h_ml, if want_ml { SW_SHOW } else { SW_HIDE });
+            if want_ml != was_ml {
+                need_relayout = true;
+            }
         }
         EnableWindow(h_open, i32::from(has_sel));
         EnableWindow(h_ml, i32::from(has_matches));
@@ -6036,6 +6275,9 @@ mod win_gui {
         EnableWindow(h_diff, i32::from(has_sel));
         EnableWindow(h_pg_prev, i32::from(can_pg_prev));
         EnableWindow(h_pg_next, i32::from(can_pg_next));
+        if need_relayout {
+            layout_controls(h_main);
+        }
         for h in [
             h_open, h_mfull, h_mmatch, h_mvis, h_pg_prev, h_pg_next, h_ml, h_prev, h_next, h_dir,
             h_copy, h_diff,
@@ -8289,6 +8531,7 @@ mod win_gui {
                 }
                 STATE.with(|c| {
                     if let Some(st) = c.borrow_mut().as_mut() {
+                        st.hovered_header_tip = false;
                         st.inspector_title = fname;
                         st.inspector_path = hit.path.clone();
                         st.inspector_badge_path = hit.path.clone();
@@ -8392,6 +8635,7 @@ mod win_gui {
                 st.current_has_visual = has_visual;
                 st.current_pdf_page = 0;
                 st.current_pdf_page_count = 0;
+                st.hovered_header_tip = false;
                 st.inspector_title = fname;
                 st.inspector_path = hit.path.clone();
                 st.inspector_badge_path = hit.path.clone();
@@ -12422,10 +12666,10 @@ mod win_gui {
             WM_MOUSEMOVE => {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let (updated, hover_changed) = STATE.with(|c| {
+                let (updated, hover_changed, tip_change) = STATE.with(|c| {
                     let mut b = c.borrow_mut();
                     let Some(st) = b.as_mut() else {
-                        return (false, false);
+                        return (false, false, None);
                     };
                     if st.dragging_splitter {
                         let mut rc: RECT = zeroed();
@@ -12438,7 +12682,7 @@ mod win_gui {
                             let body_h = (st.footer_y - list_top - dip(88, st.dpi)).max(160);
                             st.splitter_pct = (((y - list_top) * 100) / body_h).clamp(22, 74);
                         }
-                        return (true, false);
+                        return (true, false, None);
                     }
                     let over_split = if st.hits.is_empty() {
                         false
@@ -12457,8 +12701,44 @@ mod win_gui {
                         st.splitter_hovered != over_split || st.hovered_facet_idx != new_facet_hov;
                     st.splitter_hovered = over_split;
                     st.hovered_facet_idx = new_facet_hov;
-                    (false, hc)
+                    let dh = st.rc_dossier_header;
+                    let over_hdr = !st.hits.is_empty()
+                        && dh.right > dh.left
+                        && x >= dh.left
+                        && x <= dh.right
+                        && y >= dh.top
+                        && y <= dh.bottom;
+                    let tip_change = if over_hdr != st.hovered_header_tip {
+                        st.hovered_header_tip = over_hdr;
+                        let tip = if over_hdr {
+                            if let Some(ref hit) = st.current_hit {
+                                format_hit_tooltip(hit, st.lang.is_en())
+                            } else if !st.inspector_title.is_empty() {
+                                format!("{}\r\n{}", st.inspector_title, st.inspector_path)
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        Some((st.hwnd_tooltip, tip))
+                    } else {
+                        None
+                    };
+                    (false, hc, tip_change)
                 });
+                if let Some((h_tt, tip_txt)) = tip_change {
+                    if !tip_txt.is_empty() {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        TrackMouseEvent(&mut tme);
+                    }
+                    update_tool_tip(h_tt, hwnd, hwnd, &tip_txt);
+                }
                 if updated {
                     layout_controls(hwnd);
                     0
@@ -12468,6 +12748,24 @@ mod win_gui {
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
+            }
+            WM_MOUSELEAVE_MSG => {
+                let clear_tip = STATE.with(|c| {
+                    let Ok(mut b) = c.try_borrow_mut() else {
+                        return None;
+                    };
+                    let st = b.as_mut()?;
+                    if st.hovered_header_tip {
+                        st.hovered_header_tip = false;
+                        Some(st.hwnd_tooltip)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(h_tt) = clear_tip {
+                    update_tool_tip(h_tt, hwnd, hwnd, "");
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONUP => {
                 let was_drag = STATE.with(|c| {
