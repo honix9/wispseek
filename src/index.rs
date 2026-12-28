@@ -2253,15 +2253,27 @@ impl Store {
                 ))
             })?;
 
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
         let score_expr = if has_positive {
-            "bm25(docs, 0.0, 4.0, 1.0)"
+            match eff_filter.sort_by {
+                // Smooth time-decayed BM25: recent revisions get up to 1.35x boost (90-day half-window)
+                // so the newest version of a repeatedly edited document ranks first while high-relevance
+                // older documents still outrank low-relevance noise touched today.
+                SortOrder::Relevance => format!(
+                    "(bm25(docs, 0.0, 4.0, 1.0) * (1.0 + 0.35 / (1.0 + MAX(0.0, ({now_secs:.3} - f.mtime) / 86400.0) / 90.0)))"
+                ),
+                _ => "bm25(docs, 0.0, 4.0, 1.0)".to_string(),
+            }
         } else {
-            "0.0"
+            "0.0".to_string()
         };
         let order_expr = match eff_filter.sort_by {
             SortOrder::Relevance => {
                 if has_positive {
-                    "score ASC"
+                    "score ASC, f.mtime DESC, f.id DESC"
                 } else {
                     "f.mtime DESC, f.id DESC"
                 }

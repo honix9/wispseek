@@ -803,3 +803,102 @@ fn golden_04_gbk_zip_chinese_filenames_and_legacy_auto_heal() {
     drop(store2);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn golden_05_time_aware_multiversion_ranking() {
+    let root = unique_temp_dir("recency-rank");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir corpus");
+    let db_path = root.join("golden.db");
+
+    let shared_body =
+        "丹东港口集团有限公司非经理层经营考核表\n受约人：钟声\n纪律建设与作风建设考核指标。\n";
+    let f_old = corpus.join("经营考核表_2024初稿_钟声.txt");
+    let f_mid = corpus.join("经营考核表_2025修改稿_钟声.txt");
+    let f_new = corpus.join("经营考核表_2026终稿_钟声.txt");
+    let f_noise = corpus.join("日常杂项日志.txt");
+    fs::write(&f_old, shared_body).expect("write old");
+    fs::write(&f_mid, shared_body).expect("write mid");
+    fs::write(&f_new, shared_body).expect("write new");
+    let filler = "系统例行巡检正常记录完成无异常情况汇总说明。\n".repeat(40);
+    fs::write(&f_noise, format!("{filler}备注：钟声出席例会。\n{filler}")).expect("write noise");
+
+    let mut store = open_golden_store(&db_path, &corpus);
+    let s1 = store.scan_with_control(false, None, None).expect("scan");
+    assert_eq!(s1.indexed, 4);
+    drop(store);
+
+    // Assign deterministic timestamps: old (-400d), mid (-120d), new (-1d), noise (-10s)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64();
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        for (p, mtime) in [
+            (&f_old, now - 400.0 * 86400.0),
+            (&f_mid, now - 120.0 * 86400.0),
+            (&f_new, now - 1.0 * 86400.0),
+            (&f_noise, now - 10.0),
+        ] {
+            let ps = p.to_string_lossy().into_owned();
+            conn.execute(
+                "UPDATE files SET mtime = ?1 WHERE path = ?2",
+                rusqlite::params![mtime, ps],
+            )
+            .expect("update mtime");
+        }
+    }
+
+    let store2 = open_golden_store(&db_path, &corpus);
+    let rel_hits = hit_basenames(&store2, "钟声");
+    assert_eq!(rel_hits.len(), 4, "got: {rel_hits:?}");
+    // Blended relevance+recency: newest version MUST rank #1, older revisions follow in recency order,
+    // and low-relevance noise touched 10s ago MUST NOT hijack #1!
+    assert_eq!(
+        rel_hits[0], "经营考核表_2026终稿_钟声.txt",
+        "got: {rel_hits:?}"
+    );
+    assert_eq!(
+        rel_hits[1], "经营考核表_2025修改稿_钟声.txt",
+        "got: {rel_hits:?}"
+    );
+    assert_eq!(
+        rel_hits[2], "经营考核表_2024初稿_钟声.txt",
+        "got: {rel_hits:?}"
+    );
+    assert_eq!(rel_hits[3], "日常杂项日志.txt", "got: {rel_hits:?}");
+
+    // Strict MtimeDesc sort puts the 10-second-old noise file #1.
+    let mtime_res = store2
+        .search_filtered(
+            "钟声",
+            20,
+            0,
+            &SearchFilter {
+                sort_by: wispseek::index::SortOrder::MtimeDesc,
+                ..SearchFilter::default()
+            },
+        )
+        .expect("mtime sort");
+    let mtime_names: Vec<String> = mtime_res
+        .hits
+        .iter()
+        .map(|h| {
+            Path::new(&h.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&h.path)
+                .to_string()
+        })
+        .collect();
+    assert_eq!(mtime_names[0], "日常杂项日志.txt", "got: {mtime_names:?}");
+    assert_eq!(
+        mtime_names[1], "经营考核表_2026终稿_钟声.txt",
+        "got: {mtime_names:?}"
+    );
+
+    println!("GOLDEN_BASELINE_05_PASS: multiversion_blended_rank=ok strict_mtime_sort=ok");
+    drop(store2);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -630,6 +630,7 @@ mod win_gui {
         snippet_updates: Arc<Mutex<Vec<SnippetUpdate>>>,
         snippet_text_cache: SnippetTextCache,
         hydrated_ids: std::collections::HashSet<i64>,
+        latest_version_ids: std::collections::HashSet<i64>,
         hydrate_anchor_row: usize,
         load_more_pending: Arc<Mutex<Option<LoadMorePayload>>>,
         pending_focus_path: Option<String>,
@@ -1066,6 +1067,100 @@ mod win_gui {
         format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
     }
 
+    /// Formats modified time for result cards, highlighting today/yesterday/recent edits
+    /// so users can instantly distinguish the latest revision from historical drafts.
+    fn format_friendly_mtime(mtime: f64, en: bool) -> (String, bool) {
+        if mtime <= 0.0 {
+            return (String::new(), false);
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let local_now_days = (now_secs + 8 * 3600).div_euclid(86_400);
+        let local_secs = (mtime as i64) + 8 * 3600;
+        let file_days = local_secs.div_euclid(86_400);
+        let tod = local_secs.rem_euclid(86_400);
+        let hh = tod / 3600;
+        let mm = (tod % 3600) / 60;
+        let diff_days = local_now_days - file_days;
+        if diff_days == 0 {
+            let s = if en {
+                format!("Today {hh:02}:{mm:02}")
+            } else {
+                format!("今天 {hh:02}:{mm:02}")
+            };
+            (s, true)
+        } else if diff_days == 1 {
+            let s = if en {
+                format!("Yesterday {hh:02}:{mm:02}")
+            } else {
+                format!("昨天 {hh:02}:{mm:02}")
+            };
+            (s, true)
+        } else if (2..=6).contains(&diff_days) {
+            let s = if en {
+                format!("{diff_days}d ago {hh:02}:{mm:02}")
+            } else {
+                format!("{diff_days} 天前 {hh:02}:{mm:02}")
+            };
+            (s, true)
+        } else {
+            (format_unix_mtime(mtime), false)
+        }
+    }
+
+    /// Identifies the newest revision (`max mtime`) within every multi-version document family
+    /// present in `hits` (reusing `diff::normalize_version_stem`), returning hit IDs that earn
+    /// a subtle `最新` badge on the result card.
+    fn compute_latest_version_ids(hits: &[SearchHit]) -> std::collections::HashSet<i64> {
+        let mut groups: std::collections::HashMap<String, (usize, i64, f64)> =
+            std::collections::HashMap::new();
+        for h in hits {
+            let effective = h.path.split_once("!/").map(|(_, i)| i).unwrap_or(&h.path);
+            let fname = Path::new(effective)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(effective);
+            let stem = wispseek::diff::normalize_version_stem(fname);
+            if stem.chars().count() < 3 {
+                continue;
+            }
+            groups
+                .entry(stem)
+                .and_modify(|(cnt, best_id, best_mt)| {
+                    *cnt += 1;
+                    if h.mtime > *best_mt {
+                        *best_id = h.id;
+                        *best_mt = h.mtime;
+                    }
+                })
+                .or_insert((1, h.id, h.mtime));
+        }
+        groups
+            .into_values()
+            .filter_map(|(cnt, best_id, _)| if cnt >= 2 { Some(best_id) } else { None })
+            .collect()
+    }
+
+    fn sort_idx_to_setting(idx: usize) -> &'static str {
+        match idx {
+            1 => "mtime",
+            2 => "size",
+            3 => "name",
+            _ => "relevance",
+        }
+    }
+
+    fn parse_sort_setting(raw: Option<&str>) -> usize {
+        match raw.unwrap_or("relevance") {
+            "mtime" => 1,
+            "size" => 2,
+            "name" => 3,
+            _ => 0,
+        }
+    }
+
     fn civil_from_days(z: i64) -> (i64, u32, u32) {
         let z = z + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -1142,9 +1237,27 @@ mod win_gui {
 
     fn sort_labels(en: bool) -> [&'static str; 4] {
         if en {
-            ["Relevance", "Newest", "Largest", "Filename"]
+            ["Best Match", "Newest", "Largest", "Filename"]
         } else {
-            ["按相关度", "最新修改", "文件大小", "按文件名"]
+            ["综合排序", "最新修改", "文件大小", "按文件名"]
+        }
+    }
+
+    fn sort_menu_labels(en: bool) -> [&'static str; 4] {
+        if en {
+            [
+                "Best Match (Relevance + Time)",
+                "Newest Modified First",
+                "Largest File Size",
+                "Filename A-Z",
+            ]
+        } else {
+            [
+                "综合排序（相关度 + 时间加权）",
+                "最新修改优先",
+                "文件大小降序",
+                "按文件名排序",
+            ]
         }
     }
 
@@ -1282,6 +1395,8 @@ mod win_gui {
             .flatten()
             .map(|s| s != "0" && s != "false")
             .unwrap_or(true);
+        let init_sort_idx =
+            parse_sort_setting(store.get_setting("ui.sort_by").ok().flatten().as_deref());
         let needs_migration_rebuild = store.migrated_needs_rebuild();
         let (init_indexed, init_docs, init_roots) = store
             .status()
@@ -1521,7 +1636,7 @@ mod win_gui {
             let hwnd_btn_sort = CreateWindowExW(
                 0,
                 btn_cls.as_ptr(),
-                to_wide("按相关度").as_ptr(),
+                to_wide(sort_labels(init_lang.is_en())[init_sort_idx]).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
                 0,
                 0,
@@ -2072,7 +2187,7 @@ mod win_gui {
                     opt_semantic: false,
                     active_tab: 0,
                     date_idx: 0,
-                    sort_idx: 0,
+                    sort_idx: init_sort_idx,
                     ext_filter: String::new(),
                     rich_edit_loaded,
                     dark_mode: init_dark_mode,
@@ -2097,6 +2212,7 @@ mod win_gui {
                     snippet_updates: Arc::new(Mutex::new(Vec::new())),
                     snippet_text_cache: Arc::new(Mutex::new(Vec::new())),
                     hydrated_ids: std::collections::HashSet::new(),
+                    latest_version_ids: std::collections::HashSet::new(),
                     hydrate_anchor_row: 0,
                     load_more_pending: Arc::new(Mutex::new(None)),
                     pending_focus_path: None,
@@ -2829,12 +2945,14 @@ mod win_gui {
                     }
                     let is_hydrating = (st.hydrating_gen == st.search_gen && st.hydrating_gen > 0)
                         || need_hydrate_row;
+                    let is_latest_ver = st.latest_version_ids.contains(&hit.id);
                     Some((
                         hit,
                         st.highlight_terms.clone(),
                         palette(st.dark_mode),
                         st.side_by_side,
                         st.hovered_row == row as i32,
+                        is_latest_ver,
                         st.hwnd_list,
                         st.hwnd_main,
                         need_more,
@@ -2855,6 +2973,7 @@ mod win_gui {
                     pal,
                     side_by_side,
                     hovered,
+                    is_latest_ver,
                     hwnd_list,
                     hwnd_main,
                     need_more,
@@ -3005,7 +3124,7 @@ mod win_gui {
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
 
-                    let sz_w = dip(64, dpi);
+                    let sz_w = dip(60, dpi);
                     let mut sz_rc = RECT {
                         left: (card_r - sz_w).max(badge_rc.right + dip(10, dpi)),
                         top: line1_top,
@@ -3023,6 +3142,42 @@ mod win_gui {
                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
 
+                    // Subtle green `最新` pill when multiple versions of the same document appear in results
+                    let mut name_right =
+                        (sz_rc.left - dip(6, dpi)).max(badge_rc.right + dip(20, dpi));
+                    if is_latest_ver && name_right > badge_rc.right + dip(88, dpi) {
+                        let nw = dip(if en { 34 } else { 30 }, dpi);
+                        let nh = dip(16, dpi);
+                        let nrc = RECT {
+                            left: name_right - nw,
+                            top: line1_top + dip(2, dpi),
+                            right: name_right,
+                            bottom: line1_top + dip(2, dpi) + nh,
+                        };
+                        let (nbg, nfg) = if pal.is_dark {
+                            (rgb(24, 58, 36), rgb(104, 224, 142))
+                        } else {
+                            (rgb(228, 246, 234), rgb(21, 128, 61))
+                        };
+                        if let Some(gp) = gdip_ptr {
+                            (*gp).round_rect(hdc, &nrc, dip(4, dpi) as f32, Some(nbg), None);
+                        } else {
+                            fill_solid(hdc, &nrc, nbg);
+                        }
+                        SelectObject(hdc, font_badge as HGDIOBJ);
+                        SetTextColor(hdc, nfg);
+                        let wnew = to_wide(if en { "NEW" } else { "最新" });
+                        let mut ntr = nrc;
+                        DrawTextW(
+                            hdc,
+                            wnew.as_ptr(),
+                            (wnew.len() - 1) as i32,
+                            &mut ntr,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        name_right = (nrc.left - dip(6, dpi)).max(badge_rc.right + dip(20, dpi));
+                    }
+
                     let fname = Path::new(&hit.path)
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -3030,7 +3185,7 @@ mod win_gui {
                     let mut name_rc = RECT {
                         left: badge_rc.right + dip(8, dpi),
                         top: line1_top,
-                        right: (sz_rc.left - dip(6, dpi)).max(badge_rc.right + dip(20, dpi)),
+                        right: name_right,
                         bottom: line1_bot,
                     };
                     SelectObject(hdc, font_bold as HGDIOBJ);
@@ -3144,10 +3299,11 @@ mod win_gui {
                         }
                     }
 
-                    // Line 4: Quiet parent folder path + Modified timestamp
+                    // Line 4: Quiet parent folder path + Prominent friendly modified timestamp
                     let meta_top = full_row_rc.bottom - dip(23, dpi);
                     let meta_bot = full_row_rc.bottom - dip(7, dpi);
-                    let dt_w = dip(112, dpi);
+                    let (dt_str, is_recent_dt) = format_friendly_mtime(hit.mtime, en);
+                    let dt_w = dip(114, dpi);
                     let mut dt_rc = RECT {
                         left: (card_r - dt_w).max(card_l + dip(60, dpi)),
                         top: meta_top,
@@ -3155,8 +3311,14 @@ mod win_gui {
                         bottom: meta_bot,
                     };
                     SelectObject(hdc, font_small as HGDIOBJ);
-                    SetTextColor(hdc, pal.ink_muted);
-                    let dt_str = format_unix_mtime(hit.mtime);
+                    SetTextColor(
+                        hdc,
+                        if is_recent_dt {
+                            pal.accent_text
+                        } else {
+                            pal.ink_muted
+                        },
+                    );
                     let wdt = to_wide(&dt_str);
                     DrawTextW(
                         hdc,
@@ -3165,6 +3327,7 @@ mod win_gui {
                         &mut dt_rc,
                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
+                    SetTextColor(hdc, pal.ink_muted);
 
                     let parent_display = Path::new(&hit.path)
                         .parent()
@@ -7240,7 +7403,7 @@ mod win_gui {
         if menu.is_null() {
             return;
         }
-        for (i, label) in sort_labels(en).iter().enumerate() {
+        for (i, label) in sort_menu_labels(en).iter().enumerate() {
             let flags = MF_STRING | if i == cur_idx { MF_CHECKED_VAL } else { 0 };
             AppendMenuW(menu, flags, ID_SORT_MENU_BASE + i, to_wide(label).as_ptr());
         }
@@ -7608,6 +7771,7 @@ mod win_gui {
             st.pending_focus_path = None;
             let had_hits = !st.hits.is_empty();
             st.hits.clear();
+            st.latest_version_ids.clear();
             st.active_query.clear();
             st.highlight_terms.clear();
             st.active_regex = None;
@@ -7809,6 +7973,7 @@ mod win_gui {
                 Ok(sr) => {
                     st.total_hits = sr.total;
                     st.hits = sr.hits;
+                    st.latest_version_ids = compute_latest_version_ids(&st.hits);
                     st.hovered_row = -1;
                     st.selected_hit_idx = None;
                     let chips = crate::facets::compute_facet_chips(
@@ -7898,6 +8063,7 @@ mod win_gui {
                 }
                 Err(err) => {
                     st.hits.clear();
+                    st.latest_version_ids.clear();
                     st.total_hits = 0;
                     st.selected_hit_idx = None;
                     st.hydrating_gen = 0;
@@ -8292,6 +8458,7 @@ mod win_gui {
                 Vec::new()
             };
             st.hits.extend(payload.hits);
+            st.latest_version_ids = compute_latest_version_ids(&st.hits);
             Some((
                 st.hwnd_main,
                 st.hwnd_list,
@@ -12890,6 +13057,7 @@ mod win_gui {
                     }
                     let was_empty = st.hits.is_empty();
                     st.hits = fused;
+                    st.latest_version_ids = compute_latest_version_ids(&st.hits);
                     st.total_hits = st.total_hits.saturating_add(added).max(st.hits.len());
                     Some((st.hwnd_list, st.hits.len(), was_empty))
                 });
@@ -13041,6 +13209,9 @@ mod win_gui {
                         let mut b = c.borrow_mut();
                         let st = b.as_mut()?;
                         st.sort_idx = idx;
+                        if let Ok(mut g) = st.store.lock() {
+                            let _ = g.set_setting("ui.sort_by", sort_idx_to_setting(idx));
+                        }
                         Some((st.hwnd_btn_sort, st.hwnd_header, st.lang.is_en()))
                     });
                     if let Some((hb, hh, en)) = info {
@@ -13274,6 +13445,9 @@ mod win_gui {
                             let mut b = c.borrow_mut();
                             let st = b.as_mut()?;
                             st.sort_idx = sort_idx;
+                            if let Ok(mut g) = st.store.lock() {
+                                let _ = g.set_setting("ui.sort_by", sort_idx_to_setting(sort_idx));
+                            }
                             Some((st.hwnd_btn_sort, st.hwnd_header, st.lang.is_en()))
                         });
                         if let Some((hb, hh, en)) = info {
