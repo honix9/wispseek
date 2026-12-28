@@ -31,7 +31,11 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/honix9/wispseek/releases
 
 /// Official domestic mirror repository on GitCode (fast direct access in mainland China).
 pub const GITCODE_REPO: &str = "honix/wispseek";
-/// GitCode Releases API endpoint (anonymous public JSON array).
+/// Zero-rate-limit domestic CDN manifest hosted on GitCode's rolling `latest` release.
+/// Redirects straight to `file-cdn.gitcode.com`, completely bypassing `api.gitcode.com` HTTP 429 limits.
+pub const GITCODE_CDN_LATEST_MANIFEST: &str =
+    "https://gitcode.com/honix/wispseek/releases/download/latest/latest.json";
+/// GitCode Releases API endpoint (anonymous public JSON array, secondary fallback).
 pub const GITCODE_RELEASES_API: &str =
     "https://api.gitcode.com/api/v5/repos/honix/wispseek/releases";
 /// Browser-facing GitCode releases page.
@@ -628,10 +632,102 @@ fn check_github_update(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct GitCodeCdnManifest {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    sizes: HashMap<String, u64>,
+}
+
+/// Evaluates the zero-rate-limit static `latest.json` manifest served via GitCode CDN
+/// (`https://gitcode.com/honix/wispseek/releases/download/latest/latest.json`).
+///
+/// Security: strictly validates `tag_name` as a pure SemVer tag (preventing path traversal),
+/// constructs allowlisted GitCode CDN URLs only, and sets `source = ReleaseSource::GitCode`
+/// so `download_and_verify_update` ALWAYS enforces offline Ed25519 signature verification.
+pub fn evaluate_gitcode_cdn_manifest(
+    json_bytes: &[u8],
+    current_version: &str,
+    edition: InstallEdition,
+) -> Result<UpdateCheckOutcome, String> {
+    let clean = json_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(json_bytes);
+    let manifest: GitCodeCdnManifest =
+        serde_json::from_slice(clean).map_err(|e| format!("解析 GitCode CDN 版本清单失败：{e}"))?;
+    let raw_tag = manifest.tag_name.trim();
+    if raw_tag.contains('/') || raw_tag.contains('\\') || raw_tag.contains("..") {
+        return Err(format!("GitCode CDN 标签含非法路径字符：{raw_tag}"));
+    }
+    let cur = SemVer::parse(current_version)
+        .ok_or_else(|| format!("当前版本号格式异常：{current_version}"))?;
+    let latest_ver =
+        SemVer::parse(raw_tag).ok_or_else(|| format!("GitCode CDN 版本号格式异常：{raw_tag}"))?;
+    let norm_cur = current_version.trim_start_matches(['v', 'V']).to_string();
+    let norm_latest = raw_tag.trim_start_matches(['v', 'V']).to_string();
+    if !latest_ver.is_newer_than(&cur) {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current: norm_cur,
+            latest: norm_latest,
+        });
+    }
+
+    let asset_name = edition.expected_asset_name(&norm_latest);
+    let base = format!("https://gitcode.com/{GITCODE_REPO}/releases/download/{raw_tag}");
+    let asset_url = format!("{base}/{asset_name}");
+    let sha_url = format!("{base}/SHA256SUMS.txt");
+    let sig_url = format!("{base}/SHA256SUMS.txt.sig");
+    validate_update_url(&asset_url)?;
+    validate_update_url(&sha_url)?;
+    validate_update_url(&sig_url)?;
+
+    let asset_size = manifest
+        .sizes
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&asset_name))
+        .map(|(_, &v)| v)
+        .unwrap_or(0);
+
+    Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
+        version: norm_latest,
+        tag_name: raw_tag.to_string(),
+        name: manifest
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("WispSeek {raw_tag}")),
+        body: manifest.body.unwrap_or_default(),
+        html_url: format!("{GITCODE_RELEASES_PAGE}/tag/{raw_tag}"),
+        asset_name,
+        asset_url,
+        asset_size,
+        sha256sums_url: Some(sha_url),
+        sha256sums_sig_url: Some(sig_url),
+        source: ReleaseSource::GitCode,
+        edition,
+    }))
+}
+
 fn check_gitcode_update(
     current_version: &str,
     edition: InstallEdition,
 ) -> Result<UpdateCheckOutcome, String> {
+    // Primary: pure CDN static manifest (file-cdn.gitcode.com) — immune to api.gitcode.com HTTP 429!
+    if let Ok(bytes) = http_get_bytes(
+        GITCODE_CDN_LATEST_MANIFEST,
+        "application/json",
+        current_version,
+        4_000,
+    ) {
+        if let Ok(outcome) = evaluate_gitcode_cdn_manifest(&bytes, current_version, edition) {
+            return Ok(outcome);
+        }
+    }
+
+    // Secondary fallback: GitCode JSON Releases API.
     let bytes = http_get_bytes(
         GITCODE_RELEASES_API,
         "application/json",
@@ -641,11 +737,40 @@ fn check_gitcode_update(
     evaluate_gitcode_releases_json(&bytes, current_version, edition)
 }
 
+/// When GitHub discovered a newer release in `Auto` mode, checks whether GitCode's fast domestic
+/// CDN already mirrors the exact Ed25519-signed tag and seamlessly upgrades the download URLs to
+/// `file-cdn.gitcode.com` so mainland China users still download at multi-MB/s.
+fn try_accelerate_via_gitcode_cdn(info: &mut ReleaseInfo, current_version: &str) {
+    let tag = info.tag_name.trim();
+    if tag.is_empty() || tag.contains('/') || tag.contains('\\') || tag.contains("..") {
+        return;
+    }
+    let base = format!("https://gitcode.com/{GITCODE_REPO}/releases/download/{tag}");
+    let asset_url = format!("{base}/{}", info.asset_name);
+    let sha_url = format!("{base}/SHA256SUMS.txt");
+    let sig_url = format!("{base}/SHA256SUMS.txt.sig");
+    if validate_update_url(&asset_url).is_err()
+        || validate_update_url(&sha_url).is_err()
+        || validate_update_url(&sig_url).is_err()
+    {
+        return;
+    }
+    if let Ok(sig_bytes) = http_get_bytes(&sig_url, "text/plain", current_version, 3_000) {
+        let sig_text = String::from_utf8_lossy(&sig_bytes);
+        if parse_sig_hex(&sig_text).is_ok() {
+            info.asset_url = asset_url;
+            info.sha256sums_url = Some(sha_url);
+            info.sha256sums_sig_url = Some(sig_url);
+            info.source = ReleaseSource::GitCode;
+        }
+    }
+}
+
 /// Checks for a newer WispSeek release using the configured source preference.
 ///
-/// In [`UpdateSourcePref::Auto`] mode (default), queries the fast domestic GitCode mirror
-/// first (4s timeout) and seamlessly falls back to official GitHub Releases if the mirror
-/// is unavailable, unsigned, or behind.
+/// In [`UpdateSourcePref::Auto`] mode (default), queries the zero-rate-limit domestic GitCode
+/// CDN manifest first (4s timeout), falls back to GitHub Releases if unavailable, and still
+/// accelerates binary downloads through GitCode CDN whenever a signed mirror exists.
 pub fn check_for_update_with_source(
     current_version: &str,
     exe_dir: &Path,
@@ -657,7 +782,13 @@ pub fn check_for_update_with_source(
         UpdateSourcePref::GitCode => check_gitcode_update(current_version, edition),
         UpdateSourcePref::Auto => match check_gitcode_update(current_version, edition) {
             Ok(outcome) => Ok(outcome),
-            Err(_) => check_github_update(current_version, edition),
+            Err(_) => {
+                let mut gh = check_github_update(current_version, edition)?;
+                if let UpdateCheckOutcome::UpdateAvailable(ref mut info) = gh {
+                    try_accelerate_via_gitcode_cdn(info, current_version);
+                }
+                Ok(gh)
+            }
         },
     }
 }
@@ -1834,6 +1965,54 @@ short  broken.exe
         )
         .unwrap();
         assert!(matches!(fb_same, UpdateCheckOutcome::UpToDate { .. }));
+    }
+
+    #[test]
+    fn gitcode_cdn_manifest_evaluation_and_security() {
+        let json = br#"{
+            "tag_name": "v0.3.8",
+            "name": "WispSeek v0.3.8",
+            "body": "notes",
+            "sizes": {
+                "WispSeek-Setup-0.3.8-x64-Full.exe": 7920922
+            }
+        }"#;
+        let res = evaluate_gitcode_cdn_manifest(json, "0.3.7", InstallEdition::InstalledFull)
+            .expect("valid cdn manifest");
+        match res {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.source, ReleaseSource::GitCode);
+                assert_eq!(info.version, "0.3.8");
+                assert_eq!(info.asset_size, 7_920_922);
+                assert!(info
+                    .asset_url
+                    .starts_with("https://gitcode.com/honix/wispseek/releases/download/v0.3.8/"));
+                assert!(info
+                    .sha256sums_sig_url
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("/v0.3.8/SHA256SUMS.txt.sig"));
+            }
+            _ => panic!("expected UpdateAvailable"),
+        }
+        let same = evaluate_gitcode_cdn_manifest(json, "0.3.8", InstallEdition::InstalledFull)
+            .expect("same version");
+        assert!(matches!(same, UpdateCheckOutcome::UpToDate { .. }));
+
+        // UTF-8 BOM prefix must also be tolerated cleanly.
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(json);
+        assert!(matches!(
+            evaluate_gitcode_cdn_manifest(&with_bom, "0.3.7", InstallEdition::InstalledFull)
+                .unwrap(),
+            UpdateCheckOutcome::UpdateAvailable(_)
+        ));
+
+        // Path traversal / spoofed tag MUST be rejected.
+        let evil = br#"{"tag_name": "../evil/v9.9.9"}"#;
+        assert!(
+            evaluate_gitcode_cdn_manifest(evil, "0.3.7", InstallEdition::InstalledFull).is_err()
+        );
     }
 
     #[test]

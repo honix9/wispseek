@@ -116,4 +116,54 @@ foreach ($a in $assets) {
     Write-Output "   Uploaded $a ($($bytes.Length) bytes)"
 }
 
+# 5) Publish rolling zero-rate-limit CDN manifest (`latest/latest.json`) so clients in China
+#    discover new versions straight from `file-cdn.gitcode.com` without hitting api.gitcode.com 429.
+Write-Output "5) Updating rolling GitCode CDN manifest (latest/latest.json)..."
+$sizesMap = @{}
+foreach ($a in @(
+    "WispSeek-Setup-$ver-x64-Full.exe",
+    "WispSeek-Setup-$ver-x64-Lite.exe",
+    "WispSeek-$ver-windows-x64-full-pdfium.zip",
+    "WispSeek-$ver-windows-x64-portable.zip"
+)) {
+    $fp = Join-Path $dist $a
+    if (Test-Path $fp) { $sizesMap[$a] = (Get-Item $fp).Length }
+}
+$manifestObj = [ordered]@{
+    tag_name = $Tag
+    version = $ver
+    name = "WispSeek $Tag"
+    body = $notes
+    sizes = $sizesMap
+    published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+}
+$manifestJson = $manifestObj | ConvertTo-Json -Depth 4
+$manifestPath = Join-Path $dist "latest.json"
+[System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+
+$latestBody = [System.Text.Encoding]::UTF8.GetBytes((@{
+    tag_name = "latest"
+    name = "WispSeek Latest Manifest Pointer"
+    body = "Rolling CDN pointer to latest signed release ($Tag). Clients still enforce mandatory Ed25519 signature verification on $Tag/SHA256SUMS.txt.sig."
+    prerelease = $true
+    target_commitish = "main"
+} | ConvertTo-Json -Depth 4))
+try {
+    $null = Invoke-RestMethod -Method Post -Uri $createUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $latestBody
+    Write-Output "   Created rolling 'latest' release on GitCode."
+} catch {
+    Write-Output "   Rolling 'latest' release already exists, updating latest.json..."
+}
+$upLatestUrl = "https://api.gitcode.com/api/v5/repos/$Repo/releases/latest/upload_url?file_name=latest.json"
+$metaLatest = Invoke-RestMethod -Method Get -Uri $upLatestUrl -Headers $headers
+if ($metaLatest.url) {
+    $putLatestHeaders = @{}
+    if ($metaLatest.headers) {
+        $metaLatest.headers.PSObject.Properties | ForEach-Object { $putLatestHeaders[$_.Name] = $_.Value }
+    }
+    $mBytes = [System.IO.File]::ReadAllBytes($manifestPath)
+    $null = Invoke-RestMethod -Method Put -Uri $metaLatest.url -Headers $putLatestHeaders -Body $mBytes
+    Write-Output "   Uploaded latest/latest.json ($($mBytes.Length) bytes)"
+}
+
 Write-Output "GITCODE_RELEASE_SYNC_OK: https://gitcode.com/$Repo/releases/tag/$Tag"
