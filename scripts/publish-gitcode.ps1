@@ -148,30 +148,12 @@ $latestBody = [System.Text.Encoding]::UTF8.GetBytes((@{
     prerelease = $true
     target_commitish = "main"
 } | ConvertTo-Json -Depth 4))
-try {
-    $null = Invoke-RestMethod -Method Post -Uri $createUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $latestBody
-    Write-Output "   Created rolling 'latest' release on GitCode."
-} catch {
-    Write-Output "   Rolling 'latest' release already exists, removing stale latest.json attachment first..."
-    try {
-        $existingLatest = Invoke-RestMethod -Method Get -Uri "https://api.gitcode.com/api/v5/repos/$Repo/releases/tags/latest" -Headers $headers
-        foreach ($ea in $existingLatest.assets) {
-            if ($ea.type -eq "attach" -and $ea.name -eq "latest.json" -and $ea.id) {
-                try {
-                    Invoke-RestMethod -Method Delete -Uri "https://api.gitcode.com/api/v5/repos/$Repo/releases/latest/attach_files/$($ea.id)" -Headers $headers | Out-Null
-                    Write-Output "   Deleted old latest.json attach id=$($ea.id)."
-                } catch {
-                    # Fallback: delete and recreate the rolling 'latest' release tag cleanly
-                    try {
-                        Invoke-RestMethod -Method Delete -Uri "https://api.gitcode.com/api/v5/repos/$Repo/releases/tags/latest" -Headers $headers | Out-Null
-                        $null = Invoke-RestMethod -Method Post -Uri $createUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $latestBody
-                        Write-Output "   Recreated rolling 'latest' release cleanly."
-                    } catch {}
-                }
-            }
-        }
-    } catch {}
-}
+# Delete previous rolling 'latest' tag/release cleanly so GitCode CDN serves the fresh latest.json with HTTP 200.
+$gcB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("honix:$token"))
+$env:GIT_TERMINAL_PROMPT = "0"
+$null = & git -c credential.helper= -c "http.extraHeader=Authorization: Basic $gcB64" push "https://gitcode.com/$Repo.git" ":refs/tags/latest" 2>&1
+$null = Invoke-RestMethod -Method Post -Uri $createUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $latestBody
+Write-Output "   Created fresh rolling 'latest' release on GitCode."
 $upLatestUrl = "https://api.gitcode.com/api/v5/repos/$Repo/releases/latest/upload_url?file_name=latest.json"
 $metaLatest = Invoke-RestMethod -Method Get -Uri $upLatestUrl -Headers $headers
 if ($metaLatest.url) {
