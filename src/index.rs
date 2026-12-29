@@ -294,6 +294,10 @@ pub struct IndexStatus {
     pub on_battery: bool,
     /// Whether an optional local loopback semantic rerank endpoint is configured.
     pub semantic_configured: bool,
+    /// Last index update timestamp (UNIX seconds), if any files have been indexed.
+    pub index_updated_at: Option<i64>,
+    /// Seconds elapsed since `index_updated_at` (0 when just updated).
+    pub stale_seconds: Option<u64>,
 }
 
 /// Ordering applied to search results returned by [`Store::search_filtered`].
@@ -1804,6 +1808,18 @@ impl Store {
                     let _ = self.set_setting(&key, &val);
                 }
             }
+
+            // Record last scan completion timestamp in meta for O(1) freshness reporting.
+            let now_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if now_ts > 0 {
+                let _ = self.conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('last_scan_at', ?1)",
+                    [now_ts.to_string()],
+                );
+            }
         }
 
         Ok(stats)
@@ -2013,6 +2029,16 @@ impl Store {
         };
         let prepared = vec![prepare_single(scanned, path_str, existing_id, &opts, None)];
         self.commit_prepared_batch(&prepared, &mut stats)?;
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if now_ts > 0 {
+            let _ = self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_scan_at', ?1)",
+                [now_ts.to_string()],
+            );
+        }
         Ok(stats)
     }
 
@@ -3011,6 +3037,94 @@ impl Store {
         }
     }
 
+    /// Returns the path or label (`":memory:"`) of this SQLite database.
+    pub fn db_path_str(&self) -> &str {
+        &self.db_label
+    }
+
+    /// Returns `(index_updated_at_unix_secs, stale_seconds)` in O(1) via `meta.last_scan_at`,
+    /// falling back to `MAX(files.indexed_at)` for databases indexed by older versions.
+    pub fn index_freshness(&self) -> (Option<i64>, Option<u64>) {
+        let meta_ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'last_scan_at'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&v| v > 0);
+
+        let max_indexed_ts: Option<i64> = if meta_ts.is_some() {
+            meta_ts
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT MAX(indexed_at) FROM files WHERE indexed_at > 0",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .ok()
+                .flatten()
+                .filter(|&v| v > 0)
+        };
+
+        let Some(updated_at) = max_indexed_ts else {
+            return (None, None);
+        };
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(updated_at);
+        let stale = now_ts.saturating_sub(updated_at).max(0) as u64;
+        (Some(updated_at), Some(stale))
+    }
+
+    /// Looks up stored `fast_hash` values for the given file IDs (only non-null hashes returned).
+    pub fn fast_hashes_for_ids(&self, ids: &[i64]) -> HashMap<i64, String> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT fast_hash FROM files WHERE id = ?1")
+        else {
+            return out;
+        };
+        for &id in ids {
+            if let Ok(Some(h)) = stmt
+                .query_row([id], |row| row.get::<_, Option<String>>(0))
+                .optional()
+                .map(|o| o.flatten())
+            {
+                if !h.is_empty() {
+                    out.insert(id, h);
+                }
+            }
+        }
+        out
+    }
+
+    /// Hydrates a single context snippet on demand and truncates it cleanly to `max_chars`.
+    pub fn snippet_for_path(
+        &self,
+        path: &Path,
+        highlight_terms: &[String],
+        max_chars: usize,
+    ) -> String {
+        let raw = read_snippet_on_demand(
+            path,
+            highlight_terms,
+            self.worker_exe.as_deref(),
+            self.subproc_timeout,
+        );
+        truncate_chars_clean(&raw, max_chars)
+    }
+
     /// Returns aggregate database counts, roots, and metadata.
     pub fn status(&self) -> Result<IndexStatus, AppError> {
         let roots = self
@@ -3038,6 +3152,8 @@ impl Store {
             .map_err(|err| AppError::with_source(ErrorKind::Internal, "read meta", err))?
             .unwrap_or_else(|| TOKENIZER_VERSION.to_string());
 
+        let (index_updated_at, stale_seconds) = self.index_freshness();
+
         Ok(IndexStatus {
             db: self.db_label.clone(),
             roots,
@@ -3049,6 +3165,8 @@ impl Store {
             tokenizer_version,
             on_battery: query_power_state().on_battery,
             semantic_configured: self.semantic_config().is_some(),
+            index_updated_at,
+            stale_seconds,
         })
     }
 
@@ -3710,6 +3828,27 @@ fn ext_group_label(kind: Option<ExtractorKind>) -> &'static str {
         Some(ExtractorKind::Image) => "image",
         None => "other",
     }
+}
+
+/// Computes a fast 64-bit FNV-1a content fingerprint over the head & tail 64 KiB of a file.
+/// For files <= 128 KiB this hashes the entire file content; matches `files.fast_hash` format.
+pub fn compute_content_fingerprint(path: &Path) -> Option<String> {
+    compute_fast_hash(path)
+}
+
+/// Truncates a string to at most `max_chars` Unicode scalar values, appending `"…"` if trimmed.
+pub fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push('…');
+    out
 }
 
 fn compute_fast_hash(path: &Path) -> Option<String> {

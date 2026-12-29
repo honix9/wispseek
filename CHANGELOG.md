@@ -5,6 +5,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.12] — 2026-12-30 (AI-Agent-Native Read-Only MCP & CLI Upgrade: Token Budgets, Content-Hash Dedup, Parallel Batch Queries, Structured Hints, Freshness & Exit Codes)
+
+### Added
+- **Output Token Budget Control & Compact JSON (`src/mcp.rs`, `src/cli.rs`)**:
+  - Added `max_tokens` (default `3000`), `snippet_chars` (default `160`), and `offset` pagination to MCP `wispseek_search` (plus `--max-tokens` / `--snippet-chars` / `--offset` in CLI `search`).
+  - Switched MCP tool payloads to compact JSON (~25–30% token savings), stopping disk snippet hydration immediately once the budget is reached and returning `truncated: true`, `returned`, `total`, `next_offset`, and `estimated_tokens`.
+- **Zero-Rebuild Content-Hash Duplicate Folding (`src/index.rs`, `src/mcp.rs`, `src/cli.rs`)**:
+  - Buckets hits by byte size (zero extra disk I/O for unique-size files), folds identical copies via stored `fast_hash` or on-the-fly 64 KiB head+tail content fingerprinting (and extracted-text hashing for archive members) *before* snippet hydration.
+  - Selects the cleanest canonical primary copy (deprioritizing `副本`/`_copy`/`~$`, WeChat cache, `backup`/`cache`, and `temp` directories) and attaches `copies`, capped `other_paths`, `other_paths_omitted`, and top-level `dedup_folded`. Enabled by default in MCP (`dedup: true`) and available via `--dedup` in CLI.
+- **Parallel Batch Search (`wispseek_search_batch` & `--queries-file`) (`src/mcp.rs`, `src/cli.rs`)**:
+  - Added read-only MCP tool `wispseek_search_batch` (up to 20 queries per request, parallelized across independent read-only SQLite WAL connections on file-backed DBs, sharing a combined `max_tokens` budget, with per-query error isolation).
+  - Added `wispseek search --queries-file <txt|json>` supporting line-delimited queries (`#` comments ignored) or JSON arrays.
+- **Structured Errors `{code, message, hint}` & Smart Zero-Hit Hints (`src/mcp.rs`, `src/cli.rs`)**:
+  - Standardized all MCP errors and CLI `--json` errors to `{"error":{"code","message","hint"}}` (`BAD_QUERY`, `INVALID_ARGUMENT`, `SECRET_BLOCKED`, `READ_FAILED`, `DB_ERROR`, `UNKNOWN_TOOL`).
+  - Zero-hit responses remain non-error (`isError: false`) and include dynamic recovery hints (e.g. splitting long sentences into short terms + boolean, relaxing active filters, or refreshing stale/empty indexes).
+- **Zero-Schema-Change Index Freshness Passthrough (`src/index.rs`, `src/mcp.rs`, `src/cli.rs`)**:
+  - Persists `meta.last_scan_at` on scan and incremental updates (falling back to `MAX(files.indexed_at)` on existing DBs) and includes `index_updated_at` and `stale_seconds` in search, batch search, recent files, and status responses.
+- **Full CLI `--json` Coverage & `0/1/2` Exit Code Semantics (`src/cli.rs`)**:
+  - Added `--json` to `scan`, `direct`, `reset`, `config`, and `sign` (and accepted `--json` uniformly across all JSON-native subcommands).
+  - Standardized exit codes: `0` = success / hits found, `1` = zero hits (`search` / `direct`), `2` = error (invalid args, syntax error, DB/IO failure).
+
+---
+
 ## [0.3.11] — 2026-12-29 (AnyTXT Parity Milestone: MS-DOC PieceTable, GBK RTF, Wildcard/Exclusion Syntax, Interactive Preview Jump, Multi-Version Folding & Security Hardening)
 
 ### Added

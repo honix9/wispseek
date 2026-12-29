@@ -204,10 +204,15 @@ fn v040_pinyin_inline_operators_regex_ipynb_sqlite_and_mcp_end_to_end() {
         .as_str()
         .unwrap()
         .contains("HT-2026-889"));
-    assert!(mcp_lines[4]["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("\"indexed\": 3"));
+    let status_val: Value = serde_json::from_str(
+        mcp_lines[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .expect("valid status json");
+    assert_eq!(status_val["indexed"], 3);
+    assert!(status_val["index_updated_at"].as_i64().unwrap_or(0) > 0);
+    assert!(status_val["stale_seconds"].as_u64().is_some());
 
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&db_dir);

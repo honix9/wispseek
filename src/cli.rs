@@ -7,13 +7,36 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::api::ApiServer;
 use crate::extractor::{extract_text_file, is_text_like, DEFAULT_MAX_BYTES};
-use crate::index::{SearchError, SearchFilter, SortOrder, Store};
+use crate::index::{SearchFilter, SortOrder, Store};
+use crate::mcp::{
+    execute_agent_search, execute_agent_search_batch, structured_search_error, AgentSearchOptions,
+    BatchQuerySpec, StructuredError, DEFAULT_MAX_OTHER_PATHS, DEFAULT_SNIPPET_CHARS,
+};
 use crate::scanner::{scan_roots, ScanConfig};
 use crate::tokenizer::{highlight_regex_span, highlight_span};
 use crate::watcher::{WatchConfig, WatchHandle};
+
+fn emit_cli_error(
+    stderr: &mut impl Write,
+    json_mode: bool,
+    code: &str,
+    message: impl Into<String>,
+    hint: impl Into<String>,
+) {
+    let msg = message.into();
+    if json_mode {
+        let err = StructuredError::new(code, msg, hint);
+        if let Ok(s) = serde_json::to_string(&err.to_json_value()) {
+            let _ = writeln!(stderr, "{s}");
+        }
+    } else {
+        let _ = writeln!(stderr, "{msg}");
+    }
+}
 
 /// Returns the top-level CLI usage text listing available subcommands.
 pub const fn usage_text() -> &'static str {
@@ -22,10 +45,10 @@ pub const fn usage_text() -> &'static str {
         "Usage:\n",
         "  wispseek <command> [flags]\n\n",
         "Commands:\n",
-        "  scan     Walk roots and report discovered files (supports --dry-run)\n",
+        "  scan     Walk roots and report discovered files (supports --dry-run, --json)\n",
         "  index    Scan configured roots and update the local search index\n",
-        "  search   Execute boolean and phrase queries against the index\n",
-        "  status   Show index database counts and configured roots\n",
+        "  search   Execute queries against the index (--json, --dedup, --max-tokens, --queries-file)\n",
+        "  status   Show index database counts, freshness, and configured roots\n",
         "  config   Export or import readable JSON configuration (roots/exclusions/settings)\n",
         "  reset    One-click clear of all indexed entries while keeping settings\n",
         "  optimize Compact FTS5 inverted index segments and VACUUM SQLite database\n",
@@ -34,13 +57,18 @@ pub const fn usage_text() -> &'static str {
         "  update   Check domestic mirror / GitHub Releases for updates (HTTPS + Ed25519)\n",
         "  sign     Sign or inspect Ed25519 release signature for SHA256SUMS.txt\n",
         "  doctor   Run self-diagnostics on runtime capabilities and SQLite index health\n",
-        "  direct   Zero-write streaming text search over a directory (no index DB)\n",
+        "  direct   Zero-write streaming text search over a directory (no index DB, supports --json)\n",
         "  bench    Generate synthetic corpus and benchmark write/query latency\n",
         "  serve    Start the loopback-only HTTP API service (127.0.0.1)\n",
-        "  mcp      Start the offline MCP (Model Context Protocol) JSON-RPC server over stdio\n\n",
+        "  mcp      Start the read-only offline MCP JSON-RPC server over stdio\n\n",
         "Flags:\n",
         "  -h, --help      Show this help message\n",
         "  -V, --version   Show WispSeek version\n",
+        "  --json          Structured JSON output (supported by all query/management subcommands)\n\n",
+        "Exit Codes:\n",
+        "  0   Success (and at least one hit for search / direct)\n",
+        "  1   Zero hits (search / direct completed cleanly with no matches)\n",
+        "  2   Error (invalid flags, query syntax error, or DB/IO failure)\n",
     )
 }
 
@@ -194,8 +222,14 @@ fn run_diff<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
             0
         }
         Err(err) => {
-            let _ = writeln!(stderr, "diff failed: {err}");
-            1
+            emit_cli_error(
+                stderr,
+                as_json,
+                "DIFF_FAILED",
+                format!("diff failed: {err}"),
+                "确认两个文件路径存在且为受支持的文档格式。",
+            );
+            2
         }
     }
 }
@@ -204,6 +238,7 @@ fn run_sign<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
     let mut key_file: Option<PathBuf> = None;
     let mut pubkey_only = false;
     let mut verify_mode = false;
+    let mut json_mode = false;
     let mut out_file: Option<PathBuf> = None;
     let mut positional: Vec<PathBuf> = Vec::new();
     let mut i = 0;
@@ -213,9 +248,13 @@ fn run_sign<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
             "-h" | "--help" => {
                 let _ = writeln!(
                     stdout,
-                    "Usage:\n  wispseek sign --pubkey <key_file>\n  wispseek sign --key <key_file> <input_file> [--out <sig_file>]\n  wispseek sign --verify <input_file> <sig_file>"
+                    "Usage:\n  wispseek sign --pubkey <key_file> [--json]\n  wispseek sign --key <key_file> <input_file> [--out <sig_file>] [--json]\n  wispseek sign --verify <input_file> <sig_file> [--json]"
                 );
                 return 0;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
             }
             "--pubkey" if i + 1 < args.len() => {
                 pubkey_only = true;
@@ -239,7 +278,13 @@ fn run_sign<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
                 i += 1;
             }
             other => {
-                let _ = writeln!(stderr, "unknown flag for sign: {other}");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown flag for sign: {other}"),
+                    "运行 `wispseek sign --help` 查看可用参数。",
+                );
                 return 2;
             }
         }
@@ -247,28 +292,47 @@ fn run_sign<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
 
     if pubkey_only {
         let Some(kf) = key_file else {
-            let _ = writeln!(stderr, "--pubkey requires <key_file>");
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "INVALID_ARGUMENT",
+                "--pubkey requires <key_file>",
+                "用法：wispseek sign --pubkey <key_file>",
+            );
             return 2;
         };
         return match crate::updater::read_pubkey_from_key_file(&kf) {
             Ok((bytes, hex)) => {
-                let arr: Vec<String> = bytes.iter().map(|b| format!("0x{b:02x}")).collect();
-                let _ = writeln!(stdout, "PUBKEY_HEX={hex}");
-                let _ = writeln!(stdout, "PUBKEY_RUST=[{}]", arr.join(", "));
+                if json_mode {
+                    let _ = writeln!(stdout, "{}", json!({ "ok": true, "pubkey_hex": hex }));
+                } else {
+                    let arr: Vec<String> = bytes.iter().map(|b| format!("0x{b:02x}")).collect();
+                    let _ = writeln!(stdout, "PUBKEY_HEX={hex}");
+                    let _ = writeln!(stdout, "PUBKEY_RUST=[{}]", arr.join(", "));
+                }
                 0
             }
             Err(e) => {
-                let _ = writeln!(stderr, "{e}");
-                1
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "SIGN_FAILED",
+                    e.to_string(),
+                    "检查 Ed25519 私钥文件路径与格式。",
+                );
+                2
             }
         };
     }
 
     if verify_mode {
         if positional.len() != 2 {
-            let _ = writeln!(
+            emit_cli_error(
                 stderr,
-                "Usage: wispseek sign --verify <input_file> <sig_file>"
+                json_mode,
+                "INVALID_ARGUMENT",
+                "Usage: wispseek sign --verify <input_file> <sig_file>",
+                "请同时提供待验签文件与 .sig 签名文件路径。",
             );
             return 2;
         }
@@ -278,39 +342,89 @@ fn run_sign<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
             &crate::updater::RELEASE_VERIFY_PUBKEY,
         ) {
             Ok(()) => {
-                let _ = writeln!(stdout, "Ed25519 signature OK");
+                if json_mode {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "verified": true,
+                            "input": positional[0].display().to_string(),
+                            "signature": positional[1].display().to_string()
+                        })
+                    );
+                } else {
+                    let _ = writeln!(stdout, "Ed25519 signature OK");
+                }
                 0
             }
             Err(e) => {
-                let _ = writeln!(stderr, "signature verification failed: {e}");
-                1
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "VERIFY_FAILED",
+                    format!("signature verification failed: {e}"),
+                    "文件内容与 Ed25519 签名不匹配，可能被篡改或使用了不匹配的密钥。",
+                );
+                2
             }
         };
     }
 
     let Some(kf) = key_file else {
-        let _ = writeln!(stderr, "sign requires --key <key_file> <input_file>");
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "INVALID_ARGUMENT",
+            "sign requires --key <key_file> <input_file>",
+            "用法：wispseek sign --key <key_file> <input_file> [--out <sig_file>]",
+        );
         return 2;
     };
     let Some(input) = positional.first() else {
-        let _ = writeln!(stderr, "sign requires <input_file>");
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "INVALID_ARGUMENT",
+            "sign requires <input_file>",
+            "请传入要签名的文件路径。",
+        );
         return 2;
     };
     let sig_out = out_file.unwrap_or_else(|| PathBuf::from(format!("{}.sig", input.display())));
     match crate::updater::sign_file_with_key_file(&kf, input, &sig_out) {
         Ok(sig_hex) => {
-            let _ = writeln!(
-                stdout,
-                "Signed {} -> {}",
-                input.display(),
-                sig_out.display()
-            );
-            let _ = writeln!(stdout, "SIG={sig_hex}");
+            if json_mode {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "input": input.display().to_string(),
+                        "output": sig_out.display().to_string(),
+                        "signature_hex": sig_hex
+                    })
+                );
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "Signed {} -> {}",
+                    input.display(),
+                    sig_out.display()
+                );
+                let _ = writeln!(stdout, "SIG={sig_hex}");
+            }
             0
         }
         Err(e) => {
-            let _ = writeln!(stderr, "sign failed: {e}");
-            1
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "SIGN_FAILED",
+                format!("sign failed: {e}"),
+                "确认私钥与输入文件可读且输出目录可写。",
+            );
+            2
         }
     }
 }
@@ -387,8 +501,14 @@ fn run_update<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
             0
         }
         Err(e) => {
-            let _ = writeln!(stderr, "update check failed: {e}");
-            1
+            emit_cli_error(
+                stderr,
+                as_json,
+                "UPDATE_CHECK_FAILED",
+                format!("update check failed: {e}"),
+                "检查网络连接或尝试 `--source gitcode` / `--source github`。",
+            );
+            2
         }
     }
 }
@@ -422,6 +542,7 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
                 max_docs = args[i + 1].as_ref().parse::<usize>().unwrap_or(2000);
                 i += 2;
             }
+            "--json" => i += 1,
             _ => i += 1,
         }
     }
@@ -429,8 +550,14 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
     let mut store = match Store::open(&db) {
         Ok(s) => s,
         Err(err) => {
-            let _ = writeln!(stderr, "open db failed: {err}");
-            return 1;
+            emit_cli_error(
+                stderr,
+                true,
+                "DB_ERROR",
+                format!("open db failed: {err}"),
+                "确认 --db 路径可访问且未被损坏。",
+            );
+            return 2;
         }
     };
     if let Some(ref ep) = endpoint_opt {
@@ -458,8 +585,14 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
             0
         }
         Err(err) => {
-            let _ = writeln!(stderr, "build vectors failed: {err}");
-            1
+            emit_cli_error(
+                stderr,
+                true,
+                "EMBED_FAILED",
+                format!("build vectors failed: {err}"),
+                "确认本地 Ollama / llama.cpp 服务已运行在回环地址。",
+            );
+            2
         }
     }
 }
@@ -468,12 +601,24 @@ fn run_scan<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut cfg = ScanConfig::default();
     let mut dry_run = false;
+    let mut json_mode = false;
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_ref() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek scan --roots <dir...> [--dry-run] [--exclude-dir <name>] [--exclude-ext <ext>] [--json]"
+                );
+                return 0;
+            }
             "--dry-run" => {
                 dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
                 i += 1;
             }
             "--roots" => {
@@ -496,27 +641,53 @@ fn run_scan<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
                 i += 1;
             }
             unknown => {
-                let _ = writeln!(stderr, "unknown flag for scan: {unknown}");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown flag for scan: {unknown}"),
+                    "运行 `wispseek scan --help` 查看可用参数。",
+                );
                 return 2;
             }
         }
     }
 
     if roots.is_empty() {
-        let _ = writeln!(stderr, "scan requires at least one root path");
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "INVALID_ARGUMENT",
+            "scan requires at least one root path",
+            "用法：wispseek scan --roots <目录> [--dry-run] [--json]",
+        );
         return 2;
     }
 
     let out = scan_roots(&roots, &cfg);
-    let _ = writeln!(
-        stdout,
-        "dry_run={} files={} excluded={} symlinks_skipped={} issues={}",
-        dry_run,
-        out.files.len(),
-        out.excluded,
-        out.symlinks_skipped,
-        out.issues.len()
-    );
+    if json_mode {
+        let _ = writeln!(
+            stdout,
+            "{}",
+            json!({
+                "dry_run": dry_run,
+                "files": out.files.len(),
+                "excluded": out.excluded,
+                "symlinks_skipped": out.symlinks_skipped,
+                "issues": out.issues.len()
+            })
+        );
+    } else {
+        let _ = writeln!(
+            stdout,
+            "dry_run={} files={} excluded={} symlinks_skipped={} issues={}",
+            dry_run,
+            out.files.len(),
+            out.excluded,
+            out.symlinks_skipped,
+            out.issues.len()
+        );
+    }
     0
 }
 
@@ -553,6 +724,9 @@ fn run_index<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
                 fast_hash = true;
                 i += 1;
             }
+            "--json" => {
+                i += 1;
+            }
             unknown => {
                 let _ = writeln!(stderr, "unknown or incomplete flag for index: {unknown}");
                 return 2;
@@ -569,7 +743,7 @@ fn run_index<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
         Ok(s) => s,
         Err(err) => {
             let _ = writeln!(stderr, "failed to open db: {err}");
-            return 1;
+            return 2;
         }
     };
 
@@ -585,7 +759,7 @@ fn run_index<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
     for root in &roots {
         if let Err(err) = store.add_root(root) {
             let _ = writeln!(stderr, "failed to add root {}: {err}", root.display());
-            return 1;
+            return 2;
         }
     }
 
@@ -594,7 +768,7 @@ fn run_index<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
         Ok(s) => s,
         Err(err) => {
             let _ = writeln!(stderr, "scan failed: {err}");
-            return 1;
+            return 2;
         }
     };
     let elapsed_secs = started.elapsed().as_secs_f64();
@@ -602,7 +776,7 @@ fn run_index<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
         Ok(s) => s,
         Err(err) => {
             let _ = writeln!(stderr, "status failed: {err}");
-            return 1;
+            return 2;
         }
     };
 
@@ -624,10 +798,95 @@ fn run_index<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
     0
 }
 
+fn parse_queries_file(
+    path: &Path,
+    default_filter: &SearchFilter,
+    default_limit: usize,
+) -> Result<Vec<BatchQuerySpec>, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read queries file: {e}"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("queries file is empty".to_string());
+    }
+
+    if trimmed.starts_with('[') {
+        let arr: Vec<Value> = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid JSON array in queries file: {e}"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(q) = item.as_str() {
+                let qt = q.trim();
+                if !qt.is_empty() {
+                    out.push(BatchQuerySpec {
+                        query: qt.to_string(),
+                        filter: default_filter.clone(),
+                        limit: default_limit,
+                    });
+                }
+            } else if let Some(obj) = item.as_object() {
+                let Some(q) = obj.get("query").and_then(Value::as_str) else {
+                    return Err(format!("queries[{idx}] missing string field 'query'"));
+                };
+                let mut f = default_filter.clone();
+                if let Some(ext) = obj.get("ext").and_then(Value::as_str) {
+                    f.ext = Some(ext.to_string());
+                }
+                if let Some(p) = obj.get("path_contains").and_then(Value::as_str) {
+                    f.path_contains = Some(p.to_string());
+                }
+                if let Some(no) = obj.get("name_only").and_then(Value::as_bool) {
+                    f.name_only = no;
+                }
+                if let Some(re) = obj.get("regex").and_then(Value::as_bool) {
+                    f.regex_mode = re;
+                }
+                if let Some(sort) = obj.get("sort").and_then(Value::as_str) {
+                    f.sort_by = SortOrder::from_label(sort);
+                }
+                let lim = obj
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|v| (v as usize).clamp(1, 200))
+                    .unwrap_or(default_limit);
+                out.push(BatchQuerySpec {
+                    query: q.to_string(),
+                    filter: f,
+                    limit: lim,
+                });
+            } else {
+                return Err(format!("queries[{idx}] must be a string or object"));
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let lt = line.trim();
+        if lt.is_empty() || lt.starts_with('#') {
+            continue;
+        }
+        out.push(BatchQuerySpec {
+            query: lt.to_string(),
+            filter: default_filter.clone(),
+            limit: default_limit,
+        });
+    }
+    if out.is_empty() {
+        return Err("queries file contained no non-empty queries".to_string());
+    }
+    Ok(out)
+}
+
 fn run_search<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     let mut db_path: Option<PathBuf> = None;
+    let mut queries_file: Option<PathBuf> = None;
     let mut limit: usize = 20;
     let mut offset: usize = 0;
+    let mut max_tokens: Option<usize> = None;
+    let mut snippet_chars: usize = DEFAULT_SNIPPET_CHARS;
+    let mut dedup = false;
+    let mut max_other_paths: usize = DEFAULT_MAX_OTHER_PATHS;
     let mut min_width: Option<u32> = None;
     let mut min_height: Option<u32> = None;
     let mut ext_group: Option<String> = None;
@@ -644,13 +903,48 @@ fn run_search<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
 
     while i < args.len() {
         match args[i].as_ref() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek search --db <path> [options] <query>\n\
+                     Batch: wispseek search --db <path> --queries-file <txt|json> [options]\n\n\
+                     Options:\n\
+                       --limit <n>            Max hits to return (1..200, default 20)\n\
+                       --offset <n>           Pagination offset (default 0)\n\
+                       --max-tokens <n>       Approximate token budget (truncates with truncated=true)\n\
+                       --snippet-chars <n>    Max snippet characters (default 160)\n\
+                       --dedup / --no-dedup   Fold identical file copies by content hash\n\
+                       --max-other-paths <n>  Max duplicate paths listed per folded hit (default 5)\n\
+                       --ext <ext>            Filter by extension (e.g. .pdf)\n\
+                       --ext-group <group>    Filter by format group (docs/text/pdf/office/image/archive)\n\
+                       --path <substr>        Filter by path substring\n\
+                       --days <n>             Filter to files modified within N days\n\
+                       --name-only            Search filenames & Pinyin only\n\
+                       --regex                Treat query as regular expression\n\
+                       --semantic             Enable local loopback semantic rerank\n\
+                       --sort <mode>          relevance | mtime | size | name\n\
+                       --json                 Output structured JSON (with freshness & hints)\n\n\
+                     Exit codes: 0 = hits found, 1 = zero hits, 2 = error"
+                );
+                return 0;
+            }
             "--db" if i + 1 < args.len() => {
                 db_path = Some(PathBuf::from(args[i + 1].as_ref()));
                 i += 2;
             }
+            "--queries-file" if i + 1 < args.len() => {
+                queries_file = Some(PathBuf::from(args[i + 1].as_ref()));
+                i += 2;
+            }
             "--limit" if i + 1 < args.len() => {
                 let Ok(v) = args[i + 1].as_ref().parse::<usize>() else {
-                    let _ = writeln!(stderr, "invalid --limit value");
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_ARGUMENT",
+                        "invalid --limit value",
+                        "请传入正整数（如 --limit 20）。",
+                    );
                     return 2;
                 };
                 limit = v;
@@ -658,15 +952,77 @@ fn run_search<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
             }
             "--offset" if i + 1 < args.len() => {
                 let Ok(v) = args[i + 1].as_ref().parse::<usize>() else {
-                    let _ = writeln!(stderr, "invalid --offset value");
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_ARGUMENT",
+                        "invalid --offset value",
+                        "请传入非负整数（如 --offset 20）。",
+                    );
                     return 2;
                 };
                 offset = v;
                 i += 2;
             }
+            "--max-tokens" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].as_ref().parse::<usize>() else {
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_ARGUMENT",
+                        "invalid --max-tokens value",
+                        "请传入正整数（如 --max-tokens 3000）。",
+                    );
+                    return 2;
+                };
+                max_tokens = Some(v.max(100));
+                i += 2;
+            }
+            "--snippet-chars" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].as_ref().parse::<usize>() else {
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_ARGUMENT",
+                        "invalid --snippet-chars value",
+                        "请传入正整数（如 --snippet-chars 160）。",
+                    );
+                    return 2;
+                };
+                snippet_chars = v.clamp(20, 4000);
+                i += 2;
+            }
+            "--dedup" => {
+                dedup = true;
+                i += 1;
+            }
+            "--no-dedup" => {
+                dedup = false;
+                i += 1;
+            }
+            "--max-other-paths" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].as_ref().parse::<usize>() else {
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_ARGUMENT",
+                        "invalid --max-other-paths value",
+                        "请传入非负整数（如 --max-other-paths 5）。",
+                    );
+                    return 2;
+                };
+                max_other_paths = v.min(50);
+                i += 2;
+            }
             "--min-width" if i + 1 < args.len() => {
                 let Ok(v) = args[i + 1].as_ref().parse::<u32>() else {
-                    let _ = writeln!(stderr, "invalid --min-width value");
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_ARGUMENT",
+                        "invalid --min-width value",
+                        "请传入非负像素整数。",
+                    );
                     return 2;
                 };
                 min_width = Some(v);
@@ -674,7 +1030,13 @@ fn run_search<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
             }
             "--min-height" if i + 1 < args.len() => {
                 let Ok(v) = args[i + 1].as_ref().parse::<u32>() else {
-                    let _ = writeln!(stderr, "invalid --min-height value");
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_ARGUMENT",
+                        "invalid --min-height value",
+                        "请传入非负像素整数。",
+                    );
                     return 2;
                 };
                 min_height = Some(v);
@@ -722,28 +1084,52 @@ fn run_search<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
                 json_mode = true;
                 i += 1;
             }
+            "--" => {
+                i += 1;
+                while i < args.len() {
+                    query_parts.push(args[i].as_ref().to_string());
+                    i += 1;
+                }
+            }
             other if !other.starts_with("--") => {
                 query_parts.push(other.to_string());
                 i += 1;
             }
             unknown => {
-                let _ = writeln!(stderr, "unknown or incomplete flag for search: {unknown}");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown or incomplete flag for search: {unknown}"),
+                    "运行 `wispseek search --help` 查看全部支持的参数。",
+                );
                 return 2;
             }
         }
     }
 
     let Some(db) = db_path else {
-        let _ = writeln!(stderr, "search requires --db <path>");
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "INVALID_ARGUMENT",
+            "search requires --db <path>",
+            "请传入 SQLite 索引库路径，如 `wispseek search --db index.db 关键词`。",
+        );
         return 2;
     };
-    let query = query_parts.join(" ");
 
     let store = match Store::open(&db) {
         Ok(s) => s,
         Err(err) => {
-            let _ = writeln!(stderr, "failed to open db: {err}");
-            return 1;
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "DB_ERROR",
+                format!("failed to open db: {err}"),
+                "确认索引库路径存在且可访问，可运行 `wispseek doctor --db <db>` 检查。",
+            );
+            return 2;
         }
     };
 
@@ -760,40 +1146,139 @@ fn run_search<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
         sort_by,
         ..SearchFilter::default()
     };
-    let result = match store.search_filtered(&query, limit, offset, &filter) {
-        Ok(r) => r,
-        Err(SearchError::BadQuery(err)) => {
-            let _ = writeln!(stderr, "query syntax error: {err}");
+
+    // Batch mode via `--queries-file <txt|json>`
+    if let Some(qf) = queries_file {
+        let specs = match parse_queries_file(&qf, &filter, limit) {
+            Ok(s) => s,
+            Err(msg) => {
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_QUERIES_FILE",
+                    msg,
+                    "queries-file 支持每行一条关键词（# 开头为注释）或 JSON 数组。",
+                );
+                return 2;
+            }
+        };
+        if specs.len() > 200 {
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "INVALID_ARGUMENT",
+                format!("queries-file contains {} queries (max 200)", specs.len()),
+                "请将批量查询文件拆分为每批不超过 200 条。",
+            );
             return 2;
         }
-        Err(SearchError::Storage(err)) => {
-            let _ = writeln!(stderr, "search failed: {err}");
-            return 1;
+        let batch = execute_agent_search_batch(
+            &store,
+            &specs,
+            max_tokens,
+            snippet_chars,
+            dedup,
+            max_other_paths,
+        );
+        let all_errored =
+            !batch.results.is_empty() && batch.results.iter().all(|r| r.error.is_some());
+        if json_mode {
+            if let Ok(json) = serde_json::to_string(&batch) {
+                let _ = writeln!(stdout, "{json}");
+            }
+        } else {
+            let _ = writeln!(
+                stdout,
+                "batch queries: {} | total returned: {} | truncated: {}",
+                batch.query_count, batch.total_returned, batch.truncated
+            );
+            for item in &batch.results {
+                let _ = writeln!(stdout, "\n=== Query: {} ===", item.query);
+                if let Some(ref err) = item.error {
+                    let _ = writeln!(
+                        stdout,
+                        "  ERROR [{}]: {} ({})",
+                        err.code, err.message, err.hint
+                    );
+                } else if let Some(ref res) = item.result {
+                    let _ = writeln!(stdout, "  hits: {} (showing {})", res.total, res.returned);
+                    if let Some(ref hint) = res.hint {
+                        let _ = writeln!(stdout, "  hint: {hint}");
+                    }
+                    for hit in &res.hits {
+                        let one_line = hit.snippet.replace(['\r', '\n'], " ");
+                        if let Some(c) = hit.copies {
+                            let _ =
+                                writeln!(stdout, "  [{:.3}] {} (x{c} copies)", hit.score, hit.path);
+                        } else {
+                            let _ = writeln!(stdout, "  [{:.3}] {}", hit.score, hit.path);
+                        }
+                        if !one_line.is_empty() {
+                            let _ = writeln!(stdout, "    {one_line}");
+                        }
+                    }
+                }
+            }
+        }
+        return if all_errored {
+            2
+        } else if batch.total_returned > 0 {
+            0
+        } else {
+            1
+        };
+    }
+
+    let query = query_parts.join(" ");
+    let opts = AgentSearchOptions {
+        limit,
+        offset,
+        max_tokens,
+        snippet_chars,
+        dedup,
+        max_other_paths,
+    };
+
+    let result = match execute_agent_search(&store, &query, &filter, &opts) {
+        Ok(r) => r,
+        Err(err) => {
+            let se = structured_search_error(&err);
+            emit_cli_error(stderr, json_mode, &se.code, se.message, se.hint);
+            return 2;
         }
     };
 
     if json_mode {
-        if let Ok(json) = serde_json::to_string_pretty(&result) {
+        if let Ok(json) = serde_json::to_string(&result) {
             let _ = writeln!(stdout, "{json}");
         }
-        return 0;
-    }
-
-    let _ = writeln!(
-        stdout,
-        "hits: {} (showing {}, offset {})",
-        result.total,
-        result.hits.len(),
-        result.offset
-    );
-    for hit in &result.hits {
-        let one_line = hit.snippet.replace(['\r', '\n'], " ");
-        let _ = writeln!(stdout, "\n[{:.3}] {}", hit.score, hit.path);
-        if !one_line.is_empty() {
-            let _ = writeln!(stdout, "  {one_line}");
+    } else {
+        let _ = writeln!(
+            stdout,
+            "hits: {} (showing {}, offset {})",
+            result.total, result.returned, result.offset
+        );
+        if let Some(ref hint) = result.hint {
+            let _ = writeln!(stdout, "hint: {hint}");
+        }
+        for hit in &result.hits {
+            let one_line = hit.snippet.replace(['\r', '\n'], " ");
+            if let Some(c) = hit.copies {
+                let _ = writeln!(stdout, "\n[{:.3}] {} (x{c} copies)", hit.score, hit.path);
+            } else {
+                let _ = writeln!(stdout, "\n[{:.3}] {}", hit.score, hit.path);
+            }
+            if !one_line.is_empty() {
+                let _ = writeln!(stdout, "  {one_line}");
+            }
         }
     }
-    0
+
+    if result.total > 0 {
+        0
+    } else {
+        1
+    }
 }
 
 fn run_status<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
@@ -806,6 +1291,7 @@ fn run_status<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
                 db_path = Some(PathBuf::from(args[i + 1].as_ref()));
                 i += 2;
             }
+            "--json" => i += 1,
             unknown => {
                 let _ = writeln!(stderr, "unknown or incomplete flag for status: {unknown}");
                 return 2;
@@ -822,7 +1308,7 @@ fn run_status<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
         Ok(s) => s,
         Err(err) => {
             let _ = writeln!(stderr, "failed to open db: {err}");
-            return 1;
+            return 2;
         }
     };
 
@@ -835,7 +1321,7 @@ fn run_status<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
         }
         Err(err) => {
             let _ = writeln!(stderr, "status failed: {err}");
-            1
+            2
         }
     }
 }
@@ -844,7 +1330,7 @@ fn run_config<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
     if args.is_empty() {
         let _ = writeln!(
             stderr,
-            "usage: wispseek config <export|import> --db <path> [--file <json>]"
+            "usage: wispseek config <export|import|set-semantic> --db <path> [--file <json>] [--json]"
         );
         return 2;
     }
@@ -853,6 +1339,7 @@ fn run_config<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
     let mut file_path: Option<PathBuf> = None;
     let mut endpoint: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut json_mode = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_ref() {
@@ -872,22 +1359,44 @@ fn run_config<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
                 model = Some(args[i + 1].as_ref().to_string());
                 i += 2;
             }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
             unknown => {
-                let _ = writeln!(stderr, "unknown flag for config: {unknown}");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown flag for config: {unknown}"),
+                    "用法：wispseek config <export|import|set-semantic> --db <path> [--file <json>] [--json]",
+                );
                 return 2;
             }
         }
     }
 
     let Some(db) = db_path else {
-        let _ = writeln!(stderr, "config requires --db <path>");
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "INVALID_ARGUMENT",
+            "config requires --db <path>",
+            "请传入 --db <SQLite路径>。",
+        );
         return 2;
     };
     let mut store = match Store::open(&db) {
         Ok(s) => s,
         Err(err) => {
-            let _ = writeln!(stderr, "failed to open db: {err}");
-            return 1;
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "DB_ERROR",
+                format!("failed to open db: {err}"),
+                "确认数据库路径可访问。",
+            );
+            return 2;
         }
     };
 
@@ -896,47 +1405,111 @@ fn run_config<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
             Ok(json) => {
                 if let Some(fp) = file_path {
                     if let Err(err) = fs::write(&fp, &json) {
-                        let _ = writeln!(stderr, "write config failed: {err}");
-                        return 1;
+                        emit_cli_error(
+                            stderr,
+                            json_mode,
+                            "IO_ERROR",
+                            format!("write config failed: {err}"),
+                            "检查输出文件路径与写入权限。",
+                        );
+                        return 2;
                     }
-                    let _ = writeln!(stdout, "exported config to {}", fp.display());
+                    if json_mode {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            json!({ "ok": true, "action": "export", "file": fp.display().to_string() })
+                        );
+                    } else {
+                        let _ = writeln!(stdout, "exported config to {}", fp.display());
+                    }
                 } else {
                     let _ = writeln!(stdout, "{json}");
                 }
                 0
             }
             Err(err) => {
-                let _ = writeln!(stderr, "export failed: {err}");
-                1
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "CONFIG_ERROR",
+                    format!("export failed: {err}"),
+                    "检查索引库完整性。",
+                );
+                2
             }
         },
         "import" => {
             let Some(fp) = file_path else {
-                let _ = writeln!(stderr, "config import requires --file <json>");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    "config import requires --file <json>",
+                    "请传入由 `config export` 导出的 JSON 文件路径。",
+                );
                 return 2;
             };
             let raw = match fs::read_to_string(&fp) {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = writeln!(stderr, "read config failed: {err}");
-                    return 1;
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "IO_ERROR",
+                        format!("read config failed: {err}"),
+                        "检查配置文件路径与读取权限。",
+                    );
+                    return 2;
                 }
             };
             if let Err(err) = store.import_config_json(&raw) {
-                let _ = writeln!(stderr, "import failed: {err}");
-                return 1;
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "CONFIG_ERROR",
+                    format!("import failed: {err}"),
+                    "确认配置文件为合法 JSON。",
+                );
+                return 2;
             }
-            let _ = writeln!(stdout, "imported config from {}", fp.display());
+            if json_mode {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({ "ok": true, "action": "import", "file": fp.display().to_string() })
+                );
+            } else {
+                let _ = writeln!(stdout, "imported config from {}", fp.display());
+            }
             0
         }
         "set-semantic" => {
             let ep = endpoint.as_deref().unwrap_or("");
             let mdl = model.as_deref().unwrap_or("bge-m3");
             if let Err(err) = store.set_semantic_config(ep, mdl) {
-                let _ = writeln!(stderr, "set-semantic failed: {err}");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("set-semantic failed: {err}"),
+                    "仅允许本机回环地址（http://127.0.0.1:... 或 http://localhost:...）。",
+                );
                 return 2;
             }
-            if ep.is_empty() {
+            if json_mode {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "action": "set-semantic",
+                        "enabled": !ep.is_empty(),
+                        "endpoint": ep,
+                        "model": mdl
+                    })
+                );
+            } else if ep.is_empty() {
                 let _ = writeln!(stdout, "semantic rerank disabled");
             } else {
                 let _ = writeln!(stdout, "semantic rerank configured: {ep} (model={mdl})");
@@ -944,7 +1517,13 @@ fn run_config<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
             0
         }
         other => {
-            let _ = writeln!(stderr, "unknown config action: {other}");
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "INVALID_ARGUMENT",
+                format!("unknown config action: {other}"),
+                "支持的子操作：export、import、set-semantic。",
+            );
             2
         }
     }
@@ -952,6 +1531,7 @@ fn run_config<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
 
 fn run_reset<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     let mut db_path: Option<PathBuf> = None;
+    let mut json_mode = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_ref() {
@@ -959,28 +1539,64 @@ fn run_reset<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
                 db_path = Some(PathBuf::from(args[i + 1].as_ref()));
                 i += 2;
             }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
             unknown => {
-                let _ = writeln!(stderr, "unknown flag for reset: {unknown}");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown flag for reset: {unknown}"),
+                    "用法：wispseek reset --db <path> [--json]",
+                );
                 return 2;
             }
         }
     }
     let Some(db) = db_path else {
-        let _ = writeln!(stderr, "reset requires --db <path>");
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "INVALID_ARGUMENT",
+            "reset requires --db <path>",
+            "请传入 --db <SQLite路径>。",
+        );
         return 2;
     };
     let mut store = match Store::open(&db) {
         Ok(s) => s,
         Err(err) => {
-            let _ = writeln!(stderr, "failed to open db: {err}");
-            return 1;
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "DB_ERROR",
+                format!("failed to open db: {err}"),
+                "确认数据库路径可访问。",
+            );
+            return 2;
         }
     };
     if let Err(err) = store.reset_index() {
-        let _ = writeln!(stderr, "reset failed: {err}");
-        return 1;
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "DB_ERROR",
+            format!("reset failed: {err}"),
+            "检查数据库是否被其他进程独占锁定。",
+        );
+        return 2;
     }
-    let _ = writeln!(stdout, "index reset completed");
+    if json_mode {
+        let _ = writeln!(
+            stdout,
+            "{}",
+            json!({ "ok": true, "action": "reset", "db": db.display().to_string() })
+        );
+    } else {
+        let _ = writeln!(stdout, "index reset completed");
+    }
     0
 }
 
@@ -997,6 +1613,7 @@ fn run_optimize<S: AsRef<str>>(
                 db_path = Some(PathBuf::from(args[i + 1].as_ref()));
                 i += 2;
             }
+            "--json" => i += 1,
             unknown => {
                 let _ = writeln!(stderr, "unknown flag for optimize: {unknown}");
                 return 2;
@@ -1011,7 +1628,7 @@ fn run_optimize<S: AsRef<str>>(
         Ok(s) => s,
         Err(err) => {
             let _ = writeln!(stderr, "failed to open db: {err}");
-            return 1;
+            return 2;
         }
     };
     match store.optimize() {
@@ -1023,7 +1640,7 @@ fn run_optimize<S: AsRef<str>>(
         }
         Err(err) => {
             let _ = writeln!(stderr, "optimize failed: {err}");
-            1
+            2
         }
     }
 }
@@ -1037,6 +1654,7 @@ fn run_doctor<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
                 db_path = Some(PathBuf::from(args[i + 1].as_ref()));
                 i += 2;
             }
+            "--json" => i += 1,
             unknown => {
                 let _ = writeln!(stderr, "unknown flag for doctor: {unknown}");
                 return 2;
@@ -1101,7 +1719,7 @@ fn run_doctor<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
             }
             Err(err) => {
                 let _ = writeln!(stderr, "doctor failed to open db: {err}");
-                return 1;
+                return 2;
             }
         }
     } else {
@@ -1128,11 +1746,20 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut limit: usize = 50;
     let mut regex_mode = false;
+    let mut json_mode = false;
     let mut needle_parts: Vec<String> = Vec::new();
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_ref() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek direct --roots <dir...> [--regex] [--limit <n>] [--json] <query>\n\
+                     Exit codes: 0 = hits found, 1 = zero hits, 2 = error"
+                );
+                return 0;
+            }
             "--root" if i + 1 < args.len() => {
                 roots.push(PathBuf::from(args[i + 1].as_ref()));
                 i += 2;
@@ -1156,9 +1783,19 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
                 regex_mode = true;
                 i += 1;
             }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
             "--limit" if i + 1 < args.len() => {
                 let Ok(v) = args[i + 1].as_ref().parse::<usize>() else {
-                    let _ = writeln!(stderr, "invalid --limit value");
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_ARGUMENT",
+                        "invalid --limit value",
+                        "请传入正整数（如 --limit 50）。",
+                    );
                     return 2;
                 };
                 limit = v.max(1);
@@ -1176,7 +1813,13 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
                 i += 1;
             }
             unknown => {
-                let _ = writeln!(stderr, "unknown flag for direct: {unknown}");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown flag for direct: {unknown}"),
+                    "运行 `wispseek direct --help` 查看可用参数。",
+                );
                 return 2;
             }
         }
@@ -1184,7 +1827,13 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
 
     let needle = needle_parts.join(" ");
     if roots.is_empty() || needle.trim().is_empty() {
-        let _ = writeln!(stderr, "direct requires --roots <dir...> and a search term");
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "INVALID_ARGUMENT",
+            "direct requires --roots <dir...> and a search term",
+            "用法：wispseek direct --roots <目录> <关键词> [--json]",
+        );
         return 2;
     }
 
@@ -1196,7 +1845,13 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
         {
             Ok(re) => Some(re),
             Err(err) => {
-                let _ = writeln!(stderr, "invalid regex: {err}");
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "BAD_QUERY",
+                    format!("invalid regex: {err}"),
+                    "检查正则括号、转义符是否配对，或去掉 --regex 使用字面检索。",
+                );
                 return 2;
             }
         }
@@ -1208,6 +1863,7 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
     let needle_low = needle.to_lowercase();
     let hl = vec![needle.clone()];
     let mut hits = 0usize;
+    let mut json_hits: Vec<Value> = Vec::new();
 
     for file in &scan.files {
         if !is_text_like(&file.path) {
@@ -1217,24 +1873,50 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
             continue;
         };
         let (safe_text, _) = crate::secrets::redact_secrets(&extracted.text);
-        if let Some(ref re) = compiled_re {
-            if let Some(span) = highlight_regex_span(&safe_text, re, 80) {
-                hits += 1;
-                if hits <= limit {
-                    let snippet = span.replace(['\r', '\n'], " ");
+        let matched_snip = if let Some(ref re) = compiled_re {
+            highlight_regex_span(&safe_text, re, 80).map(|s| s.replace(['\r', '\n'], " "))
+        } else if safe_text.to_lowercase().contains(&needle_low) {
+            Some(highlight_span(&safe_text, &hl, 80).replace(['\r', '\n'], " "))
+        } else {
+            None
+        };
+        if let Some(snippet) = matched_snip {
+            hits += 1;
+            if hits <= limit {
+                if json_mode {
+                    json_hits.push(json!({
+                        "path": file.path.display().to_string(),
+                        "snippet": snippet
+                    }));
+                } else {
                     let _ = writeln!(stdout, "{}\n  {}", file.path.display(), snippet);
                 }
             }
-        } else if safe_text.to_lowercase().contains(&needle_low) {
-            hits += 1;
-            if hits <= limit {
-                let snippet = highlight_span(&safe_text, &hl, 80).replace(['\r', '\n'], " ");
-                let _ = writeln!(stdout, "{}\n  {}", file.path.display(), snippet);
-            }
         }
     }
-    let _ = writeln!(stdout, "\ndirect hits: {hits} (zero index writes)");
-    0
+    if json_mode {
+        let truncated = hits > json_hits.len();
+        let mut payload = json!({
+            "total": hits,
+            "returned": json_hits.len(),
+            "truncated": truncated,
+            "zero_index_writes": true,
+            "hits": json_hits
+        });
+        if hits == 0 {
+            payload["hint"] = json!(
+                "direct 仅扫描纯文本文件；若需检索 PDF/Word/WPS/Excel 等二进制文档，请使用 `wispseek index` + `wispseek search`。"
+            );
+        }
+        let _ = writeln!(stdout, "{payload}");
+    } else {
+        let _ = writeln!(stdout, "\ndirect hits: {hits} (zero index writes)");
+    }
+    if hits > 0 {
+        0
+    } else {
+        1
+    }
 }
 
 fn run_mcp<S: AsRef<str>>(args: &[S], stderr: &mut impl Write) -> i32 {
@@ -1281,6 +1963,7 @@ fn run_bench<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
                 files_count = v.max(1);
                 i += 2;
             }
+            "--json" => i += 1,
             unknown => {
                 let _ = writeln!(stderr, "unknown flag for bench: {unknown}");
                 return 2;
@@ -1626,5 +2309,171 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&db_dir);
+    }
+
+    #[test]
+    fn cli_agent_exit_codes_json_coverage_dedup_and_queries_file() {
+        let root = make_tmp_dir_agent("agent-cli");
+        let db_dir = make_tmp_dir_agent("agent-cli-db");
+        let db = db_dir.join("idx.db");
+        let dup_dir = root.join("backup");
+        fs::create_dir_all(&dup_dir).expect("mkdir");
+
+        let shared = "集团2026年度安全生产巡察整改台账与预算审批细则";
+        fs::write(root.join("台账.txt"), shared).expect("main");
+        fs::write(dup_dir.join("台账_副本1.txt"), shared).expect("dup1");
+        fs::write(dup_dir.join("台账_副本2.txt"), shared).expect("dup2");
+        fs::write(root.join("合同.txt"), "工程招投标合同审批单").expect("c");
+
+        let db_str = db.to_string_lossy().into_owned();
+        let root_str = root.to_string_lossy().into_owned();
+
+        // 1) scan --json
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(
+                &["scan", "--roots", &root_str, "--json"],
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let scan_val: Value = serde_json::from_slice(&out).expect("scan json");
+        assert_eq!(scan_val["files"], 4);
+
+        // 2) index --json
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run(
+                &["index", "--db", &db_str, "--roots", &root_str, "--json"],
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+
+        // 3) search --json --dedup -> exit 0, copies=3, freshness present
+        out.clear();
+        err.clear();
+        let code_hit = run(
+            &[
+                "search",
+                "--db",
+                &db_str,
+                "--json",
+                "--dedup",
+                "--max-tokens",
+                "3000",
+                "安全生产",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code_hit, 0);
+        let hit_val: Value = serde_json::from_slice(&out).expect("search json");
+        assert_eq!(hit_val["total"], 3);
+        assert_eq!(hit_val["returned"], 1);
+        assert_eq!(hit_val["dedup_folded"], 2);
+        assert_eq!(hit_val["hits"][0]["copies"], 3);
+        assert!(hit_val["index_updated_at"].as_i64().unwrap_or(0) > 0);
+        assert!(hit_val["stale_seconds"].as_u64().is_some());
+
+        // 4) search zero hits -> exit 1 + actionable hint
+        out.clear();
+        err.clear();
+        let code_zero = run(
+            &[
+                "search",
+                "--db",
+                &db_str,
+                "--json",
+                "不存在的超级长句子零命中测试",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code_zero, 1);
+        let zero_val: Value = serde_json::from_slice(&out).expect("zero json");
+        assert_eq!(zero_val["total"], 0);
+        assert!(zero_val["hint"].as_str().unwrap().contains("短词"));
+
+        // 5) search syntax error -> exit 2 + structured JSON error on stderr
+        out.clear();
+        err.clear();
+        let code_err = run(
+            &["search", "--db", &db_str, "--json", "(unclosed"],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code_err, 2);
+        let err_val: Value = serde_json::from_slice(&err).expect("structured stderr json");
+        assert_eq!(err_val["error"]["code"], "BAD_QUERY");
+        assert!(err_val["error"]["hint"].as_str().is_some());
+
+        // 6) search --queries-file (line-delimited) -> exit 0
+        let qfile = db_dir.join("queries.txt");
+        fs::write(&qfile, "# comment\n安全生产\n招投标\n不存在词\n").expect("qfile");
+        let qfile_str = qfile.to_string_lossy().into_owned();
+        out.clear();
+        err.clear();
+        let code_batch = run(
+            &[
+                "search",
+                "--db",
+                &db_str,
+                "--queries-file",
+                &qfile_str,
+                "--dedup",
+                "--json",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code_batch, 0);
+        let batch_val: Value = serde_json::from_slice(&out).expect("batch json");
+        assert_eq!(batch_val["query_count"], 3);
+        assert_eq!(batch_val["total_returned"], 2);
+
+        // 7) direct --json -> exit 0 on hit, exit 1 on zero hits
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run(
+                &["direct", "--roots", &root_str, "--json", "招投标"],
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let d_hit: Value = serde_json::from_slice(&out).expect("direct json");
+        assert_eq!(d_hit["total"], 1);
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run(
+                &["direct", "--roots", &root_str, "--json", "完全不存在"],
+                &mut out,
+                &mut err
+            ),
+            1
+        );
+
+        // 8) reset --json
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run(&["reset", "--db", &db_str, "--json"], &mut out, &mut err),
+            0
+        );
+        let r_val: Value = serde_json::from_slice(&out).expect("reset json");
+        assert_eq!(r_val["ok"], true);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&db_dir);
+    }
+
+    fn make_tmp_dir_agent(label: &str) -> PathBuf {
+        make_temp_dir(label)
     }
 }
