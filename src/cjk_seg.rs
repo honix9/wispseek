@@ -141,6 +141,9 @@ pub fn segment_cjk_for_fts(run: &str) -> Vec<String> {
         return vec![run.to_string()];
     }
 
+    // Deliberately capped at max_len = 2 (unlike `segment_cjk` which uses max_len = 4 for
+    // post-retrieval boundary scoring): keeping FTS5 tokens at 2-char morphemes preserves
+    // sub-word recall (e.g. `合作` inside `战略合作协议`) and index compatibility. Do NOT merge.
     // Forward Maximum Matching (max_len = 2)
     let mut fmm: Vec<&str> = Vec::with_capacity(n);
     let mut i = 0usize;

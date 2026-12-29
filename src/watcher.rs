@@ -1,4 +1,9 @@
 //! Event-driven filesystem watcher with debounced batching and reconciliation.
+//!
+//! On Windows, uses a native zero-spin I/O Completion Port (`CreateIoCompletionPort` +
+//! `ReadDirectoryChangesW`) listener that strictly drops broken/disconnected directory handles
+//! and skips noisy metadata-only flags (`ATTRIBUTES`/`SECURITY`), eliminating the `notify 6.x`
+//! `handle_event` APC spin-loop bug. On Unix/macOS, delegates to `notify::RecommendedWatcher`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,36 +13,64 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use notify::{
-    Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-};
-
 use crate::errkind::{AppError, ErrorKind};
 use crate::index::{ScanStats, Store};
+
+/// Default file-count threshold above which background periodic/wake full-disk reconciles
+/// are skipped in favor of real-time incremental events and explicit user-triggered scans.
+pub const DEFAULT_RECONCILE_MAX_FILES: usize = 25_000;
+
+/// Maximum buffered paths per debounce cycle before backpressure caps growth.
+const MAX_PENDING_WATCH_PATHS: usize = 10_000;
+
+/// Raw events per second above which the flusher applies brief backpressure to avoid CPU burn.
+const STORM_EVENTS_PER_SEC: usize = 5_000;
 
 /// Configuration for debounced file watching and periodic reconciliation.
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
     /// Quiet window used to coalesce bursts of edits before flushing to SQLite.
     pub debounce: Duration,
-    /// Interval between full background reconciliations (`None` disables timer).
+    /// Interval between background reconciliations (`None` disables timer).
     pub reconcile_interval: Option<Duration>,
+    /// Skip background periodic reconciles when tracked files exceed this count.
+    pub reconcile_max_files: usize,
+    /// Skip background periodic reconciles when any root is a full drive root (e.g. `C:\`, `D:\`).
+    pub skip_drive_root_reconcile: bool,
 }
 
 impl Default for WatchConfig {
     fn default() -> Self {
         Self {
             debounce: Duration::from_millis(350),
-            reconcile_interval: Some(Duration::from_secs(600)),
+            reconcile_interval: Some(Duration::from_secs(7_200)),
+            reconcile_max_files: DEFAULT_RECONCILE_MAX_FILES,
+            skip_drive_root_reconcile: true,
         }
     }
+}
+
+/// Returns `true` if background full-index reconciliation (periodic timer or wake-from-sleep)
+/// should be skipped to prevent multi-minute CPU spikes on full-drive or large indexes.
+pub fn should_skip_background_full_reconcile(
+    roots: &[PathBuf],
+    tracked_files: usize,
+    config: &WatchConfig,
+) -> bool {
+    if roots.is_empty() {
+        return true;
+    }
+    if config.skip_drive_root_reconcile && roots.iter().any(|r| is_drive_root(r)) {
+        return true;
+    }
+    tracked_files > config.reconcile_max_files
 }
 
 /// Active background watcher that applies debounced incremental updates to a shared [`Store`].
 pub struct WatchHandle {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-    _watcher: RecommendedWatcher,
+    backend: Option<WatcherBackend>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -53,36 +86,17 @@ impl WatchHandle {
             (roots, cfg)
         };
 
-        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
-        let mut watcher = RecommendedWatcher::new(
-            move |res| {
-                let _ = tx.send(res);
-            },
-            NotifyConfig::default(),
-        )
-        .map_err(|err| AppError::with_source(ErrorKind::Io, "create filesystem watcher", err))?;
-
+        let mut watch_targets: Vec<(PathBuf, bool, bool)> = Vec::new();
         for root in &roots {
             let targets = crate::disks::expand_safe_watch_targets(root, &scan_cfg);
             let is_expanded = targets.len() > 1;
             for (target_path, recursive) in targets {
-                let mode = if recursive {
-                    RecursiveMode::Recursive
-                } else {
-                    RecursiveMode::NonRecursive
-                };
-                if let Err(err) = watcher.watch(&target_path, mode) {
-                    // When watching expanded system-drive folders, skip inaccessible OS folders gracefully.
-                    if !is_expanded {
-                        return Err(AppError::with_source(
-                            ErrorKind::Io,
-                            format!("watch root {}", target_path.display()),
-                            err,
-                        ));
-                    }
-                }
+                watch_targets.push((target_path, recursive, is_expanded));
             }
         }
+
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        let backend = WatcherBackend::start(&watch_targets, tx)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -101,7 +115,7 @@ impl WatchHandle {
         Ok(Self {
             stop,
             paused,
-            _watcher: watcher,
+            backend: Some(backend),
             worker: Some(worker),
         })
     }
@@ -124,6 +138,9 @@ impl WatchHandle {
     /// Stops the background watcher thread cleanly (blocking until it exits).
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(backend) = self.backend.take() {
+            backend.stop();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -132,9 +149,16 @@ impl WatchHandle {
     /// Signals the background watcher thread to exit without blocking the caller (ideal for UI threads).
     pub fn stop_async(mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.worker.take() {
+        let backend = self.backend.take();
+        let worker = self.worker.take();
+        if backend.is_some() || worker.is_some() {
             let _ = thread::spawn(move || {
-                let _ = handle.join();
+                if let Some(b) = backend {
+                    b.stop();
+                }
+                if let Some(handle) = worker {
+                    let _ = handle.join();
+                }
             });
         }
     }
@@ -143,11 +167,594 @@ impl WatchHandle {
 impl Drop for WatchHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(backend) = self.backend.take() {
+            backend.stop();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
     }
 }
+
+// =============================================================================
+// Platform watcher backend
+// =============================================================================
+
+#[cfg(windows)]
+mod platform_backend {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+        FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, INFINITE, THREAD_MODE_BACKGROUND_BEGIN,
+        THREAD_MODE_BACKGROUND_END,
+    };
+    use windows_sys::Win32::System::IO::{
+        CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus,
+        OVERLAPPED,
+    };
+
+    /// Completion key reserved for shutdown wakeup.
+    const STOP_KEY: usize = 0;
+
+    /// 64 KiB 4-byte-aligned buffer (safe upper limit for both NTFS and SMB).
+    const BUF_U32_LEN: usize = 16_384;
+
+    /// Consecutive overflow / zero-byte completions before dropping a noisy watch handle.
+    const MAX_CONSECUTIVE_OVERFLOWS: u32 = 8;
+
+    /// Only subscribe to real content/name mutations (skip noisy ATTRIBUTES/SECURITY/CREATION
+    /// updates fired constantly by Windows Defender, Search Indexer, and Explorer thumbnails).
+    const WATCH_NOTIFY_FLAGS: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+    struct WatchSlot {
+        overlapped: OVERLAPPED,
+        buffer: Vec<u32>,
+        handle: HANDLE,
+        dir: PathBuf,
+        recursive: bool,
+        pending: bool,
+        consecutive_overflows: u32,
+    }
+
+    // SAFETY: `WatchSlot` is created on the setup thread and moved exclusively to the single IOCP
+    // worker thread before any I/O is armed; no concurrent access ever occurs.
+    unsafe impl Send for WatchSlot {}
+
+    /// Native Windows IOCP directory watcher with strict error-code termination (zero spin).
+    pub(super) struct WatcherBackend {
+        iocp_raw: usize,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl WatcherBackend {
+        pub(super) fn start(
+            targets: &[(PathBuf, bool, bool)],
+            tx: mpsc::Sender<PathBuf>,
+        ) -> Result<Self, AppError> {
+            let iocp = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
+            if iocp.is_null() {
+                return Err(AppError::new(
+                    ErrorKind::Io,
+                    format!("create I/O completion port failed (win32 err {})", unsafe {
+                        GetLastError()
+                    }),
+                ));
+            }
+
+            let mut slots: HashMap<usize, Box<WatchSlot>> = HashMap::new();
+            let mut next_key: usize = 1;
+
+            for (target_path, recursive, is_expanded) in targets {
+                match open_dir_watch_handle(target_path) {
+                    Ok(handle) => {
+                        let key = next_key;
+                        next_key += 1;
+                        let assoc = unsafe { CreateIoCompletionPort(handle, iocp, key, 0) };
+                        if assoc.is_null() {
+                            let err = unsafe { GetLastError() };
+                            unsafe {
+                                CloseHandle(handle);
+                            }
+                            if !*is_expanded {
+                                cleanup_slots_unarmed(&mut slots);
+                                unsafe {
+                                    CloseHandle(iocp);
+                                }
+                                return Err(AppError::new(
+                                    ErrorKind::Io,
+                                    format!(
+                                        "associate watch handle {} with IOCP failed (win32 err {err})",
+                                        target_path.display()
+                                    ),
+                                ));
+                            }
+                            continue;
+                        }
+                        slots.insert(
+                            key,
+                            Box::new(WatchSlot {
+                                overlapped: unsafe { zeroed() },
+                                buffer: vec![0u32; BUF_U32_LEN],
+                                handle,
+                                dir: target_path.clone(),
+                                recursive: *recursive,
+                                pending: false,
+                                consecutive_overflows: 0,
+                            }),
+                        );
+                    }
+                    Err(err_code) => {
+                        if !*is_expanded {
+                            cleanup_slots_unarmed(&mut slots);
+                            unsafe {
+                                CloseHandle(iocp);
+                            }
+                            return Err(AppError::new(
+                                ErrorKind::Io,
+                                format!(
+                                    "watch root {} failed (win32 err {err_code})",
+                                    target_path.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let iocp_raw = iocp as usize;
+
+            let thread = thread::Builder::new()
+                .name("wispseek-win-iocp".to_string())
+                .spawn(move || {
+                    iocp_watch_loop(iocp_raw as HANDLE, slots, tx, stop_bg);
+                })
+                .map_err(|err| {
+                    unsafe {
+                        CloseHandle(iocp);
+                    }
+                    AppError::with_source(ErrorKind::Internal, "spawn Windows IOCP watcher", err)
+                })?;
+
+            Ok(Self {
+                iocp_raw,
+                stop,
+                thread: Some(thread),
+            })
+        }
+
+        pub(super) fn stop(mut self) {
+            self.stop_inner();
+        }
+
+        fn stop_inner(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if self.iocp_raw != 0 {
+                unsafe {
+                    let _ = PostQueuedCompletionStatus(
+                        self.iocp_raw as HANDLE,
+                        0,
+                        STOP_KEY,
+                        null_mut(),
+                    );
+                }
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            if self.iocp_raw != 0 {
+                unsafe {
+                    CloseHandle(self.iocp_raw as HANDLE);
+                }
+                self.iocp_raw = 0;
+            }
+        }
+    }
+
+    impl Drop for WatcherBackend {
+        fn drop(&mut self) {
+            self.stop_inner();
+        }
+    }
+
+    fn open_dir_watch_handle(path: &Path) -> Result<HANDLE, u32> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(handle)
+        }
+    }
+
+    fn cleanup_slots_unarmed(slots: &mut HashMap<usize, Box<WatchSlot>>) {
+        for (_, slot) in slots.drain() {
+            unsafe {
+                CloseHandle(slot.handle);
+            }
+        }
+    }
+
+    fn close_and_remove_slot(slots: &mut HashMap<usize, Box<WatchSlot>>, key: usize) {
+        if let Some(slot) = slots.remove(&key) {
+            unsafe {
+                CloseHandle(slot.handle);
+            }
+        }
+    }
+
+    fn arm_read(slot: &mut WatchSlot) -> bool {
+        slot.overlapped = unsafe { zeroed() };
+        let byte_len = (slot.buffer.len() * size_of::<u32>()) as u32;
+        let ret = unsafe {
+            ReadDirectoryChangesW(
+                slot.handle,
+                slot.buffer.as_mut_ptr().cast(),
+                byte_len,
+                if slot.recursive { 1 } else { 0 },
+                WATCH_NOTIFY_FLAGS,
+                null_mut(),
+                &mut slot.overlapped,
+                None,
+            )
+        };
+        if ret != 0 {
+            slot.pending = true;
+            true
+        } else {
+            slot.pending = false;
+            false
+        }
+    }
+
+    fn begin_cancel_all(slots: &mut HashMap<usize, Box<WatchSlot>>) {
+        let keys: Vec<usize> = slots.keys().copied().collect();
+        for key in keys {
+            let remove_now = if let Some(slot) = slots.get(&key) {
+                if slot.pending {
+                    let cancelled = unsafe { CancelIoEx(slot.handle, null()) };
+                    cancelled == 0
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if remove_now {
+                close_and_remove_slot(slots, key);
+            }
+        }
+    }
+
+    fn emit_notify_records(
+        slot: &WatchSlot,
+        bytes_transferred: usize,
+        tx: &mpsc::Sender<PathBuf>,
+    ) -> bool {
+        let buf_bytes = unsafe {
+            std::slice::from_raw_parts(
+                slot.buffer.as_ptr().cast::<u8>(),
+                slot.buffer.len() * size_of::<u32>(),
+            )
+        };
+        let limit = bytes_transferred.min(buf_bytes.len());
+        let header_size = size_of::<FILE_NOTIFY_INFORMATION>();
+        let mut offset = 0usize;
+
+        while offset + header_size <= limit {
+            // SAFETY: `slot.buffer` is 4-byte aligned (`Vec<u32>`) and Windows guarantees
+            // `NextEntryOffset` is a multiple of 4; we verify alignment and bounds defensively.
+            if !offset.is_multiple_of(4) {
+                break;
+            }
+            let entry = unsafe {
+                &*(buf_bytes
+                    .as_ptr()
+                    .add(offset)
+                    .cast::<FILE_NOTIFY_INFORMATION>())
+            };
+            let action = entry.Action;
+            let name_bytes = entry.FileNameLength as usize;
+            let next_offset = entry.NextEntryOffset as usize;
+            let name_offset = offset + 12; // offsetof(FILE_NOTIFY_INFORMATION, FileName)
+
+            if name_bytes > 0 && name_bytes.is_multiple_of(2) && name_offset + name_bytes <= limit {
+                let is_relevant = matches!(
+                    action,
+                    FILE_ACTION_ADDED
+                        | FILE_ACTION_REMOVED
+                        | FILE_ACTION_MODIFIED
+                        | FILE_ACTION_RENAMED_OLD_NAME
+                        | FILE_ACTION_RENAMED_NEW_NAME
+                );
+                if is_relevant {
+                    let u16_len = name_bytes / 2;
+                    let wide_slice = unsafe {
+                        std::slice::from_raw_parts(
+                            buf_bytes.as_ptr().add(name_offset).cast::<u16>(),
+                            u16_len,
+                        )
+                    };
+                    let rel = OsString::from_wide(wide_slice);
+                    let full = slot.dir.join(rel);
+                    if !is_transient_temp_path(&full) && tx.send(full).is_err() {
+                        return false;
+                    }
+                }
+            }
+
+            if next_offset == 0 {
+                break;
+            }
+            let Some(next) = offset.checked_add(next_offset) else {
+                break;
+            };
+            if next <= offset || next >= limit {
+                break;
+            }
+            offset = next;
+        }
+        true
+    }
+
+    fn iocp_watch_loop(
+        iocp: HANDLE,
+        mut slots: HashMap<usize, Box<WatchSlot>>,
+        tx: mpsc::Sender<PathBuf>,
+        stop: Arc<AtomicBool>,
+    ) {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+
+        // Arm initial async reads; immediately drop any handle that fails to arm.
+        let initial_keys: Vec<usize> = slots.keys().copied().collect();
+        for key in initial_keys {
+            let ok = slots.get_mut(&key).is_some_and(|s| arm_read(s));
+            if !ok {
+                close_and_remove_slot(&mut slots, key);
+            }
+        }
+
+        let mut shutting_down = stop.load(Ordering::Relaxed);
+        if shutting_down {
+            begin_cancel_all(&mut slots);
+        }
+
+        while !shutting_down || !slots.is_empty() {
+            let mut bytes_transferred: u32 = 0;
+            let mut key: usize = 0;
+            let mut ov_ptr: *mut OVERLAPPED = null_mut();
+            let timeout = if shutting_down { 1_500 } else { INFINITE };
+
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    iocp,
+                    &mut bytes_transferred,
+                    &mut key,
+                    &mut ov_ptr,
+                    timeout,
+                )
+            };
+
+            if key == STOP_KEY && ov_ptr.is_null() {
+                if !shutting_down {
+                    shutting_down = true;
+                    begin_cancel_all(&mut slots);
+                    continue;
+                }
+                if ok == 0 {
+                    // Safety valve: if a hung filesystem driver never completes a cancelled IRP
+                    // within 1.5s, close its handle and leak the boxed OVERLAPPED so the kernel
+                    // can never write into freed memory.
+                    for (_, slot) in slots.drain() {
+                        unsafe {
+                            CloseHandle(slot.handle);
+                        }
+                        if slot.pending {
+                            std::mem::forget(slot);
+                        }
+                    }
+                    break;
+                }
+                continue;
+            }
+
+            if key == STOP_KEY {
+                continue;
+            }
+
+            if let Some(slot) = slots.get_mut(&key) {
+                slot.pending = false;
+            } else {
+                continue;
+            }
+
+            if shutting_down || stop.load(Ordering::Relaxed) {
+                if !shutting_down {
+                    shutting_down = true;
+                    close_and_remove_slot(&mut slots, key);
+                    begin_cancel_all(&mut slots);
+                } else {
+                    close_and_remove_slot(&mut slots, key);
+                }
+                continue;
+            }
+
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NOTIFY_ENUM_DIR {
+                    // Kernel notification buffer overflow: back off briefly, but never spin forever.
+                    let should_rearm = if let Some(slot) = slots.get_mut(&key) {
+                        slot.consecutive_overflows += 1;
+                        slot.consecutive_overflows <= MAX_CONSECUTIVE_OVERFLOWS && slot.dir.is_dir()
+                    } else {
+                        false
+                    };
+                    if should_rearm {
+                        thread::sleep(Duration::from_millis(150));
+                        let armed = slots.get_mut(&key).is_some_and(|s| arm_read(s));
+                        if !armed {
+                            close_and_remove_slot(&mut slots, key);
+                        }
+                    } else {
+                        close_and_remove_slot(&mut slots, key);
+                    }
+                } else {
+                    // Any other completion error (ERROR_ACCESS_DENIED, ERROR_NETNAME_DELETED,
+                    // ERROR_INVALID_HANDLE, ERROR_OPERATION_ABORTED, USB/KVM disconnect, etc.):
+                    // drop the broken watch handle immediately so it can NEVER spin.
+                    close_and_remove_slot(&mut slots, key);
+                }
+                continue;
+            }
+
+            if bytes_transferred == 0 {
+                // Zero-byte completion indicates either buffer overflow or a deleted/unmounted
+                // watched directory. Drop immediately if directory is gone; otherwise bound retries.
+                let should_rearm = if let Some(slot) = slots.get_mut(&key) {
+                    if !slot.dir.is_dir() {
+                        false
+                    } else {
+                        slot.consecutive_overflows += 1;
+                        slot.consecutive_overflows <= MAX_CONSECUTIVE_OVERFLOWS
+                    }
+                } else {
+                    false
+                };
+                if should_rearm {
+                    thread::sleep(Duration::from_millis(150));
+                    let armed = slots.get_mut(&key).is_some_and(|s| arm_read(s));
+                    if !armed {
+                        close_and_remove_slot(&mut slots, key);
+                    }
+                } else {
+                    close_and_remove_slot(&mut slots, key);
+                }
+                continue;
+            }
+
+            let consumer_alive = if let Some(slot) = slots.get_mut(&key) {
+                slot.consecutive_overflows = 0;
+                emit_notify_records(slot, bytes_transferred as usize, &tx)
+            } else {
+                true
+            };
+
+            if !consumer_alive {
+                shutting_down = true;
+                close_and_remove_slot(&mut slots, key);
+                begin_cancel_all(&mut slots);
+                continue;
+            }
+
+            let armed = slots.get_mut(&key).is_some_and(|s| arm_read(s));
+            if !armed {
+                close_and_remove_slot(&mut slots, key);
+            }
+        }
+
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod platform_backend {
+    use super::*;
+    use notify::{
+        Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    };
+
+    pub(super) struct WatcherBackend {
+        _watcher: RecommendedWatcher,
+    }
+
+    impl WatcherBackend {
+        pub(super) fn start(
+            targets: &[(PathBuf, bool, bool)],
+            tx: mpsc::Sender<PathBuf>,
+        ) -> Result<Self, AppError> {
+            let mut watcher = RecommendedWatcher::new(
+                move |res: notify::Result<Event>| {
+                    if let Ok(event) = res {
+                        if !matches!(event.kind, EventKind::Access(_)) {
+                            for path in event.paths {
+                                if !is_transient_temp_path(&path) {
+                                    let _ = tx.send(path);
+                                }
+                            }
+                        }
+                    }
+                },
+                NotifyConfig::default(),
+            )
+            .map_err(|err| {
+                AppError::with_source(ErrorKind::Io, "create filesystem watcher", err)
+            })?;
+
+            for (target_path, recursive, is_expanded) in targets {
+                let mode = if *recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                if let Err(err) = watcher.watch(target_path, mode) {
+                    if !*is_expanded {
+                        return Err(AppError::with_source(
+                            ErrorKind::Io,
+                            format!("watch root {}", target_path.display()),
+                            err,
+                        ));
+                    }
+                }
+            }
+
+            Ok(Self { _watcher: watcher })
+        }
+
+        pub(super) fn stop(self) {
+            drop(self);
+        }
+    }
+}
+
+use platform_backend::WatcherBackend;
 
 fn worker_exe_for_watcher() -> Option<PathBuf> {
     let exe = crate::subproc::current_worker_executable()?;
@@ -157,11 +764,6 @@ fn worker_exe_for_watcher() -> Option<PathBuf> {
     } else {
         Some(exe)
     }
-}
-
-/// Returns `true` for read-only access events that can never alter indexable content.
-fn is_ignorable_event(event: &Event) -> bool {
-    matches!(event.kind, EventKind::Access(_))
 }
 
 /// Returns `true` for transient Office/WPS lock files and browser partial-download files
@@ -182,16 +784,26 @@ fn is_transient_temp_path(path: &Path) -> bool {
 
 fn watch_loop(
     store: Arc<Mutex<Store>>,
-    rx: mpsc::Receiver<notify::Result<Event>>,
+    rx: mpsc::Receiver<PathBuf>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     config: WatchConfig,
 ) {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_MODE_BACKGROUND_BEGIN,
+        );
+    }
+
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut first_event_at: Option<Instant> = None;
     let mut last_event_at: Option<Instant> = None;
     let mut last_reconcile = Instant::now();
-    let poll_slice = Duration::from_millis(50);
+    let mut storm_window_start = Instant::now();
+    let mut storm_window_events = 0usize;
+    let poll_slice = Duration::from_millis(80);
     // Cap coalescing latency so continuous writes (e.g. an active log file) cannot starve flushing.
     let max_coalesce = config
         .debounce
@@ -218,25 +830,28 @@ fn watch_loop(
 
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(poll_slice) {
-            Ok(Ok(event)) => {
-                if !is_ignorable_event(&event) {
-                    let mut accepted = false;
-                    for path in event.paths {
-                        if !is_transient_temp_path(&path) {
-                            pending.insert(path);
-                            accepted = true;
-                        }
+            Ok(path) => {
+                if storm_window_start.elapsed() >= Duration::from_secs(1) {
+                    storm_window_start = Instant::now();
+                    storm_window_events = 0;
+                }
+                storm_window_events += 1;
+                if storm_window_events > STORM_EVENTS_PER_SEC {
+                    // Circuit-breaker: briefly yield during pathological event storms.
+                    thread::sleep(Duration::from_millis(150));
+                    storm_window_start = Instant::now();
+                    storm_window_events = 0;
+                    continue;
+                }
+                if !is_transient_temp_path(&path) && pending.len() < MAX_PENDING_WATCH_PATHS {
+                    pending.insert(path);
+                    let now = Instant::now();
+                    if first_event_at.is_none() {
+                        first_event_at = Some(now);
                     }
-                    if accepted {
-                        let now = Instant::now();
-                        if first_event_at.is_none() {
-                            first_event_at = Some(now);
-                        }
-                        last_event_at = Some(now);
-                    }
+                    last_event_at = Some(now);
                 }
             }
-            Ok(Err(_)) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -265,18 +880,45 @@ fn watch_loop(
 
         if let Some(interval) = config.reconcile_interval {
             if last_reconcile.elapsed() >= interval {
-                last_reconcile = Instant::now();
-                if let Some(ref mut s) = bg_store {
-                    let _ = s.scan_with_control(true, Some(&stop), None);
-                } else if let Ok(mut guard) = store.lock() {
-                    let _ = guard.scan_with_control(true, Some(&stop), None);
+                let (roots, tracked_files) = if let Some(ref s) = bg_store {
+                    let roots = s.roots().unwrap_or_default();
+                    let tracked = s.status().map(|st| st.indexed + st.skipped).unwrap_or(0);
+                    (roots, tracked)
+                } else if let Ok(guard) = store.lock() {
+                    let roots = guard.roots().unwrap_or_default();
+                    let tracked = guard
+                        .status()
+                        .map(|st| st.indexed + st.skipped)
+                        .unwrap_or(0);
+                    (roots, tracked)
+                } else {
+                    (Vec::new(), 0)
+                };
+
+                if !should_skip_background_full_reconcile(&roots, tracked_files, &config) {
+                    if let Some(ref mut s) = bg_store {
+                        let _ = s.scan_with_control(true, Some(&stop), None);
+                    } else if let Ok(mut guard) = store.lock() {
+                        let _ = guard.scan_with_control(true, Some(&stop), None);
+                    }
                 }
+                // Reset timer AFTER scan finishes so slow scans never chain back-to-back.
+                last_reconcile = Instant::now();
             }
         }
     }
+
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_MODE_BACKGROUND_END,
+        );
+    }
 }
 
-fn is_drive_root(path: &Path) -> bool {
+/// Returns `true` if `path` is a Windows drive root (e.g. `C:\`, `D:`, `\\?\D:\`).
+pub fn is_drive_root(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     let t = raw.trim().trim_start_matches(r"\\?\");
     let b = t.as_bytes();
@@ -378,6 +1020,66 @@ mod tests {
     }
 
     #[test]
+    fn background_reconcile_skips_drive_roots_and_large_indexes() {
+        let cfg = WatchConfig::default();
+        assert!(cfg.reconcile_interval >= Some(Duration::from_secs(7_200)));
+        assert!(should_skip_background_full_reconcile(&[], 0, &cfg));
+        assert!(should_skip_background_full_reconcile(
+            &[PathBuf::from(r"D:\")],
+            100,
+            &cfg
+        ));
+        assert!(should_skip_background_full_reconcile(
+            &[PathBuf::from(r"C:\Users\demo\Documents")],
+            DEFAULT_RECONCILE_MAX_FILES + 1,
+            &cfg
+        ));
+        assert!(!should_skip_background_full_reconcile(
+            &[PathBuf::from(r"C:\Users\demo\Documents")],
+            1_200,
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn deleting_watched_directory_does_not_spin_and_stops_cleanly() {
+        let parent = make_temp_dir("vanished-parent");
+        let watched = parent.join("removable_volume");
+        let db_dir = make_temp_dir("vanished-db");
+        fs::create_dir_all(&watched).expect("mkdir watched");
+
+        let mut store = Store::open(db_dir.join("vanished.db")).expect("open");
+        store.add_root(&watched).expect("add root");
+        store.scan().expect("scan");
+        let shared = Arc::new(Mutex::new(store));
+
+        let handle = WatchHandle::start(
+            Arc::clone(&shared),
+            WatchConfig {
+                debounce: Duration::from_millis(100),
+                reconcile_interval: None,
+                ..WatchConfig::default()
+            },
+        )
+        .expect("start watcher");
+
+        // Remove the watched directory itself (or empty it and simulate disconnect),
+        // then ensure shutdown completes promptly with zero hang or spin.
+        let _ = fs::remove_dir_all(&watched);
+        thread::sleep(Duration::from_millis(200));
+
+        let t0 = Instant::now();
+        handle.stop();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "watcher stop should complete promptly after watched dir removal"
+        );
+
+        let _ = fs::remove_dir_all(&parent);
+        let _ = fs::remove_dir_all(&db_dir);
+    }
+
+    #[test]
     fn coalescing_prunes_unchanged_files_filters_temps_and_cleans_deleted_dirs() {
         let root = make_temp_dir("coalesce-prune");
         let db_dir = make_temp_dir("coalesce-prune-db");
@@ -444,6 +1146,7 @@ mod tests {
             WatchConfig {
                 debounce: Duration::from_millis(120),
                 reconcile_interval: None,
+                ..WatchConfig::default()
             },
         )
         .expect("start watcher");

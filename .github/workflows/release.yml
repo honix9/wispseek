@@ -7,18 +7,29 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
-    name: CI Gate (fmt + clippy + golden + tests)
+    name: CI Gate (fmt + clippy + tests + version check)
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v', 'V')
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($tagVer -ne $cargoVer) {
+            throw "Tag version ($tagVer) does not match Cargo.toml version ($cargoVer)!"
+          }
+          Write-Output "Verified release version: v$cargoVer"
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -32,6 +43,7 @@ jobs:
         run: cargo test
 
   build-release:
+    name: Build (${{ matrix.target }})
     needs: verify
     strategy:
       fail-fast: false
@@ -39,85 +51,240 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: wispseek-windows-x64-lite.zip
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: wispseek-linux-x64.tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact: wispseek-macos-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "version=$cargoVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Build release binaries
         run: cargo build --release
 
-      - name: Package Windows Lite & Full PDFium artifacts
+      - name: Package Windows Portable ZIPs & Inno Setup Installers (Lite + Full PDFium)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force stage-lite, stage-full, pdfium-dl | Out-Null
-          Copy-Item target/release/wispseek.exe, target/release/wispseek-gui.exe, README.md, README_ZH.md, FAQ.md, THIRD_PARTY.md, LICENSE-MIT, LICENSE-APACHE stage-lite/
-          Compress-Archive -Path stage-lite/* -DestinationPath ${{ matrix.artifact }} -Force
-          (Get-FileHash ${{ matrix.artifact }} -Algorithm SHA256).Hash.ToLower() + "  ${{ matrix.artifact }}" | Out-File -Encoding ascii ${{ matrix.artifact }}.sha256
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.meta.outputs.version }}'
+          $liteZip = "WispSeek-$ver-windows-x64-portable.zip"
+          $fullZip = "WispSeek-$ver-windows-x64-full-pdfium.zip"
+          $liteSetup = "WispSeek-Setup-$ver-x64-Lite.exe"
+          $fullSetup = "WispSeek-Setup-$ver-x64-Full.exe"
 
+          New-Item -ItemType Directory -Force dist, stage-lite, stage-full, pdfium-dl, release-out, signing-tool | Out-Null
+
+          # Stage raw binaries for Inno Setup scripts (installer/*.iss read from ..\dist\)
+          Copy-Item target/release/wispseek.exe, target/release/wispseek-gui.exe dist/
+          Copy-Item target/release/wispseek.exe signing-tool/
+
+          # Download Apache-2.0 pdfium.dll once so Portable Full ZIP and Full Setup share identical bytes
           Invoke-WebRequest -Uri "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz" -OutFile pdfium-dl/pdfium.tgz
           tar -xzf pdfium-dl/pdfium.tgz -C pdfium-dl
+          Copy-Item pdfium-dl/bin/pdfium.dll dist/pdfium.dll
+          Copy-Item pdfium-dl/LICENSE dist/PDFIUM-LICENSE.txt
+
+          # 1) Portable Lite & Full ZIPs (names match src/updater.rs InstallEdition::expected_asset_name)
+          Copy-Item target/release/wispseek.exe, target/release/wispseek-gui.exe, README.md, README_ZH.md, CHANGELOG.md, FAQ.md, THIRD_PARTY.md, LICENSE-MIT, LICENSE-APACHE stage-lite/
+          Compress-Archive -Path stage-lite/* -DestinationPath "release-out/$liteZip" -Force
+
           Copy-Item stage-lite/* stage-full/
-          Copy-Item pdfium-dl/bin/pdfium.dll stage-full/pdfium.dll
-          Copy-Item pdfium-dl/LICENSE stage-full/PDFIUM-LICENSE.txt
-          Compress-Archive -Path stage-full/* -DestinationPath wispseek-windows-x64-full-pdfium.zip -Force
-          (Get-FileHash wispseek-windows-x64-full-pdfium.zip -Algorithm SHA256).Hash.ToLower() + "  wispseek-windows-x64-full-pdfium.zip" | Out-File -Encoding ascii wispseek-windows-x64-full-pdfium.zip.sha256
+          Copy-Item dist/pdfium.dll, dist/PDFIUM-LICENSE.txt stage-full/
+          Compress-Archive -Path stage-full/* -DestinationPath "release-out/$fullZip" -Force
+
+          # 2) Inno Setup 6 Installers (Lite & Full)
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($cand in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 ISCC.exe not found" }
+
+          & $iscc "/DAppVersion=$ver" installer/wispseek.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC Lite build failed" }
+          & $iscc "/DAppVersion=$ver" installer/wispseek-full.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC Full build failed" }
+
+          Copy-Item "dist/$liteSetup", "dist/$fullSetup" release-out/
+          Get-ChildItem release-out | Format-Table Name, Length -AutoSize
 
       - name: Package Unix artifact
         if: runner.os != 'Windows'
+        shell: bash
         run: |
-          mkdir -p stage
-          cp target/release/wispseek README.md README_ZH.md FAQ.md THIRD_PARTY.md LICENSE-MIT LICENSE-APACHE stage/
-          tar -czf ${{ matrix.artifact }} -C stage .
-          shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p stage release-out
+          cp target/release/wispseek README.md README_ZH.md CHANGELOG.md FAQ.md THIRD_PARTY.md LICENSE-MIT LICENSE-APACHE stage/
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ARTIFACT="WispSeek-${VER}-linux-x64.tar.gz"
+          else
+            ARTIFACT="WispSeek-${VER}-macos-arm64.tar.gz"
+          fi
+          tar -czf "release-out/${ARTIFACT}" -C stage .
 
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ matrix.target }}
-          path: |
-            ${{ matrix.artifact }}
-            ${{ matrix.artifact }}.sha256
-            wispseek-windows-x64-full-pdfium.zip
-            wispseek-windows-x64-full-pdfium.zip.sha256
-          if-no-files-found: ignore
+          name: release-assets-${{ matrix.target }}
+          path: release-out/*
+          if-no-files-found: error
+
+      - name: Upload Windows CLI for signing
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signing-cli-windows
+          path: signing-tool/wispseek.exe
+          if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
+    name: Sign, Atomic GitHub Release & GitCode Mirror Sync
     needs: build-release
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    # Protected GitHub Environment: restrict deployment branches/tags to `v*` only
+    # (and optionally enable Required Reviewers) so PRs and normal branches never see signing keys.
+    environment: release
+    permissions:
+      contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
+
+      - name: Download all platform release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-assets-*
           path: release-assets
           merge-multiple: true
 
-      - name: Create or update GitHub Release
+      - name: Download signing CLI
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: signing-cli-windows
+          path: signing-tools
+
+      - name: Generate unified SHA256SUMS.txt & Ed25519 sign
+        id: sign
+        shell: pwsh
+        env:
+          WISPSEEK_ED25519_KEY: ${{ secrets.WISPSEEK_ED25519_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WISPSEEK_ED25519_KEY)) {
+            Write-Output "::warning::WISPSEEK_ED25519_KEY secret is not configured in the 'release' environment yet; skipping CI signing & auto-publish so locally signed releases are preserved."
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+            exit 0
+          }
+
+          $assetsDir = (Resolve-Path release-assets).Path
+          $files = Get-ChildItem $assetsDir -File | Where-Object { $_.Name -notin @('SHA256SUMS.txt', 'SHA256SUMS.txt.sig', 'latest.json') } | Sort-Object Name
+          if ($files.Count -lt 4) {
+            throw "Expected at least 4 release packages, found $($files.Count)"
+          }
+
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $sumsPath = Join-Path $assetsDir "SHA256SUMS.txt"
+          $sigPath = Join-Path $assetsDir "SHA256SUMS.txt.sig"
+          [System.IO.File]::WriteAllText($sumsPath, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+          Write-Output "Generated SHA256SUMS.txt:"
+          Get-Content $sumsPath
+
+          $keyTmp = Join-Path $env:RUNNER_TEMP ("wispseek-ed25519-" + [guid]::NewGuid().ToString('N') + ".key")
+          try {
+            [System.IO.File]::WriteAllText($keyTmp, $env:WISPSEEK_ED25519_KEY.Trim(), [System.Text.UTF8Encoding]::new($false))
+            & .\signing-tools\wispseek.exe sign --key $keyTmp $sumsPath --out $sigPath
+            if ($LASTEXITCODE -ne 0) { throw "Ed25519 signing failed" }
+            & .\signing-tools\wispseek.exe sign --verify $sumsPath $sigPath
+            if ($LASTEXITCODE -ne 0) { throw "Ed25519 signature verification failed against embedded RELEASE_VERIFY_PUBKEY" }
+          } finally {
+            if (Test-Path $keyTmp) {
+              [System.IO.File]::WriteAllText($keyTmp, "0" * 128, [System.Text.UTF8Encoding]::new($false))
+              Remove-Item -Force $keyTmp
+            }
+          }
+          "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Atomic Draft -> Publish GitHub Release
+        if: steps.sign.outputs.signed == 'true'
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          NOTES_FILE="RELEASE_NOTES_${TAG}.md"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-          elif [ -f "$NOTES_FILE" ]; then
-            gh release create "$TAG" release-assets/* --title "WispSeek ${TAG}" --notes-file "$NOTES_FILE"
-          else
-            gh release create "$TAG" release-assets/* --title "WispSeek ${TAG}" --generate-notes
-          fi
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $notesFile = "docs/releases/RELEASE_NOTES_$tag.md"
+          if (-not (Test-Path $notesFile)) { $notesFile = "RELEASE_NOTES_$tag.md" }
+          $pkgAssets = Get-ChildItem release-assets -File |
+            Where-Object { $_.Name -notin @('SHA256SUMS.txt', 'SHA256SUMS.txt.sig') } |
+            Sort-Object Name |
+            Select-Object -ExpandProperty FullName
+          $metaAssets = Get-ChildItem release-assets -File |
+            Where-Object { $_.Name -in @('SHA256SUMS.txt', 'SHA256SUMS.txt.sig') } |
+            Sort-Object Name |
+            Select-Object -ExpandProperty FullName
+          $allAssets = @($pkgAssets) + @($metaAssets)
+
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch { $exists = $false }
+
+          if ($exists) {
+            gh release upload $tag @allAssets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --draft=false
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            if (Test-Path $notesFile) {
+              gh release create $tag @allAssets --draft --title "WispSeek $tag" --notes-file $notesFile
+            } else {
+              gh release create $tag @allAssets --draft --title "WispSeek $tag" --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release create (draft) failed" }
+            gh release edit $tag --draft=false
+            if ($LASTEXITCODE -ne 0) { throw "gh release publish failed" }
+          }
+
+      - name: Sync identical signed assets to GitCode domestic CDN mirror
+        if: steps.sign.outputs.signed == 'true'
+        shell: pwsh
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:GITCODE_TOKEN)) {
+            Write-Output "::warning::GITCODE_TOKEN secret not configured in 'release' environment; skipping GitCode mirror sync."
+            exit 0
+          }
+          .\scripts\publish-gitcode.ps1 -Tag $env:TAG -DistDir release-assets -SkipSign -SyncGit
+          if ($LASTEXITCODE -ne 0) { throw "GitCode mirror sync failed" }

@@ -181,7 +181,7 @@ fn accept_loop(
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
+                thread::sleep(Duration::from_millis(50));
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(50));

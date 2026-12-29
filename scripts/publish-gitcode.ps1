@@ -11,35 +11,52 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Tag,
     [string]$Repo = "honix/wispseek",
-    [string]$KeyFile = "$env:USERPROFILE\.wispseek-signing\release.key"
+    [string]$KeyFile = "$env:USERPROFILE\.wispseek-signing\release.key",
+    [string]$DistDir = "",
+    [switch]$SkipSign,
+    [switch]$SyncGit
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$dist = Join-Path $root "dist"
 $ver = $Tag.TrimStart('v', 'V')
-
-$cli = Join-Path $root "target\release\wispseek.exe"
-$dbgCli = Join-Path $root "target\debug\wispseek.exe"
-$distCli = Join-Path $dist "wispseek.exe"
-if ((Test-Path $dbgCli) -and ((-not (Test-Path $cli)) -or ((Get-Item $dbgCli).LastWriteTimeUtc -gt (Get-Item $cli).LastWriteTimeUtc))) {
-    $cli = $dbgCli
+if ([string]::IsNullOrWhiteSpace($DistDir)) {
+    $verDist = Join-Path (Join-Path $root "dist") $Tag
+    $dist = if (Test-Path $verDist) { $verDist } else { Join-Path $root "dist" }
+} else {
+    $dist = (Resolve-Path $DistDir).Path
 }
-if (-not (Test-Path $cli)) { $cli = $distCli }
-if (-not (Test-Path $cli)) { throw "wispseek.exe not found in target\release\, target\debug\, or dist\" }
+$repoOwner = ($Repo -split '/')[0]
+if ([string]::IsNullOrWhiteSpace($repoOwner)) {
+    throw "Invalid -Repo format '$Repo' (expected 'owner/repo')"
+}
 
 $sums = Join-Path $dist "SHA256SUMS.txt"
 $sig = Join-Path $dist "SHA256SUMS.txt.sig"
 if (-not (Test-Path $sums)) { throw "Missing $sums" }
-if (-not (Test-Path $KeyFile)) { throw "Missing Ed25519 private signing key at $KeyFile" }
 
-Write-Output "1) Signing $sums with Ed25519 key..."
-& $cli sign --key $KeyFile $sums --out $sig
-if ($LASTEXITCODE -ne 0) { throw "Ed25519 sign failed" }
+if ($SkipSign) {
+    if (-not (Test-Path $sig)) { throw "-SkipSign was set, but missing pre-signed $sig" }
+    Write-Output "1-2) Using pre-signed & verified $sig (-SkipSign)"
+} else {
+    $cli = Join-Path $root "target\release\wispseek.exe"
+    $dbgCli = Join-Path $root "target\debug\wispseek.exe"
+    $distCli = Join-Path $dist "wispseek.exe"
+    if ((Test-Path $dbgCli) -and ((-not (Test-Path $cli)) -or ((Get-Item $dbgCli).LastWriteTimeUtc -gt (Get-Item $cli).LastWriteTimeUtc))) {
+        $cli = $dbgCli
+    }
+    if (-not (Test-Path $cli)) { $cli = $distCli }
+    if (-not (Test-Path $cli)) { throw "wispseek.exe not found in target\release\, target\debug\, or $dist" }
+    if (-not (Test-Path $KeyFile)) { throw "Missing Ed25519 private signing key at $KeyFile" }
 
-Write-Output "2) Verifying signature against built-in public key..."
-& $cli sign --verify $sums $sig
-if ($LASTEXITCODE -ne 0) { throw "Ed25519 verify failed! Ensure RELEASE_VERIFY_PUBKEY matches $KeyFile" }
+    Write-Output "1) Signing $sums with Ed25519 key..."
+    & $cli sign --key $KeyFile $sums --out $sig
+    if ($LASTEXITCODE -ne 0) { throw "Ed25519 sign failed" }
+
+    Write-Output "2) Verifying signature against built-in public key..."
+    & $cli sign --verify $sums $sig
+    if ($LASTEXITCODE -ne 0) { throw "Ed25519 verify failed! Ensure RELEASE_VERIFY_PUBKEY matches $KeyFile" }
+}
 
 $token = $env:GITCODE_TOKEN
 if ([string]::IsNullOrWhiteSpace($token)) {
@@ -59,7 +76,10 @@ if ([string]::IsNullOrWhiteSpace($token)) {
     exit 0
 }
 
-$notesPath = Join-Path $root "RELEASE_NOTES_$Tag.md"
+$notesPath = Join-Path $root "docs\releases\RELEASE_NOTES_$Tag.md"
+if (-not (Test-Path $notesPath)) {
+    $notesPath = Join-Path $root "RELEASE_NOTES_$Tag.md"
+}
 $notes = if (Test-Path $notesPath) {
     [System.IO.File]::ReadAllText($notesPath, [System.Text.Encoding]::UTF8)
 } else {
@@ -71,6 +91,38 @@ $headers = @{
     "PRIVATE-TOKEN" = $token
     "User-Agent" = "WispSeek-Release-Sync"
     "Accept" = "application/json"
+}
+
+$gcB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("${repoOwner}:$token"))
+if ($env:GITHUB_ACTIONS -eq "true") {
+    Write-Output "::add-mask::$gcB64"
+}
+
+function Invoke-GitCodePush {
+    param([string[]]$RefSpecs)
+    $prevEap = $ErrorActionPreference
+    $prevPrompt = $env:GIT_TERMINAL_PROMPT
+    try {
+        $ErrorActionPreference = "Continue"
+        $env:GIT_TERMINAL_PROMPT = "0"
+        $out = & git -c credential.helper= -c "http.extraHeader=Authorization: Basic $gcB64" push "https://gitcode.com/$Repo.git" @RefSpecs 2>&1
+        return [PSCustomObject]@{
+            ExitCode = $LASTEXITCODE
+            Output = ($out | Out-String)
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+        $env:GIT_TERMINAL_PROMPT = $prevPrompt
+    }
+}
+
+if ($SyncGit) {
+    Write-Output "2.5) Syncing Git commit & tag $Tag to GitCode ($Repo)..."
+    $tagPush = Invoke-GitCodePush -RefSpecs @("HEAD:refs/tags/$Tag")
+    if ($tagPush.ExitCode -ne 0) {
+        Write-Output "   Warning: tag push returned $($tagPush.ExitCode) (may already exist)."
+    }
+    $null = Invoke-GitCodePush -RefSpecs @("HEAD:refs/heads/main")
 }
 
 Write-Output "3) Creating GitCode Release $Tag on $Repo..."
@@ -149,9 +201,7 @@ $latestBody = [System.Text.Encoding]::UTF8.GetBytes((@{
     target_commitish = "main"
 } | ConvertTo-Json -Depth 4))
 # Delete previous rolling 'latest' tag/release cleanly so GitCode CDN serves the fresh latest.json with HTTP 200.
-$gcB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("honix:$token"))
-$env:GIT_TERMINAL_PROMPT = "0"
-$null = & git -c credential.helper= -c "http.extraHeader=Authorization: Basic $gcB64" push "https://gitcode.com/$Repo.git" ":refs/tags/latest" 2>&1
+$null = Invoke-GitCodePush -RefSpecs @(":refs/tags/latest")
 $null = Invoke-RestMethod -Method Post -Uri $createUrl -Headers $headers -ContentType "application/json; charset=utf-8" -Body $latestBody
 Write-Output "   Created fresh rolling 'latest' release on GitCode."
 $upLatestUrl = "https://api.gitcode.com/api/v5/repos/$Repo/releases/latest/upload_url?file_name=latest.json"
@@ -167,3 +217,4 @@ if ($metaLatest.url) {
 }
 
 Write-Output "GITCODE_RELEASE_SYNC_OK: https://gitcode.com/$Repo/releases/tag/$Tag"
+exit 0

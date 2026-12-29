@@ -2,7 +2,9 @@
 ; Bundles dynamic pdfium.dll (Apache-2.0) for full CJK/CID PDF text extraction & native page-1 thumbnails.
 
 #define AppName "WispSeek"
-#define AppVersion "0.3.9"
+#ifndef AppVersion
+  #define AppVersion "0.3.10"
+#endif
 #define AppPublisher "WispSeek Open Source"
 #define AppExeGui "wispseek-gui.exe"
 #define AppExeCli "wispseek.exe"

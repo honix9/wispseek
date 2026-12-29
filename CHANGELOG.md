@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.10] — 2026-12-29 (Zero-Spin Windows IOCP Watcher, Big-Index Idle CPU Fix & Rich-Text Update Notes)
+
+### Fixed
+- **Zero-Spin Native Windows IOCP Directory Watcher (`src/watcher.rs`, `Cargo.toml`)**:
+  - Replaced `notify 6.1.1`'s Windows `ReadDirectoryChangesW` APC backend (which could spin at ~40% single-core CPU with 0 disk IO when a watched folder/USB/KVM handle became invalid) with a native zero-spin `CreateIoCompletionPort` + `ReadDirectoryChangesW` listener that strictly closes broken/disconnected directory handles, omits noisy `ATTRIBUTES`/`SECURITY`/`CREATION` flags, enforces overflow & event-storm circuit breakers, and runs at Windows `THREAD_MODE_BACKGROUND_BEGIN` low priority.
+- **Eliminated Heavy 10-Minute & Wake Full-Disk Background Reconciles (`src/watcher.rs`, `src/bin/wispseek-gui/main.rs`)**:
+  - Added `should_skip_background_full_reconcile()` to skip periodic and sleep-wake full rescans when watching full drive roots or large indexes (`> 25,000` files), relying on real-time incremental events and explicit user-triggered refreshes. Extended small-folder periodic reconcile to 2 hours and reset the timer after scan completion.
+  - Cleaned up stale archive child entries even when re-extracting a corrupt/empty archive (`src/index.rs`) and relaxed loopback API idle polling from `15 ms` to `50 ms` (`src/api.rs`).
+
+### Improved
+- **Rich-Text Markdown Release Notes in Update Dialog (`src/bin/wispseek-gui/update_ui.rs`)**:
+  - Upgraded the update dialog changelog pane from plain `EDIT` to native `RICHEDIT50W` with structured Markdown rendering (hierarchical headings, hanging-indent bullet lists, bold/italic, monospace inline code badges, clean tables, dark/light surface matching, and automatic plain-text fallback with zero raw `#`/`**`/`` ` ``/`---` clutter).
+- **Release Pipeline & Repository Hygiene (`.github/workflows/release.yml`, `scripts/publish-gitcode.ps1`, `docs/releases/`)**:
+  - Aligned GitHub Actions release asset names, Inno Setup packaging, SHA-256 checksums, Ed25519 signing hooks, draft-first atomic publishing, and GitCode tag/mirror sync; archived historical `RELEASE_NOTES_v*.md` under `docs/releases/`.
+
+---
+
 ## [0.3.9] — 2026-12-28 (Zero-Rate-Limit Pure Domestic CDN Auto-Update Channel)
 
 ### Added

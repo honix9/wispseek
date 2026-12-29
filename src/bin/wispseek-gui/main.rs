@@ -13098,14 +13098,21 @@ mod win_gui {
                     restart_watcher_async();
                     let should_scan = STATE.with(|cell| {
                         cell.borrow().as_ref().is_some_and(|st| {
-                            !st.scanning
-                                && !st.paused
-                                && st
-                                    .store
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.roots().ok())
-                                    .is_some_and(|r| !r.is_empty())
+                            if st.scanning || st.paused {
+                                return false;
+                            }
+                            let Ok(g) = st.store.lock() else {
+                                return false;
+                            };
+                            let Ok(roots) = g.roots() else {
+                                return false;
+                            };
+                            let tracked = g.status().map(|s| s.indexed + s.skipped).unwrap_or(0);
+                            !wispseek::watcher::should_skip_background_full_reconcile(
+                                &roots,
+                                tracked,
+                                &WatchConfig::default(),
+                            )
                         })
                     });
                     if should_scan {

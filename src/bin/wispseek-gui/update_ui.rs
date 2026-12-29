@@ -46,6 +46,593 @@ pub const WM_UPD_QUIT_FOR_APPLY: u32 = 0x8000 + 86;
 const WM_UPD_PROGRESS_PING: u32 = 0x8000 + 91;
 const WM_UPD_DONE_PING: u32 = 0x8000 + 92;
 
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const EM_SETBKGNDCOLOR_MSG: u32 = 0x0443;
+const EM_SETCHARFORMAT_MSG: u32 = 0x0444;
+const EM_SETPARAFORMAT_MSG: u32 = 0x0447;
+const EM_SETRECT_MSG: u32 = 0x00B3;
+const WM_SETREDRAW_MSG: u32 = 0x000B;
+const WM_VSCROLL_MSG: u32 = 0x0115;
+const SB_TOP_VAL: usize = 6;
+const SCF_SELECTION_VAL: usize = 0x0001;
+const SCF_ALL_VAL: usize = 0x0004;
+const CFM_BOLD_FLAG: u32 = 0x0000_0001;
+const CFM_ITALIC_FLAG: u32 = 0x0000_0002;
+const CFM_BACKCOLOR_FLAG: u32 = 0x0400_0000;
+const CFM_FACE_FLAG: u32 = 0x2000_0000;
+const CFM_COLOR_FLAG: u32 = 0x4000_0000;
+const CFM_SIZE_FLAG: u32 = 0x8000_0000;
+const CFE_BOLD_FLAG: u32 = 0x0000_0001;
+const CFE_ITALIC_FLAG: u32 = 0x0000_0002;
+const PFM_STARTINDENT_FLAG: u32 = 0x0000_0001;
+const PFM_RIGHTINDENT_FLAG: u32 = 0x0000_0002;
+const PFM_OFFSET_FLAG: u32 = 0x0000_0004;
+const PFM_SPACEBEFORE_FLAG: u32 = 0x0000_0040;
+const PFM_SPACEAFTER_FLAG: u32 = 0x0000_0080;
+const PFM_LINESPACING_FLAG: u32 = 0x0000_0100;
+
+#[repr(C)]
+struct CharFormat2W {
+    cb_size: u32,
+    dw_mask: u32,
+    dw_effects: u32,
+    y_height: i32,
+    y_offset: i32,
+    cr_text_color: u32,
+    b_char_set: u8,
+    b_pitch_and_family: u8,
+    sz_face_name: [u16; 32],
+    w_weight: u16,
+    s_spacing: i16,
+    cr_back_color: u32,
+    lcid: u32,
+    dw_reserved: u32,
+    s_style: i16,
+    w_kerning: u16,
+    b_underline_type: u8,
+    b_animation: u8,
+    b_rev_author: u8,
+    b_underline_color: u8,
+}
+
+#[repr(C)]
+struct ParaFormat2 {
+    cb_size: u32,
+    dw_mask: u32,
+    w_numbering: u16,
+    w_effects: u16,
+    dx_start_indent: i32,
+    dx_right_indent: i32,
+    dx_offset: i32,
+    w_alignment: u16,
+    c_tab_count: i16,
+    rgx_tabs: [i32; 32],
+    dy_space_before: i32,
+    dy_space_after: i32,
+    dy_line_spacing: i32,
+    s_style: i16,
+    b_line_spacing_rule: u8,
+    b_outline_level: u8,
+    w_shading_weight: u16,
+    w_shading_style: u16,
+    w_numbering_start: u16,
+    w_numbering_style: u16,
+    w_numbering_tab: u16,
+    w_border_space: u16,
+    w_border_width: u16,
+    w_borders: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdBlockKind {
+    Heading1,
+    Heading2,
+    Heading3,
+    Bullet,
+    Quote,
+    CodeBlock,
+    Paragraph,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MdInlineStyle {
+    bold: bool,
+    italic: bool,
+    code: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MdStyledSpan {
+    /// UTF-16 code unit range `[start, end)` inside `RenderedNotes::plain_text`.
+    start_u16: usize,
+    end_u16: usize,
+    style: MdInlineStyle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MdParagraphRange {
+    start_u16: usize,
+    end_u16: usize,
+    kind: MdBlockKind,
+    indent_level: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderedNotes {
+    /// Clean text with `\n` line breaks (1 UTF-16 unit per line break for RichEdit).
+    plain_text: String,
+    paragraphs: Vec<MdParagraphRange>,
+    spans: Vec<MdStyledSpan>,
+}
+
+fn is_md_horizontal_rule(trimmed: &str) -> bool {
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let non_ws: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    non_ws.len() >= 3
+        && matches!(non_ws[0], '-' | '*' | '_')
+        && non_ws.iter().all(|&c| c == non_ws[0])
+}
+
+fn is_md_table_separator(trimmed: &str) -> bool {
+    if !trimmed.contains('|') {
+        return false;
+    }
+    let cells: Vec<&str> = trimmed
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| c.chars().all(|ch| matches!(ch, '-' | ':')))
+}
+
+fn format_md_table_row(trimmed: &str) -> String {
+    trimmed
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ·  ")
+}
+
+/// Parses inline Markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](url)`) and appends
+/// clean plain text + UTF-16 style ranges into `out_text` / `out_spans`.
+fn append_inline_markdown(
+    src: &str,
+    base_bold: bool,
+    out_text: &mut String,
+    cur_u16: &mut usize,
+    out_spans: &mut Vec<MdStyledSpan>,
+) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut bold = base_bold;
+    let mut italic = false;
+    let mut seg_start_u16 = *cur_u16;
+
+    let flush_span = |start: usize,
+                      end: usize,
+                      bold: bool,
+                      italic: bool,
+                      code: bool,
+                      spans: &mut Vec<MdStyledSpan>| {
+        if end > start && (bold || italic || code) {
+            spans.push(MdStyledSpan {
+                start_u16: start,
+                end_u16: end,
+                style: MdInlineStyle { bold, italic, code },
+            });
+        }
+    };
+
+    while i < len {
+        // Inline code: `...`
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = src[i + 1..].find('`') {
+                flush_span(seg_start_u16, *cur_u16, bold, italic, false, out_spans);
+                let code_txt = &src[i + 1..i + 1 + rel_end];
+                let cs = *cur_u16;
+                out_text.push_str(code_txt);
+                *cur_u16 += code_txt.encode_utf16().count();
+                flush_span(cs, *cur_u16, bold, false, true, out_spans);
+                i += rel_end + 2;
+                seg_start_u16 = *cur_u16;
+                continue;
+            }
+        }
+
+        // Markdown link: [label](https://...) -> show clean `label`
+        if bytes[i] == b'[' {
+            if let Some(close_br) = src[i + 1..].find("](") {
+                let url_start = i + 1 + close_br + 2;
+                if let Some(close_par) = src[url_start..].find(')') {
+                    let label = &src[i + 1..i + 1 + close_br];
+                    let url = &src[url_start..url_start + close_par];
+                    if !label.is_empty() && !url.contains('\n') {
+                        out_text.push_str(label);
+                        *cur_u16 += label.encode_utf16().count();
+                        i = url_start + close_par + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Bold toggle: **...** or __...__
+        if i + 1 < len
+            && ((bytes[i] == b'*' && bytes[i + 1] == b'*')
+                || (bytes[i] == b'_' && bytes[i + 1] == b'_'))
+        {
+            let marker = &src[i..i + 2];
+            if bold != base_bold || src[i + 2..].contains(marker) {
+                flush_span(seg_start_u16, *cur_u16, bold, italic, false, out_spans);
+                bold = !bold;
+                i += 2;
+                seg_start_u16 = *cur_u16;
+                continue;
+            }
+        }
+
+        // Italic toggle: *...* (only when not a lone asterisk surrounded by spaces)
+        if bytes[i] == b'*' {
+            let next_is_space = src[i + 1..].starts_with(char::is_whitespace);
+            if italic || (!next_is_space && src[i + 1..].contains('*')) {
+                flush_span(seg_start_u16, *cur_u16, bold, italic, false, out_spans);
+                italic = !italic;
+                i += 1;
+                seg_start_u16 = *cur_u16;
+                continue;
+            }
+        }
+
+        // Backslash escape for literal markdown punctuation (\*, \#, \`, \_)
+        if bytes[i] == b'\\' && i + 1 < len {
+            let next_b = bytes[i + 1];
+            if matches!(next_b, b'*' | b'_' | b'`' | b'#' | b'[' | b']' | b'\\') {
+                let ch = next_b as char;
+                out_text.push(ch);
+                *cur_u16 += 1;
+                i += 2;
+                continue;
+            }
+        }
+
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        out_text.push(ch);
+        *cur_u16 += ch.len_utf16();
+        i += ch.len_utf8();
+    }
+
+    flush_span(seg_start_u16, *cur_u16, bold, italic, false, out_spans);
+}
+
+/// Converts raw GitHub/GitCode Markdown release notes into clean structured paragraphs
+/// and inline spans with zero raw `#` / `**` / `` ` `` / `---` clutter.
+fn render_markdown_release_notes(raw: &str) -> RenderedNotes {
+    let mut plain_text = String::with_capacity(raw.len());
+    let mut paragraphs: Vec<MdParagraphRange> = Vec::new();
+    let mut spans: Vec<MdStyledSpan> = Vec::new();
+    let mut cur_u16 = 0usize;
+    let mut in_code_fence = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+
+        if in_code_fence {
+            if !plain_text.is_empty() {
+                plain_text.push('\n');
+                cur_u16 += 1;
+            }
+            let start_u16 = cur_u16;
+            plain_text.push_str(line);
+            cur_u16 += line.encode_utf16().count();
+            spans.push(MdStyledSpan {
+                start_u16,
+                end_u16: cur_u16,
+                style: MdInlineStyle {
+                    bold: false,
+                    italic: false,
+                    code: true,
+                },
+            });
+            paragraphs.push(MdParagraphRange {
+                start_u16,
+                end_u16: cur_u16,
+                kind: MdBlockKind::CodeBlock,
+                indent_level: 1,
+            });
+            continue;
+        }
+
+        if trimmed.is_empty() || is_md_horizontal_rule(trimmed) || is_md_table_separator(trimmed) {
+            continue;
+        }
+
+        let leading_spaces = line.chars().take_while(|&c| c == ' ').count();
+        let indent_level = (leading_spaces / 2).min(3) as u8;
+
+        let (kind, content, prefix, base_bold): (MdBlockKind, String, &str, bool) =
+            if let Some(rest) = trimmed.strip_prefix("### ") {
+                (MdBlockKind::Heading3, rest.trim().to_string(), "", true)
+            } else if let Some(rest) = trimmed.strip_prefix("## ") {
+                (MdBlockKind::Heading2, rest.trim().to_string(), "", true)
+            } else if let Some(rest) = trimmed.strip_prefix("# ") {
+                (MdBlockKind::Heading1, rest.trim().to_string(), "", true)
+            } else if let Some(rest) = trimmed.strip_prefix("#### ") {
+                (MdBlockKind::Heading3, rest.trim().to_string(), "", true)
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("• "))
+            {
+                (MdBlockKind::Bullet, rest.trim().to_string(), "•  ", false)
+            } else if let Some(rest) = trimmed.strip_prefix("> ") {
+                (MdBlockKind::Quote, rest.trim().to_string(), "", false)
+            } else if trimmed.starts_with('|') && trimmed.ends_with('|') {
+                (
+                    MdBlockKind::Bullet,
+                    format_md_table_row(trimmed),
+                    "•  ",
+                    false,
+                )
+            } else {
+                (MdBlockKind::Paragraph, trimmed.to_string(), "", false)
+            };
+
+        if content.is_empty() {
+            continue;
+        }
+
+        if !plain_text.is_empty() {
+            plain_text.push('\n');
+            cur_u16 += 1;
+        }
+
+        let start_u16 = cur_u16;
+        if !prefix.is_empty() {
+            plain_text.push_str(prefix);
+            cur_u16 += prefix.encode_utf16().count();
+        }
+        append_inline_markdown(
+            &content,
+            base_bold,
+            &mut plain_text,
+            &mut cur_u16,
+            &mut spans,
+        );
+        paragraphs.push(MdParagraphRange {
+            start_u16,
+            end_u16: cur_u16,
+            kind,
+            indent_level,
+        });
+    }
+
+    RenderedNotes {
+        plain_text,
+        paragraphs,
+        spans,
+    }
+}
+
+fn fill_face_name(dst: &mut [u16; 32], face: &str) {
+    dst.fill(0);
+    for (idx, unit) in face.encode_utf16().take(31).enumerate() {
+        dst[idx] = unit;
+    }
+}
+
+unsafe fn populate_richedit_notes(hwnd_notes: HWND, rendered: &RenderedNotes, pal: &Palette) {
+    SendMessageW(hwnd_notes, WM_SETREDRAW_MSG, 0, 0);
+    SendMessageW(
+        hwnd_notes,
+        EM_SETBKGNDCOLOR_MSG,
+        0,
+        pal.surface_elevated as isize,
+    );
+
+    let wide = to_wide(&rendered.plain_text);
+    SetWindowTextW(hwnd_notes, wide.as_ptr());
+
+    // Base body formatting across entire document (9.5 pt = 190 twips).
+    let mut base_cf: CharFormat2W = zeroed();
+    base_cf.cb_size = size_of::<CharFormat2W>() as u32;
+    base_cf.dw_mask =
+        CFM_FACE_FLAG | CFM_SIZE_FLAG | CFM_COLOR_FLAG | CFM_BOLD_FLAG | CFM_ITALIC_FLAG;
+    base_cf.dw_effects = 0;
+    base_cf.y_height = 190;
+    base_cf.cr_text_color = pal.ink_primary;
+    fill_face_name(&mut base_cf.sz_face_name, "Microsoft YaHei UI");
+    SendMessageW(
+        hwnd_notes,
+        EM_SETCHARFORMAT_MSG,
+        SCF_ALL_VAL,
+        &base_cf as *const _ as isize,
+    );
+
+    // Subtle inline-code badge color (soft tint matching light/dark surface).
+    let code_bg = pal.chrome_bg;
+    let code_fg = pal.accent;
+
+    // 1) Paragraph-level typography & spacing
+    for (idx, para) in rendered.paragraphs.iter().enumerate() {
+        SendMessageW(
+            hwnd_notes,
+            EM_SETSEL_MSG,
+            para.start_u16,
+            para.end_u16 as isize,
+        );
+
+        let mut pf: ParaFormat2 = zeroed();
+        pf.cb_size = size_of::<ParaFormat2>() as u32;
+        pf.dw_mask = PFM_STARTINDENT_FLAG
+            | PFM_RIGHTINDENT_FLAG
+            | PFM_OFFSET_FLAG
+            | PFM_SPACEBEFORE_FLAG
+            | PFM_SPACEAFTER_FLAG
+            | PFM_LINESPACING_FLAG;
+        pf.dx_right_indent = 80;
+        pf.b_line_spacing_rule = 5; // Multiple line spacing (units of 20 = 1.0x)
+        pf.dy_line_spacing = 26; // ~1.30x airy reading rhythm
+
+        match para.kind {
+            MdBlockKind::Heading1 => {
+                pf.dy_space_before = if idx == 0 { 20 } else { 140 };
+                pf.dy_space_after = 90;
+            }
+            MdBlockKind::Heading2 => {
+                pf.dy_space_before = if idx == 0 { 20 } else { 170 };
+                pf.dy_space_after = 70;
+            }
+            MdBlockKind::Heading3 => {
+                pf.dy_space_before = if idx == 0 { 20 } else { 120 };
+                pf.dy_space_after = 45;
+            }
+            MdBlockKind::Bullet => {
+                let extra = i32::from(para.indent_level) * 200;
+                pf.dx_start_indent = 80 + extra;
+                pf.dx_offset = 170; // Hanging indent after "•  "
+                pf.dy_space_before = 15;
+                pf.dy_space_after = 55;
+            }
+            MdBlockKind::Quote => {
+                pf.dx_start_indent = 220;
+                pf.dy_space_before = 40;
+                pf.dy_space_after = 70;
+            }
+            MdBlockKind::CodeBlock => {
+                pf.dx_start_indent = 200;
+                pf.dy_space_before = 10;
+                pf.dy_space_after = 30;
+                pf.dy_line_spacing = 23;
+            }
+            MdBlockKind::Paragraph => {
+                pf.dy_space_before = 20;
+                pf.dy_space_after = 80;
+            }
+        }
+        SendMessageW(
+            hwnd_notes,
+            EM_SETPARAFORMAT_MSG,
+            0,
+            &pf as *const _ as isize,
+        );
+
+        // Apply heading / quote paragraph-wide font size and ink color
+        match para.kind {
+            MdBlockKind::Heading1 => {
+                let mut cf: CharFormat2W = zeroed();
+                cf.cb_size = size_of::<CharFormat2W>() as u32;
+                cf.dw_mask = CFM_SIZE_FLAG | CFM_BOLD_FLAG | CFM_COLOR_FLAG;
+                cf.dw_effects = CFE_BOLD_FLAG;
+                cf.y_height = 235; // 11.75 pt
+                cf.cr_text_color = pal.ink_primary;
+                SendMessageW(
+                    hwnd_notes,
+                    EM_SETCHARFORMAT_MSG,
+                    SCF_SELECTION_VAL,
+                    &cf as *const _ as isize,
+                );
+            }
+            MdBlockKind::Heading2 => {
+                let mut cf: CharFormat2W = zeroed();
+                cf.cb_size = size_of::<CharFormat2W>() as u32;
+                cf.dw_mask = CFM_SIZE_FLAG | CFM_BOLD_FLAG | CFM_COLOR_FLAG;
+                cf.dw_effects = CFE_BOLD_FLAG;
+                cf.y_height = 210; // 10.5 pt
+                cf.cr_text_color = pal.accent;
+                SendMessageW(
+                    hwnd_notes,
+                    EM_SETCHARFORMAT_MSG,
+                    SCF_SELECTION_VAL,
+                    &cf as *const _ as isize,
+                );
+            }
+            MdBlockKind::Heading3 => {
+                let mut cf: CharFormat2W = zeroed();
+                cf.cb_size = size_of::<CharFormat2W>() as u32;
+                cf.dw_mask = CFM_SIZE_FLAG | CFM_BOLD_FLAG | CFM_COLOR_FLAG;
+                cf.dw_effects = CFE_BOLD_FLAG;
+                cf.y_height = 195; // 9.75 pt
+                cf.cr_text_color = pal.ink_primary;
+                SendMessageW(
+                    hwnd_notes,
+                    EM_SETCHARFORMAT_MSG,
+                    SCF_SELECTION_VAL,
+                    &cf as *const _ as isize,
+                );
+            }
+            MdBlockKind::Quote => {
+                let mut cf: CharFormat2W = zeroed();
+                cf.cb_size = size_of::<CharFormat2W>() as u32;
+                cf.dw_mask = CFM_COLOR_FLAG;
+                cf.cr_text_color = pal.ink_secondary;
+                SendMessageW(
+                    hwnd_notes,
+                    EM_SETCHARFORMAT_MSG,
+                    SCF_SELECTION_VAL,
+                    &cf as *const _ as isize,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // 2) Inline spans (bold, italic, inline code pills)
+    for span in &rendered.spans {
+        SendMessageW(
+            hwnd_notes,
+            EM_SETSEL_MSG,
+            span.start_u16,
+            span.end_u16 as isize,
+        );
+        let mut cf: CharFormat2W = zeroed();
+        cf.cb_size = size_of::<CharFormat2W>() as u32;
+        if span.style.bold {
+            cf.dw_mask |= CFM_BOLD_FLAG;
+            cf.dw_effects |= CFE_BOLD_FLAG;
+        }
+        if span.style.italic {
+            cf.dw_mask |= CFM_ITALIC_FLAG;
+            cf.dw_effects |= CFE_ITALIC_FLAG;
+        }
+        if span.style.code {
+            cf.dw_mask |= CFM_FACE_FLAG | CFM_SIZE_FLAG | CFM_COLOR_FLAG | CFM_BACKCOLOR_FLAG;
+            cf.y_height = 175; // 8.75 pt monospace
+            cf.cr_text_color = code_fg;
+            cf.cr_back_color = code_bg;
+            fill_face_name(&mut cf.sz_face_name, "Consolas");
+        }
+        SendMessageW(
+            hwnd_notes,
+            EM_SETCHARFORMAT_MSG,
+            SCF_SELECTION_VAL,
+            &cf as *const _ as isize,
+        );
+    }
+
+    // Reset caret & scroll to top cleanly with no selection highlight.
+    SendMessageW(hwnd_notes, EM_SETSEL_MSG, 0, 0);
+    SendMessageW(hwnd_notes, WM_VSCROLL_MSG, SB_TOP_VAL, 0);
+    SendMessageW(hwnd_notes, WM_SETREDRAW_MSG, 1, 0);
+    InvalidateRect(hwnd_notes, null(), 1);
+}
+
 const ID_UPD_NOTES: usize = 9201;
 const ID_UPD_BTN_SKIP: usize = 9202;
 const ID_UPD_BTN_GITHUB: usize = 9203;
@@ -222,8 +809,8 @@ pub unsafe fn show_update_dialog(
     };
     RegisterClassW(&wc);
 
-    let win_w = dip(560, dpi);
-    let win_h = dip(456, dpi);
+    let win_w = dip(600, dpi);
+    let win_h = dip(500, dpi);
     let mut owner_rc: RECT = zeroed();
     let (x, y) = if !owner.is_null() && GetWindowRect(owner, &mut owner_rc) != 0 {
         let ow = owner_rc.right - owner_rc.left;
@@ -278,9 +865,9 @@ pub unsafe fn show_update_dialog(
 
     let rc_notes = RECT {
         left: m,
-        top: dip(92, dpi),
+        top: dip(94, dpi),
         right: cw - m,
-        bottom: footer_y - dip(54, dpi),
+        bottom: footer_y - dip(56, dpi),
     };
     let rc_progress = RECT {
         left: m,
@@ -289,36 +876,59 @@ pub unsafe fn show_update_dialog(
         bottom: rc_notes.bottom + dip(22, dpi),
     };
 
-    let edit_cls = to_wide("EDIT");
-    let notes_text = if info.body.trim().is_empty() {
+    let raw_notes = if info.body.trim().is_empty() {
         if en {
-            "No release notes provided for this version.".to_string()
+            "No release notes provided for this version."
         } else {
-            "该版本暂未附带详细更新日志，可点击下方「去 GitHub 查看」。".to_string()
+            "该版本暂未附带详细更新日志，可点击下方「打开发布页」查看。"
         }
     } else {
-        normalize_crlf(info.body.trim())
+        info.body.trim()
     };
+    let rendered_notes = render_markdown_release_notes(raw_notes);
+
+    let rich_mod = LoadLibraryW(to_wide("Msftedit.dll").as_ptr());
+    let rich_available = !rich_mod.is_null();
+    let notes_cls = if rich_available {
+        to_wide("RICHEDIT50W")
+    } else {
+        to_wide("EDIT")
+    };
+    let notes_w = (rc_notes.right - rc_notes.left) - dip(16, dpi);
+    let notes_h = (rc_notes.bottom - rc_notes.top) - dip(12, dpi);
     let hwnd_notes = CreateWindowExW(
         0,
-        edit_cls.as_ptr(),
-        to_wide(&notes_text).as_ptr(),
+        notes_cls.as_ptr(),
+        to_wide("").as_ptr(),
         WS_CHILD
             | WS_VISIBLE
             | WS_VSCROLL
             | (ES_MULTILINE as u32)
             | (ES_READONLY as u32)
             | (ES_AUTOVSCROLL as u32),
-        rc_notes.left + dip(10, dpi),
-        rc_notes.top + dip(8, dpi),
-        (rc_notes.right - rc_notes.left) - dip(20, dpi),
-        (rc_notes.bottom - rc_notes.top) - dip(16, dpi),
+        rc_notes.left + dip(8, dpi),
+        rc_notes.top + dip(6, dpi),
+        notes_w,
+        notes_h,
         hwnd,
         ID_UPD_NOTES as _,
         hinstance,
         null(),
     );
-    SendMessageW(hwnd_notes, WM_SETFONT, font_small as usize, 1);
+    if rich_available {
+        let pad_rc = RECT {
+            left: dip(8, dpi),
+            top: dip(6, dpi),
+            right: (notes_w - dip(8, dpi)).max(dip(40, dpi)),
+            bottom: (notes_h - dip(6, dpi)).max(dip(40, dpi)),
+        };
+        SendMessageW(hwnd_notes, EM_SETRECT_MSG, 0, &pad_rc as *const _ as isize);
+        populate_richedit_notes(hwnd_notes, &rendered_notes, pal);
+    } else {
+        let fallback_text = normalize_crlf(&rendered_notes.plain_text);
+        SetWindowTextW(hwnd_notes, to_wide(&fallback_text).as_ptr());
+        SendMessageW(hwnd_notes, WM_SETFONT, font_body as usize, 1);
+    }
 
     let btn_cls = to_wide("BUTTON");
     let btn_y = footer_y + dip(13, dpi);
@@ -1025,5 +1635,64 @@ unsafe extern "system" fn update_wnd_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_release_notes_strip_syntax_and_map_utf16_spans() {
+        let sample = "\
+# WispSeek v0.3.9 — 国内纯 CDN 零限流极速更新通道
+
+本版本解决 `HTTP 429` 限流问题：
+
+## 核心更新
+
+### 1. 国内纯 CDN 静态发现通道
+- 优先直连 [GitCode CDN](https://gitcode.com/honix/wispseek) 毫秒级发现新版本。
+- 下载前**强制离线验证 `SHA256SUMS.txt.sig` 的 Ed25519 签名**与哈希。
+
+---
+
+| 项目 | 说明 |
+| --- | --- |
+| 内存 | ~9 MB |
+";
+        let rendered = render_markdown_release_notes(sample);
+        assert!(!rendered.plain_text.contains('#'));
+        assert!(!rendered.plain_text.contains("**"));
+        assert!(!rendered.plain_text.contains('`'));
+        assert!(!rendered.plain_text.contains("---"));
+        assert!(!rendered.plain_text.contains("https://gitcode.com"));
+        assert!(rendered.plain_text.contains("GitCode CDN"));
+        assert!(rendered.plain_text.contains("•  优先直连 GitCode CDN"));
+        assert!(rendered.plain_text.contains("•  内存  ·  ~9 MB"));
+
+        // Verify headings and bullets have exact UTF-16 ranges inside plain_text.
+        let total_u16 = rendered.plain_text.encode_utf16().count();
+        assert_eq!(rendered.paragraphs[0].kind, MdBlockKind::Heading1);
+        assert_eq!(rendered.paragraphs[2].kind, MdBlockKind::Heading2);
+        assert_eq!(rendered.paragraphs[3].kind, MdBlockKind::Heading3);
+        assert_eq!(rendered.paragraphs[4].kind, MdBlockKind::Bullet);
+
+        let units: Vec<u16> = rendered.plain_text.encode_utf16().collect();
+        for p in &rendered.paragraphs {
+            assert!(p.start_u16 <= p.end_u16 && p.end_u16 <= total_u16);
+        }
+        let mut saw_bold_code = false;
+        for s in &rendered.spans {
+            assert!(s.start_u16 < s.end_u16 && s.end_u16 <= total_u16);
+            let slice = String::from_utf16_lossy(&units[s.start_u16..s.end_u16]);
+            if slice == "SHA256SUMS.txt.sig" && s.style.bold && s.style.code {
+                saw_bold_code = true;
+            }
+        }
+        assert!(
+            saw_bold_code,
+            "nested bold + inline code span should be preserved"
+        );
     }
 }

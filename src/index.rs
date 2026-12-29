@@ -3210,7 +3210,11 @@ impl Store {
                         ),
                     };
 
-                if !archive_entries.is_empty() {
+                let is_archive_file = matches!(
+                    route_extractor(Path::new(&item.path_str)),
+                    Some(ExtractorKind::Archive)
+                );
+                if !archive_entries.is_empty() || is_archive_file {
                     let escaped_prefix = format!("{}!/", item.path_str)
                         .replace('\\', "\\\\")
                         .replace('%', "\\%")
