@@ -323,11 +323,12 @@ mod platform_backend {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
             let iocp_raw = iocp as usize;
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
             let thread = thread::Builder::new()
                 .name("wispseek-win-iocp".to_string())
                 .spawn(move || {
-                    iocp_watch_loop(iocp_raw as HANDLE, slots, tx, stop_bg);
+                    iocp_watch_loop(iocp_raw as HANDLE, slots, tx, stop_bg, ready_tx);
                 })
                 .map_err(|err| {
                     unsafe {
@@ -335,6 +336,10 @@ mod platform_backend {
                     }
                     AppError::with_source(ErrorKind::Internal, "spawn Windows IOCP watcher", err)
                 })?;
+
+            // Wait until initial ReadDirectoryChangesW IRPs are armed in the kernel so
+            // immediately following filesystem mutations can never race watcher startup.
+            let _ = ready_rx.recv();
 
             Ok(Self {
                 iocp_raw,
@@ -536,18 +541,21 @@ mod platform_backend {
         mut slots: HashMap<usize, Box<WatchSlot>>,
         tx: mpsc::Sender<PathBuf>,
         stop: Arc<AtomicBool>,
+        ready_tx: mpsc::SyncSender<()>,
     ) {
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-        }
-
-        // Arm initial async reads; immediately drop any handle that fails to arm.
+        // Arm initial async reads at normal priority BEFORE signalling readiness and
+        // lowering to background priority, preventing startup races on busy hosts.
         let initial_keys: Vec<usize> = slots.keys().copied().collect();
         for key in initial_keys {
             let ok = slots.get_mut(&key).is_some_and(|s| arm_read(s));
             if !ok {
                 close_and_remove_slot(&mut slots, key);
             }
+        }
+        let _ = ready_tx.send(());
+
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         }
 
         let mut shutting_down = stop.load(Ordering::Relaxed);

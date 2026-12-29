@@ -5,6 +5,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.11] — 2026-12-29 (AnyTXT Parity Milestone: MS-DOC PieceTable, GBK RTF, Wildcard/Exclusion Syntax, Interactive Preview Jump, Multi-Version Folding & Security Hardening)
+
+### Added
+- **Genuine MS-DOC Binary Piece Table, GBK RTF & Slide-Aware PPT Extractors (`src/subproc.rs`)**:
+  - Implemented `[MS-DOC]` FIB + `0Table`/`1Table` + `Clx`/`PlcPcd` Piece Table parser for legacy `.doc` files, accurately decoding both compressed CP1252 and UTF-16LE pieces in reading order, stripping hidden field instructions (`HYPERLINK`, `TOC`, `PAGEREF`), detecting encrypted `.doc` files cleanly, and falling back gracefully on non-standard legacy `.wps` streams.
+  - Upgraded `.rtf` extraction with full `\ansicpg` codepage decoding (`936` GB18030, `950` Big5, `932` Shift-JIS, `949` EUC-KR, `65001` UTF-8, plus auto-GB18030 detection), group-scoped `\ucN` Unicode fallback skipping, and `\binN` / metadata destination skipping.
+  - Upgraded `.ppt` extraction with GB18030 `TextBytesAtom` decoding and slide boundary banners (`--- [幻灯片 N] ---`).
+- **AnyTXT / Everything-Compatible Query Syntax (`src/query.rs`)**:
+  - Added `-排除词` / `-"短语"` minus-exclusion shorthand (preserving internal hyphens like `2025-2026`), uppercase `AND` / `OR` / `NOT` boolean keywords, `*.pdf` / `*.docx` extension glob shorthands, and leading/infix wildcards (`*预算*`, `2026*报告`) with clean highlight term extraction.
+- **Interactive Preview Jump, Large-File Hit Window & Full Archive Inner-Document Preview (`src/extractor.rs`, `src/subproc.rs`, `main.rs`)**:
+  - Double-clicking any match block in「命中汇总」(Matches Summary) immediately switches to「全文预览」and scrolls directly to the corresponding match offset.
+  - Large plain-text/log/CSV files (`> 2 MB`) whose first match lies past the head window now stream-scan (UTF-8 & GB18030, up to 64 MiB) and display a hit-centered preview window automatically.
+  - Clicking an archive hit (`archive.zip!/inner.doc`) now extracts and previews the complete inner document instead of a short snippet.
+- **Multi-Version Family Folding (`合并旧版`) & One-Click「比对旧版」(`facets.rs`, `main.rs`)**:
+  - Added a persisted one-click `合并旧版 · N` (`Fold Old · N`) pill on the Facet bar whenever duplicate/older versions of the same document family appear, collapsing old revisions into crisp `最新 +N` cards in `< 1 ms`.
+  - When a selected hit has an older same-family revision, the preview header Diff button upgrades to `比对旧版` (`Diff Prev`) and launches cross-format Diff (`previous ↔ latest`) in a single click.
+
+### Security & Stability
+- **Batch 1 Security Dependency Upgrade (0 Reachable High CVEs)**:
+  - Upgraded `rusqlite 0.32 -> 0.44` (`libsqlite3-sys 0.41`, fixing `CVE-2026-119375`), `calamine 0.30 -> 0.41` (fixing `RUSTSEC-2026-0436/0628`), `lopdf 0.34 -> 0.48` (fixing `RUSTSEC-2026-0187` and dropping unused `chrono`), migrated unmaintained `sevenz-rust` to `sevenz-rust2 0.30`, and upgraded `zip 2 -> 9.10`, `quick-xml 0.36 -> 0.43`, `cfb 0.10 -> 0.17`, `pinyin 0.10 -> 0.11`.
+- **Zero-Race Windows IOCP Watcher Startup (`src/watcher.rs`)**:
+  - Synchronized `WatcherBackend::start` with initial `ReadDirectoryChangesW` IRP arming before lowering thread priority, eliminating startup event races on busy hosts and CI runners.
+
+---
+
 ## [0.3.10] — 2026-12-29 (Zero-Spin Windows IOCP Watcher, Big-Index Idle CPU Fix & Rich-Text Update Notes)
 
 ### Fixed

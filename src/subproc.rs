@@ -623,7 +623,10 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
         let Ok(entry) = archive.by_index(i) else {
             continue;
         };
-        let name = entry.name().to_string();
+        let Ok(name_cow) = entry.name() else {
+            continue;
+        };
+        let name = name_cow.into_owned();
         let name_low = name.to_ascii_lowercase();
         let include = match ext {
             "docx" | "docm" => {
@@ -976,22 +979,320 @@ fn extract_spreadsheet_calamine(path: &Path, max_bytes: usize) -> ExtractRespons
     ok_response(out.trim().to_string(), "calamine", Some(names.len()))
 }
 
+/// Parses an official MS-DOC (Word 97-2003 OLE2) FIB + `0Table`/`1Table` + `Clx` (`PlcPcd`)
+/// Piece Table to extract clean body/header/footnote/textbox text in exact reading order,
+/// stripping hidden field instructions (`HYPERLINK`, `TOC`, `PAGEREF`) and binary garbage.
+fn parse_msdoc_piece_table(
+    wdoc: &[u8],
+    table: &[u8],
+    max_bytes: usize,
+) -> Result<String, &'static str> {
+    if wdoc.len() < 68 {
+        return Err("WordDocument stream too small for FIB");
+    }
+    let w_ident = u16::from_le_bytes([wdoc[0], wdoc[1]]);
+    if w_ident != 0xA5EC && w_ident != 0xA5DC {
+        return Err("not a Word 97-2003 FIB signature");
+    }
+    let flags = u16::from_le_bytes([wdoc[10], wdoc[11]]);
+    if (flags & 0x0100) != 0 {
+        return Err("encrypted");
+    }
+
+    // Walk variable-length FIB sections per [MS-DOC] 2.5.1:
+    // FibBase (32 B) -> csw (2 B) + FibRgW (csw*2) -> cslw (2 B) + FibRgLw (cslw*4)
+    // -> cbRgFcLcb (2 B) + FibRgFcLcb (cbRgFcLcb*8)
+    let mut off = 32usize;
+    if off + 2 > wdoc.len() {
+        return Err("truncated FIB csw");
+    }
+    let csw = u16::from_le_bytes([wdoc[off], wdoc[off + 1]]) as usize;
+    off = off.saturating_add(2).saturating_add(csw.saturating_mul(2));
+
+    if off + 2 > wdoc.len() {
+        return Err("truncated FIB cslw");
+    }
+    let cslw = u16::from_le_bytes([wdoc[off], wdoc[off + 1]]) as usize;
+    let fib_rglw_off = off + 2;
+    off = fib_rglw_off.saturating_add(cslw.saturating_mul(4));
+    if off > wdoc.len() {
+        return Err("truncated FibRgLw");
+    }
+
+    let read_lw = |idx: usize| -> u32 {
+        if idx < cslw {
+            let p = fib_rglw_off + idx * 4;
+            u32::from_le_bytes([wdoc[p], wdoc[p + 1], wdoc[p + 2], wdoc[p + 3]])
+        } else {
+            0
+        }
+    };
+    let ccp_text = read_lw(3);
+    let ccp_ftn = read_lw(4);
+    let ccp_hdd = read_lw(5);
+    let ccp_atn = read_lw(7);
+    let ccp_edn = read_lw(8);
+    let ccp_txbx = read_lw(9);
+    let ccp_hdr_txbx = read_lw(10);
+    let total_ccp = ccp_text
+        .saturating_add(ccp_ftn)
+        .saturating_add(ccp_hdd)
+        .saturating_add(ccp_atn)
+        .saturating_add(ccp_edn)
+        .saturating_add(ccp_txbx)
+        .saturating_add(ccp_hdr_txbx);
+
+    if off + 2 > wdoc.len() {
+        return Err("truncated FIB cbRgFcLcb");
+    }
+    let cb_rg_fc_lcb = u16::from_le_bytes([wdoc[off], wdoc[off + 1]]) as usize;
+    let fc_lcb_off = off + 2;
+    // Entry 33 in FibRgFcLcb97 is (fcClx, lcbClx) at byte offset 33 * 8 = 264.
+    if cb_rg_fc_lcb <= 33 || fc_lcb_off + 34 * 8 > wdoc.len() {
+        return Err("FIB missing fcClx/lcbClx");
+    }
+    let clx_entry = fc_lcb_off + 33 * 8;
+    let fc_clx = u32::from_le_bytes([
+        wdoc[clx_entry],
+        wdoc[clx_entry + 1],
+        wdoc[clx_entry + 2],
+        wdoc[clx_entry + 3],
+    ]) as usize;
+    let lcb_clx = u32::from_le_bytes([
+        wdoc[clx_entry + 4],
+        wdoc[clx_entry + 5],
+        wdoc[clx_entry + 6],
+        wdoc[clx_entry + 7],
+    ]) as usize;
+    if lcb_clx < 16 || fc_clx.saturating_add(lcb_clx) > table.len() {
+        return Err("invalid Clx range in table stream");
+    }
+
+    let clx = &table[fc_clx..fc_clx + lcb_clx];
+    let mut pos = 0usize;
+    let mut pcdt_slice: Option<&[u8]> = None;
+    while pos < clx.len() {
+        let clxt = clx[pos];
+        pos += 1;
+        if clxt == 0x01 {
+            // Prc (Grpprl): 2-byte length prefix
+            if pos + 2 > clx.len() {
+                break;
+            }
+            let cb_grpprl = u16::from_le_bytes([clx[pos], clx[pos + 1]]) as usize;
+            pos = pos.saturating_add(2).saturating_add(cb_grpprl);
+        } else if clxt == 0x02 {
+            // Pcdt: 4-byte length prefix followed by PlcPcd
+            if pos + 4 > clx.len() {
+                break;
+            }
+            let lcb =
+                u32::from_le_bytes([clx[pos], clx[pos + 1], clx[pos + 2], clx[pos + 3]]) as usize;
+            pos += 4;
+            if lcb >= 16 && pos.saturating_add(lcb) <= clx.len() {
+                pcdt_slice = Some(&clx[pos..pos + lcb]);
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let plc = pcdt_slice.ok_or("Clx missing Pcdt piece table")?;
+    if plc.len() < 16 || !(plc.len() - 4).is_multiple_of(12) {
+        return Err("malformed PlcPcd size");
+    }
+    let piece_count = (plc.len() - 4) / 12;
+    let pcd_base = (piece_count + 1) * 4;
+
+    let mut raw_chars: Vec<char> = Vec::new();
+    let max_chars = max_bytes.saturating_mul(2).min(2_000_000);
+
+    for k in 0..piece_count {
+        if raw_chars.len() >= max_chars {
+            break;
+        }
+        let cp_start =
+            u32::from_le_bytes([plc[k * 4], plc[k * 4 + 1], plc[k * 4 + 2], plc[k * 4 + 3]]);
+        let cp_end = u32::from_le_bytes([
+            plc[(k + 1) * 4],
+            plc[(k + 1) * 4 + 1],
+            plc[(k + 1) * 4 + 2],
+            plc[(k + 1) * 4 + 3],
+        ]);
+        if cp_end <= cp_start {
+            continue;
+        }
+        if total_ccp > 0 && cp_start >= total_ccp {
+            break;
+        }
+        let effective_end = if total_ccp > 0 {
+            cp_end.min(total_ccp)
+        } else {
+            cp_end
+        };
+        let char_len = (effective_end - cp_start) as usize;
+
+        let pcd_off = pcd_base + k * 8;
+        let fc_raw = u32::from_le_bytes([
+            plc[pcd_off + 2],
+            plc[pcd_off + 3],
+            plc[pcd_off + 4],
+            plc[pcd_off + 5],
+        ]);
+        let compressed = (fc_raw & 0x4000_0000) != 0;
+        let fc_val = (fc_raw & 0x3FFF_FFFF) as usize;
+
+        if compressed {
+            let byte_off = fc_val / 2;
+            let byte_end = byte_off.saturating_add(char_len).min(wdoc.len());
+            if byte_off < byte_end {
+                let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(&wdoc[byte_off..byte_end]);
+                raw_chars.extend(decoded.chars().take(max_chars - raw_chars.len()));
+            }
+        } else {
+            let byte_off = fc_val;
+            let byte_len = char_len.saturating_mul(2);
+            let byte_end = byte_off.saturating_add(byte_len).min(wdoc.len());
+            if byte_off + 2 <= byte_end {
+                let units: Vec<u16> = wdoc[byte_off..byte_end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                for ch in std::char::decode_utf16(units) {
+                    if raw_chars.len() >= max_chars {
+                        break;
+                    }
+                    if let Ok(c) = ch {
+                        raw_chars.push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    // Clean Word special control characters and strip field instruction codes
+    // (0x0013 FieldBegin .. 0x0014 FieldSep = hidden instruction; 0x0014 .. 0x0015 = visible text).
+    let mut out = String::with_capacity(raw_chars.len().min(max_bytes));
+    let mut field_instr_depth = 0u32;
+    let mut field_vis_stack: Vec<bool> = Vec::new();
+    let mut prev_was_cell = false;
+
+    for ch in raw_chars {
+        if out.len() >= max_bytes {
+            break;
+        }
+        match ch as u32 {
+            0x0013 => {
+                field_vis_stack.push(false);
+                field_instr_depth += 1;
+            }
+            0x0014 => {
+                if let Some(in_vis) = field_vis_stack.last_mut() {
+                    if !*in_vis {
+                        *in_vis = true;
+                        field_instr_depth = field_instr_depth.saturating_sub(1);
+                    }
+                }
+            }
+            0x0015 => {
+                if let Some(was_vis) = field_vis_stack.pop() {
+                    if !was_vis {
+                        field_instr_depth = field_instr_depth.saturating_sub(1);
+                    }
+                }
+            }
+            _ if field_instr_depth > 0 => {}
+            0x000B..=0x000D => {
+                prev_was_cell = false;
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            0x0007 => {
+                if prev_was_cell {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    prev_was_cell = false;
+                } else {
+                    if !out.is_empty() && !out.ends_with('\n') && !out.ends_with("  |  ") {
+                        out.push_str("  |  ");
+                    }
+                    prev_was_cell = true;
+                }
+            }
+            0x0009 => {
+                prev_was_cell = false;
+                out.push('\t');
+            }
+            c if c < 0x0020 || c == 0xFEFF || c == 0xFFFD => {}
+            _ => {
+                prev_was_cell = false;
+                out.push(ch);
+            }
+        }
+    }
+
+    let cleaned = out
+        .lines()
+        .map(|l| l.trim_end_matches("  |  ").trim_end())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = cleaned.trim().to_string();
+    if trimmed.is_empty() {
+        Err("piece table produced empty text")
+    } else {
+        Ok(trimmed)
+    }
+}
+
 fn extract_ole_doc(path: &Path, max_bytes: usize) -> ExtractResponse {
     let mut comp = match cfb::open(path) {
         Ok(c) => c,
         Err(err) => return err_response("parse", format!("invalid OLE2 document: {err}")),
     };
     let mut stream_bytes = Vec::new();
+    let stream_cap = (max_bytes.saturating_mul(4)).max(16 * 1024 * 1024) as u64;
     let read_ok = comp
         .open_stream("/WordDocument")
         .or_else(|_| comp.open_stream("WordDocument"))
-        .and_then(|s| {
-            s.take((max_bytes.saturating_mul(2)) as u64)
-                .read_to_end(&mut stream_bytes)
-        });
+        .and_then(|s| s.take(stream_cap).read_to_end(&mut stream_bytes));
     if read_ok.is_err() || stream_bytes.is_empty() {
         return err_response("parse", "OLE2 document missing WordDocument stream");
     }
+
+    // 1. Primary path: genuine MS-DOC FIB + 0Table/1Table + Clx Piece Table parser.
+    if stream_bytes.len() >= 12 {
+        let flags = u16::from_le_bytes([stream_bytes[10], stream_bytes[11]]);
+        let table_name = if (flags & 0x0200) != 0 {
+            "1Table"
+        } else {
+            "0Table"
+        };
+        let mut table_bytes = Vec::new();
+        let has_table = comp
+            .open_stream(format!("/{table_name}"))
+            .or_else(|_| comp.open_stream(table_name))
+            .and_then(|s| s.take(stream_cap).read_to_end(&mut table_bytes))
+            .is_ok();
+        if has_table && !table_bytes.is_empty() {
+            match parse_msdoc_piece_table(&stream_bytes, &table_bytes, max_bytes) {
+                Ok(mut text) => {
+                    truncate_utf8(&mut text, max_bytes);
+                    return ok_response(text, "ole2-doc-piecetable", Some(1));
+                }
+                Err("encrypted") => {
+                    return err_response("encrypted", "password-protected OLE2 Word document");
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    // 2. Fallback for non-standard legacy WPS binary streams or malformed FIB.
     let mut text = extract_ole_readable_runs(&stream_bytes, max_bytes);
     truncate_utf8(&mut text, max_bytes);
     if text.trim().is_empty() {
@@ -1023,10 +1324,14 @@ fn extract_ole_ppt(path: &Path, max_bytes: usize) -> ExtractResponse {
         );
     }
 
-    // Parse MS-PPT binary record headers: TextCharsAtom (0x0FA0, UTF-16LE) & TextBytesAtom (0x0FA8, Latin-1).
+    // Parse MS-PPT binary record headers: Slide containers (0x03EE), TextCharsAtom (0x0FA0,
+    // UTF-16LE), and TextBytesAtom (0x0FA8, ASCII/GB18030).
     let mut out = String::new();
     let mut i = 0usize;
     let n = stream_bytes.len();
+    let mut slide_count = 0usize;
+    let mut current_slide_has_header = false;
+
     while i + 8 <= n && out.len() < max_bytes {
         let ver_inst = u16::from_le_bytes([stream_bytes[i], stream_bytes[i + 1]]);
         let rec_type = u16::from_le_bytes([stream_bytes[i + 2], stream_bytes[i + 3]]);
@@ -1039,10 +1344,16 @@ fn extract_ole_ppt(path: &Path, max_bytes: usize) -> ExtractResponse {
         let is_container = (ver_inst & 0x000F) == 0x000F;
         i += 8;
         if is_container {
+            if rec_type == 0x03EE {
+                slide_count += 1;
+                current_slide_has_header = false;
+            }
             continue;
         }
         let end = i.saturating_add(rec_len).min(n);
         let payload = &stream_bytes[i..end];
+        let mut extracted_chunk: Option<String> = None;
+
         if rec_type == 0x0FA0 && payload.len() >= 2 {
             let units: Vec<u16> = payload
                 .as_chunks::<2>()
@@ -1050,25 +1361,37 @@ fn extract_ole_ppt(path: &Path, max_bytes: usize) -> ExtractResponse {
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            let s = String::from_utf16_lossy(&units);
-            let cleaned = s.replace('\r', "\n");
-            if !cleaned.trim().is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(cleaned.trim());
+            let s = String::from_utf16_lossy(&units).replace('\r', "\n");
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                extracted_chunk = Some(trimmed.to_string());
             }
         } else if rec_type == 0x0FA8 && !payload.is_empty() {
-            let s: String = payload
-                .iter()
-                .map(|&b| if b == b'\r' { '\n' } else { b as char })
-                .collect();
-            if !s.trim().is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(s.trim());
+            let (decoded, _, had_err) = encoding_rs::GB18030.decode(payload);
+            let s = if !had_err {
+                decoded.into_owned()
+            } else {
+                let (w, _, _) = encoding_rs::WINDOWS_1252.decode(payload);
+                w.into_owned()
+            };
+            let cleaned = s.replace('\r', "\n");
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                extracted_chunk = Some(trimmed.to_string());
             }
+        }
+
+        if let Some(chunk) = extracted_chunk {
+            if slide_count > 0 && !current_slide_has_header {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(&format!("--- [幻灯片 {slide_count}] ---\n"));
+                current_slide_has_header = true;
+            } else if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&chunk);
         }
         i = end;
     }
@@ -1080,7 +1403,7 @@ fn extract_ole_ppt(path: &Path, max_bytes: usize) -> ExtractResponse {
     if out.trim().is_empty() {
         return err_response("parse", "no readable text found in legacy PowerPoint file");
     }
-    ok_response(out, "ole2-ppt", Some(1))
+    ok_response(out, "ole2-ppt", Some(slide_count.max(1)))
 }
 
 fn extract_ole_msg(path: &Path, max_bytes: usize) -> ExtractResponse {
@@ -1692,27 +2015,80 @@ fn strip_html_tags(html: &str) -> String {
         .to_string()
 }
 
+fn rtf_encoding_for_codepage(cpg: u32) -> &'static encoding_rs::Encoding {
+    match cpg {
+        936 | 54936 => encoding_rs::GB18030,
+        950 => encoding_rs::BIG5,
+        932 => encoding_rs::SHIFT_JIS,
+        949 => encoding_rs::EUC_KR,
+        65001 => encoding_rs::UTF_8,
+        1250 => encoding_rs::WINDOWS_1250,
+        1251 => encoding_rs::WINDOWS_1251,
+        1252 => encoding_rs::WINDOWS_1252,
+        1253 => encoding_rs::WINDOWS_1253,
+        1254 => encoding_rs::WINDOWS_1254,
+        1255 => encoding_rs::WINDOWS_1255,
+        1256 => encoding_rs::WINDOWS_1256,
+        1257 => encoding_rs::WINDOWS_1257,
+        1258 => encoding_rs::WINDOWS_1258,
+        _ => encoding_rs::GB18030,
+    }
+}
+
+fn flush_rtf_hex_bytes(hex_buf: &mut Vec<u8>, cpg: u32, out: &mut String) {
+    if hex_buf.is_empty() {
+        return;
+    }
+    let enc = if cpg == 0 {
+        // Auto-detect GB18030 for CJK byte pairs when \ansicpg is omitted.
+        let (dec, _, had_err) = encoding_rs::GB18030.decode(hex_buf);
+        if !had_err && dec.chars().any(crate::tokenizer::is_cjk) {
+            out.push_str(&dec);
+            hex_buf.clear();
+            return;
+        }
+        encoding_rs::WINDOWS_1252
+    } else {
+        rtf_encoding_for_codepage(cpg)
+    };
+    let (decoded, _, _) = enc.decode(hex_buf);
+    out.push_str(&decoded);
+    hex_buf.clear();
+}
+
 fn strip_rtf_controls(raw: &[u8]) -> String {
     let mut out = String::new();
+    let mut hex_buf: Vec<u8> = Vec::new();
     let mut i = 0usize;
     let mut skip_depth = 0usize;
     let mut depth = 0usize;
+    let mut ansicpg: u32 = 0;
+    // Stack of `\ucN` replacement byte counts scoped per `{ ... }` group.
+    let mut uc_stack: Vec<usize> = vec![1];
+    let mut pending_uc_skip: usize = 0;
     let n = raw.len();
 
     while i < n {
         match raw[i] {
             b'{' => {
+                flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
                 depth += 1;
+                let cur_uc = *uc_stack.last().unwrap_or(&1);
+                uc_stack.push(cur_uc);
                 i += 1;
                 if i + 2 < n && raw[i] == b'\\' && raw[i + 1] == b'*' && skip_depth == 0 {
                     skip_depth = depth;
                 }
             }
             b'}' => {
+                flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
                 if skip_depth == depth {
                     skip_depth = 0;
                 }
                 depth = depth.saturating_sub(1);
+                if uc_stack.len() > 1 {
+                    uc_stack.pop();
+                }
                 i += 1;
             }
             b'\\' => {
@@ -1722,22 +2098,42 @@ fn strip_rtf_controls(raw: &[u8]) -> String {
                 }
                 match raw[i] {
                     b'\\' | b'{' | b'}' => {
-                        if skip_depth == 0 {
+                        flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
+                        if pending_uc_skip > 0 {
+                            pending_uc_skip -= 1;
+                        } else if skip_depth == 0 {
                             out.push(raw[i] as char);
                         }
                         i += 1;
                     }
-                    b'\'' if i + 2 < n => {
+                    b'~' => {
+                        flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
                         if skip_depth == 0 {
+                            out.push(' ');
+                        }
+                        i += 1;
+                    }
+                    b'-' | b'_' => {
+                        flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
+                        if skip_depth == 0 && raw[i] == b'_' {
+                            out.push('-');
+                        }
+                        i += 1;
+                    }
+                    b'\'' if i + 2 < n => {
+                        if pending_uc_skip > 0 {
+                            pending_uc_skip -= 1;
+                        } else if skip_depth == 0 {
                             if let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3]) {
                                 if let Ok(val) = u8::from_str_radix(hex, 16) {
-                                    out.push(val as char);
+                                    hex_buf.push(val);
                                 }
                             }
                         }
                         i += 3;
                     }
                     b'u' if i + 1 < n && (raw[i + 1] == b'-' || raw[i + 1].is_ascii_digit()) => {
+                        flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
                         i += 1;
                         let start = i;
                         if raw[i] == b'-' {
@@ -1759,38 +2155,79 @@ fn strip_rtf_controls(raw: &[u8]) -> String {
                                     }
                                 }
                             }
+                            pending_uc_skip = *uc_stack.last().unwrap_or(&1);
                         }
                         if i < n && raw[i] == b' ' {
                             i += 1;
                         }
-                        if i < n && raw[i] == b'?' {
-                            i += 1;
-                        }
                     }
                     _ => {
+                        flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
                         let start = i;
                         while i < n && raw[i].is_ascii_alphabetic() {
                             i += 1;
                         }
                         let word = std::str::from_utf8(&raw[start..i]).unwrap_or("");
+                        let num_start = i;
                         if i < n && raw[i] == b'-' {
                             i += 1;
                         }
                         while i < n && raw[i].is_ascii_digit() {
                             i += 1;
                         }
+                        let num_val = std::str::from_utf8(&raw[num_start..i])
+                            .ok()
+                            .and_then(|s| s.parse::<i64>().ok());
                         if i < n && raw[i] == b' ' {
                             i += 1;
                         }
-                        if matches!(
+
+                        if word == "ansicpg" {
+                            if let Some(v) = num_val.filter(|&v| v > 0) {
+                                ansicpg = v as u32;
+                            }
+                        } else if word == "uc" {
+                            if let Some(v) = num_val.filter(|&v| v >= 0) {
+                                if let Some(top) = uc_stack.last_mut() {
+                                    *top = (v as usize).min(16);
+                                }
+                            }
+                        } else if word == "bin" {
+                            if let Some(v) = num_val.filter(|&v| v > 0) {
+                                i = i.saturating_add(v as usize).min(n);
+                            }
+                        } else if matches!(
                             word,
-                            "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "header"
+                            "fonttbl"
+                                | "colortbl"
+                                | "stylesheet"
+                                | "info"
+                                | "pict"
+                                | "shppict"
+                                | "nonshppict"
+                                | "object"
+                                | "objdata"
+                                | "themedata"
+                                | "colorschememapping"
+                                | "datastore"
+                                | "latentstyles"
+                                | "listtable"
+                                | "listoverridetable"
+                                | "rsidtbl"
+                                | "generator"
+                                | "mmathPr"
+                                | "header"
+                                | "footer"
+                                | "headerl"
+                                | "headerr"
+                                | "footerl"
+                                | "footerr"
                         ) && skip_depth == 0
                         {
                             skip_depth = depth;
-                        } else if skip_depth == 0 && matches!(word, "par" | "line") {
+                        } else if skip_depth == 0 && matches!(word, "par" | "line" | "row") {
                             out.push('\n');
-                        } else if skip_depth == 0 && word == "tab" {
+                        } else if skip_depth == 0 && matches!(word, "tab" | "cell") {
                             out.push('\t');
                         }
                     }
@@ -1800,13 +2237,17 @@ fn strip_rtf_controls(raw: &[u8]) -> String {
                 i += 1;
             }
             b => {
-                if skip_depth == 0 {
+                flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
+                if pending_uc_skip > 0 {
+                    pending_uc_skip -= 1;
+                } else if skip_depth == 0 {
                     out.push(b as char);
                 }
                 i += 1;
             }
         }
     }
+    flush_rtf_hex_bytes(&mut hex_buf, ansicpg, &mut out);
     out.trim().to_string()
 }
 
@@ -1821,14 +2262,14 @@ fn extract_xml_text(xml_bytes: &[u8], ext: &str) -> Result<String, String> {
         match reader.read_event_into(&mut buf) {
             Ok(XmlEvent::Start(ref e)) => {
                 let name = e.name();
-                let local = local_xml_name(name.as_ref());
+                let local = local_xml_name(name.as_ref().as_bytes());
                 if is_text_element(local, ext) {
                     capture = true;
                 }
             }
             Ok(XmlEvent::End(ref e)) => {
                 let name = e.name();
-                let local = local_xml_name(name.as_ref());
+                let local = local_xml_name(name.as_ref().as_bytes());
                 if is_text_element(local, ext) {
                     capture = false;
                     if ext == "ofd" && !out.ends_with('\n') {
@@ -1848,16 +2289,30 @@ fn extract_xml_text(xml_bytes: &[u8], ext: &str) -> Result<String, String> {
                 }
             }
             Ok(XmlEvent::Text(e)) if capture => {
-                let text = e
-                    .unescape()
+                let raw_txt = e.xml10_content();
+                let text = quick_xml::escape::unescape(&raw_txt)
                     .map_err(|err| format!("xml text unescape error: {err}"))?;
                 out.push_str(&text);
                 if matches!(ext, "xlsx" | "xlsm") {
                     out.push(' ');
                 }
             }
+            Ok(XmlEvent::GeneralRef(e)) if capture => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    out.push(ch);
+                } else {
+                    match e.as_ref() {
+                        "amp" => out.push('&'),
+                        "lt" => out.push('<'),
+                        "gt" => out.push('>'),
+                        "quot" => out.push('"'),
+                        "apos" => out.push('\''),
+                        _ => {}
+                    }
+                }
+            }
             Ok(XmlEvent::CData(e)) if capture => {
-                out.push_str(&String::from_utf8_lossy(e.as_ref()));
+                out.push_str(&e.xml10_content());
             }
             Ok(XmlEvent::Eof) => break,
             Err(err) => return Err(format!("malformed office XML: {err}")),
@@ -2394,6 +2849,143 @@ pub fn decode_archive_entry_name(raw_bytes: &[u8], fallback_name: &str) -> Strin
     decoded.replace('\\', "/")
 }
 
+/// Extracts the full preview text of a single inner entry (`inner_name`) inside a `.zip` or
+/// `.tar`/`.tar.gz` archive (matching GBK/UTF-8 decoded names) so clicking an archive hit displays
+/// the entire inner document (`.doc`, `.docx`, `.xlsx`, `.pdf`, `.txt`, etc.) instead of only a
+/// short snippet.
+pub fn extract_archive_inner_preview(
+    archive_path: &Path,
+    inner_name: &str,
+    worker_exe: Option<&Path>,
+    max_bytes: usize,
+) -> Option<String> {
+    const MAX_INNER_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+    let ext = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let target_norm = inner_name.replace('\\', "/");
+
+    let mut raw_bytes: Option<Vec<u8>> = None;
+    if ext == "zip" {
+        let file = File::open(archive_path).ok()?;
+        let mut archive = zip::ZipArchive::new(file).ok()?;
+        for i in 0..archive.len() {
+            let entry = match archive.by_index(i) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            let fallback_name = entry.name().map(|c| c.into_owned()).unwrap_or_default();
+            let decoded = decode_archive_entry_name(entry.name_raw(), &fallback_name);
+            if decoded == target_norm || decoded.eq_ignore_ascii_case(&target_norm) {
+                let mut buf = Vec::new();
+                if entry
+                    .take(MAX_INNER_PREVIEW_BYTES)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                {
+                    raw_bytes = Some(buf);
+                }
+                break;
+            }
+        }
+    } else if matches!(ext.as_str(), "tar" | "tgz" | "gz") {
+        let file = File::open(archive_path).ok()?;
+        let extract_from_tar = |reader: Box<dyn Read>| -> Option<Vec<u8>> {
+            let mut ar = tar::Archive::new(reader);
+            for entry_res in ar.entries().ok()? {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                if !entry.header().entry_type().is_file() {
+                    continue;
+                }
+                let raw_path = entry.path_bytes();
+                let fallback = String::from_utf8_lossy(&raw_path);
+                let decoded = decode_archive_entry_name(&raw_path, &fallback);
+                if decoded == target_norm || decoded.eq_ignore_ascii_case(&target_norm) {
+                    let mut buf = Vec::new();
+                    if entry
+                        .take(MAX_INNER_PREVIEW_BYTES)
+                        .read_to_end(&mut buf)
+                        .is_ok()
+                    {
+                        return Some(buf);
+                    }
+                    break;
+                }
+            }
+            None
+        };
+        raw_bytes = if ext == "tgz"
+            || archive_path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".tar.gz")
+        {
+            extract_from_tar(Box::new(flate2::read::GzDecoder::new(file)))
+        } else if ext == "tar" {
+            extract_from_tar(Box::new(file))
+        } else {
+            None
+        };
+    }
+
+    let bytes = raw_bytes?;
+    let inner_path = Path::new(&target_norm);
+    let inner_ext = inner_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Fast in-memory decode for plain text / code inner files
+    if matches!(
+        crate::extractor::route_extractor(inner_path),
+        Some(crate::extractor::ExtractorKind::Text)
+    ) {
+        if let Ok((mut txt, _)) = crate::extractor::decode_bytes(&bytes) {
+            truncate_utf8(&mut txt, max_bytes);
+            if !txt.trim().is_empty() {
+                return Some(txt);
+            }
+        }
+        return None;
+    }
+
+    // For Office / WPS / PDF / RTF inner files, materialize safely in temp dir and run extractor.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let suffix = if inner_ext.is_empty() {
+        "bin".to_string()
+    } else {
+        inner_ext
+    };
+    let tmp = std::env::temp_dir().join(format!(
+        "wispseek-zip-preview-{}-{nanos}.{suffix}",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, &bytes).is_err() {
+        return None;
+    }
+    let resp = if let Some(exe) = worker_exe {
+        run_subprocess_extract(exe, &tmp, max_bytes, DEFAULT_SUBPROC_TIMEOUT).ok()
+    } else {
+        Some(dispatch_extraction(&tmp, max_bytes))
+    };
+    let _ = std::fs::remove_file(&tmp);
+
+    resp.filter(|r| r.ok && !r.text.trim().is_empty())
+        .map(|r| r.text)
+}
+
 /// Extracts inner text and nested OOXML/OFD/ODF documents from a `.zip` archive with zip-bomb protection.
 pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
     let file = match File::open(path) {
@@ -2417,7 +3009,8 @@ pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
         if entry.is_dir() {
             continue;
         }
-        let inner_name = decode_archive_entry_name(entry.name_raw(), entry.name());
+        let fallback_name = entry.name().map(|c| c.into_owned()).unwrap_or_default();
+        let inner_name = decode_archive_entry_name(entry.name_raw(), &fallback_name);
         if is_zip_bomb(entry.size(), entry.compressed_size(), max_bytes) {
             return err_response(
                 "unsupported",
@@ -2504,7 +3097,8 @@ pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
 }
 
 fn extract_7z_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
-    let mut reader = match sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty()) {
+    let mut reader = match sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+    {
         Ok(r) => r,
         Err(err) => return err_response("parse", format!("corrupted 7z archive: {err}")),
     };
@@ -2899,5 +3493,119 @@ fn attach_windows_memory_job(
         }
         let _ = AssignProcessToJobObject(job, child.as_raw_handle() as _);
         Some(JobObjectGuard(job))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_synthetic_msdoc(
+        piece1_ascii: &[u8],
+        piece2_utf16: &str,
+        encrypted: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        // Minimal valid Word 97-2003 FIB:
+        // FibBase (32 B) + csw=14 (2 + 28 B) + cslw=22 (2 + 88 B) + cbRgFcLcb=93 (2 + 744 B)
+        let mut wdoc = vec![0u8; 1024];
+        wdoc[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes()); // wIdent
+        let flags: u16 = 0x0200 | if encrypted { 0x0100 } else { 0 }; // fWhichTblStm = 1Table
+        wdoc[10..12].copy_from_slice(&flags.to_le_bytes());
+
+        // csw = 14 at offset 32
+        wdoc[32..34].copy_from_slice(&14u16.to_le_bytes());
+        // cslw = 22 at offset 34 + 28 = 62
+        wdoc[62..64].copy_from_slice(&22u16.to_le_bytes());
+        let fib_rglw_off = 64usize;
+        let p2_units: Vec<u16> = piece2_utf16.encode_utf16().collect();
+        let total_chars = (piece1_ascii.len() + p2_units.len()) as u32;
+        // FibRgLw[3] = ccpText at fib_rglw_off + 12
+        wdoc[fib_rglw_off + 12..fib_rglw_off + 16].copy_from_slice(&total_chars.to_le_bytes());
+
+        // cbRgFcLcb = 93 at offset 64 + 88 = 152
+        let cb_off = fib_rglw_off + 22 * 4;
+        wdoc[cb_off..cb_off + 2].copy_from_slice(&93u16.to_le_bytes());
+        let fc_lcb_off = cb_off + 2;
+
+        // Place piece 1 (compressed CP1252) at byte offset 1024, piece 2 (UTF-16LE) right after.
+        let p1_byte_off = wdoc.len();
+        wdoc.extend_from_slice(piece1_ascii);
+        if !wdoc.len().is_multiple_of(2) {
+            wdoc.push(0);
+        }
+        let p2_byte_off = wdoc.len();
+        for u in &p2_units {
+            wdoc.extend_from_slice(&u.to_le_bytes());
+        }
+
+        // Build 1Table with Clx containing Pcdt (2 pieces)
+        let mut plc = Vec::new();
+        // CPs: 0, len(p1), len(p1)+len(p2)
+        plc.extend_from_slice(&0u32.to_le_bytes());
+        plc.extend_from_slice(&(piece1_ascii.len() as u32).to_le_bytes());
+        plc.extend_from_slice(&total_chars.to_le_bytes());
+        // PCD 0 (compressed: bit 30 set, fc = byte_off * 2)
+        let mut pcd0 = [0u8; 8];
+        let fc0 = ((p1_byte_off as u32) * 2) | 0x4000_0000;
+        pcd0[2..6].copy_from_slice(&fc0.to_le_bytes());
+        plc.extend_from_slice(&pcd0);
+        // PCD 1 (UTF-16LE: bit 30 clear, fc = byte_off)
+        let mut pcd1 = [0u8; 8];
+        let fc1 = p2_byte_off as u32;
+        pcd1[2..6].copy_from_slice(&fc1.to_le_bytes());
+        plc.extend_from_slice(&pcd1);
+
+        let mut table = Vec::new();
+        table.push(0x02u8); // clxt = Pcdt
+        table.extend_from_slice(&(plc.len() as u32).to_le_bytes());
+        table.extend_from_slice(&plc);
+
+        // Write (fcClx=0, lcbClx=table.len()) at entry 33 of FibRgFcLcb
+        let clx_entry = fc_lcb_off + 33 * 8;
+        wdoc[clx_entry..clx_entry + 4].copy_from_slice(&0u32.to_le_bytes());
+        wdoc[clx_entry + 4..clx_entry + 8].copy_from_slice(&(table.len() as u32).to_le_bytes());
+
+        (wdoc, table)
+    }
+
+    #[test]
+    fn msdoc_piece_table_decodes_compressed_utf16_and_strips_field_codes() {
+        let piece1 = b"Report 2026\r";
+        let piece2 = "丹东港预算审批办法\r\u{0013} HYPERLINK \"https://example.com\" \u{0014}点击查看附件\u{0015}\r";
+        let (wdoc, table) = build_synthetic_msdoc(piece1, piece2, false);
+
+        let text = parse_msdoc_piece_table(&wdoc, &table, 64 * 1024).expect("parse msdoc");
+        assert!(text.contains("Report 2026"), "got: {text}");
+        assert!(text.contains("丹东港预算审批办法"), "got: {text}");
+        assert!(
+            text.contains("点击查看附件"),
+            "visible field text should remain: {text}"
+        );
+        assert!(
+            !text.contains("HYPERLINK") && !text.contains("example.com"),
+            "hidden field instructions must be stripped: {text}"
+        );
+
+        let (enc_wdoc, enc_table) = build_synthetic_msdoc(piece1, piece2, true);
+        assert_eq!(
+            parse_msdoc_piece_table(&enc_wdoc, &enc_table, 64 * 1024),
+            Err("encrypted")
+        );
+    }
+
+    #[test]
+    fn rtf_parser_decodes_gbk_hex_and_uc2_unicode_cleanly() {
+        // GBK bytes for "预算" = D4 A4 CB E3; Unicode \u21457 = '发' followed by 2 GBK fallback bytes under \uc2.
+        let rtf = br#"{\rtf1\ansi\ansicpg936{\fonttbl{\f0 SimSun;}}\uc2\'d4\'a4\'cb\'e3\u21457\'b7\'a2\par {\*\generator WPS;}OK}"#;
+        let text = strip_rtf_controls(rtf);
+        assert!(
+            text.contains("预算发"),
+            "GBK + uc2 unicode should decode cleanly, got: {text}"
+        );
+        assert!(text.contains("OK"), "got: {text}");
+        assert!(
+            !text.contains("SimSun") && !text.contains("WPS"),
+            "header/fonttbl skipped: {text}"
+        );
     }
 }

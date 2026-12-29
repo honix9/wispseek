@@ -155,6 +155,21 @@ pub fn extract_inline_modifiers(input: &str) -> InlineModifiers {
             continue;
         }
 
+        // Everything/AnyTXT extension glob shorthand: `*.pdf`, `*.docx`, `*.wps`
+        if let Some(ext_part) = token.strip_prefix("*.") {
+            let clean = ext_part.trim().to_ascii_lowercase();
+            if !clean.is_empty()
+                && clean.len() <= 10
+                && clean.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                let dotted = format!(".{clean}");
+                if !mods.exts.contains(&dotted) {
+                    mods.exts.push(dotted);
+                }
+                continue;
+            }
+        }
+
         if let Some((prefix, val)) = token.split_once(':') {
             let key = prefix.to_ascii_lowercase();
             let val_clean = val.trim_matches('"');
@@ -345,6 +360,18 @@ fn lex(input: &str) -> Result<Vec<LexToken>, QueryError> {
                 });
                 i += 1;
             }
+            '-' if i + 1 < n
+                && !chars[i + 1].is_whitespace()
+                && chars[i + 1] != '-'
+                && !matches!(chars[i + 1], ')' | '&' | '|') =>
+            {
+                // Standard AnyTXT / Everything / Google exclusion shorthand: `-草稿`, `-"tmp"`, `-(a|b)`
+                out.push(LexToken {
+                    kind: LexKind::Not,
+                    pos,
+                });
+                i += 1;
+            }
             '"' => {
                 i += 1;
                 let mut buf = String::new();
@@ -383,10 +410,13 @@ fn lex(input: &str) -> Result<Vec<LexToken>, QueryError> {
                     i += 1;
                 }
                 let text: String = chars[start..i].iter().collect();
-                out.push(LexToken {
-                    kind: LexKind::Term(text),
-                    pos,
-                });
+                let kind = match text.as_str() {
+                    "AND" => LexKind::And,
+                    "OR" => LexKind::Or,
+                    "NOT" => LexKind::Not,
+                    _ => LexKind::Term(text),
+                };
+                out.push(LexToken { kind, pos });
             }
         }
     }
@@ -513,56 +543,79 @@ fn escape_fts_token(token: &str) -> String {
     token.replace('"', "\"\"")
 }
 
+fn render_single_term_segment(raw: &str, is_prefix: bool) -> Option<String> {
+    let toks = tokenize(raw);
+    if toks.is_empty() {
+        return None;
+    }
+    // For 3+ char CJK proper nouns whose trailing character was not merged into a 2-char
+    // lexicon word (e.g. `丹东港` -> `["丹", "东", "港"]`), allow trailing FTS5 prefix
+    // (`"丹 东 港*"`) so it also recalls compound continuations like `丹东港口有限公司`
+    // (`["丹", "东", "港口"]`) while keeping 2-char terms (`年会` -> `"年 会"`) exact.
+    let cjk_tail_prefix = !is_prefix
+        && raw.chars().count() >= 3
+        && raw.chars().all(crate::tokenizer::is_cjk)
+        && toks.len() >= 2
+        && toks.last().is_some_and(|t| t.chars().count() == 1);
+    let suffix = if is_prefix || cjk_tail_prefix {
+        "*"
+    } else {
+        ""
+    };
+    if toks.len() == 1 {
+        let exact = format!("\"{}\"{suffix}", escape_fts_token(&toks[0]));
+        // If the user typed a camelCase/PascalCase/Acronym identifier (e.g. `UserProfile`
+        // or `HTTPTimeout`), match BOTH the exact compound token (100% backward-compatible
+        // with pre-split DBs + boosts exact matches in BM25) AND the split phrase (recalls
+        // `getUserProfile`, `HTTP_TIMEOUT_MS`, `HTTPTimeoutMs`, etc.).
+        if let Some(parts) = crate::tokenizer::split_camel_identifier(raw) {
+            let joined = parts
+                .iter()
+                .map(|t| escape_fts_token(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(format!("({exact} OR \"{joined}\"{suffix})"))
+        } else {
+            Some(exact)
+        }
+    } else {
+        let joined = toks
+            .iter()
+            .map(|t| escape_fts_token(t))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(format!("\"{joined}\"{suffix}"))
+    }
+}
+
 fn render_positive(node: &AstNode) -> Result<Option<String>, QueryError> {
     match node {
         AstNode::Term { text, .. } => {
-            let is_prefix = text.ends_with('*') && text.len() > 1;
-            let raw = if is_prefix {
-                text.trim_end_matches('*')
-            } else {
-                text.as_str()
-            };
-            let toks = tokenize(raw);
-            if toks.is_empty() {
+            if !text.contains('*') {
+                return Ok(render_single_term_segment(text, false));
+            }
+            let ends_star = text.ends_with('*');
+            let segs: Vec<&str> = text.split('*').filter(|s| !s.is_empty()).collect();
+            if segs.is_empty() {
                 return Ok(None);
             }
-            // For 3+ char CJK proper nouns whose trailing character was not merged into a 2-char
-            // lexicon word (e.g. `丹东港` -> `["丹", "东", "港"]`), allow trailing FTS5 prefix
-            // (`"丹 东 港*"`) so it also recalls compound continuations like `丹东港口有限公司`
-            // (`["丹", "东", "港口"]`) while keeping 2-char terms (`年会` -> `"年 会"`) exact.
-            let cjk_tail_prefix = !is_prefix
-                && raw.chars().count() >= 3
-                && raw.chars().all(crate::tokenizer::is_cjk)
-                && toks.len() >= 2
-                && toks.last().is_some_and(|t| t.chars().count() == 1);
-            let suffix = if is_prefix || cjk_tail_prefix {
-                "*"
-            } else {
-                ""
-            };
-            if toks.len() == 1 {
-                let exact = format!("\"{}\"{suffix}", escape_fts_token(&toks[0]));
-                // If the user typed a camelCase/PascalCase/Acronym identifier (e.g. `UserProfile`
-                // or `HTTPTimeout`), match BOTH the exact compound token (100% backward-compatible
-                // with pre-split DBs + boosts exact matches in BM25) AND the split phrase (recalls
-                // `getUserProfile`, `HTTP_TIMEOUT_MS`, `HTTPTimeoutMs`, etc.).
-                if let Some(parts) = crate::tokenizer::split_camel_identifier(raw) {
-                    let joined = parts
-                        .iter()
-                        .map(|t| escape_fts_token(t))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    Ok(Some(format!("({exact} OR \"{joined}\"{suffix})")))
-                } else {
-                    Ok(Some(exact))
+            if segs.len() == 1 {
+                return Ok(render_single_term_segment(segs[0], ends_star));
+            }
+            let mut rendered = Vec::with_capacity(segs.len());
+            for (idx, seg) in segs.iter().enumerate() {
+                let is_last = idx + 1 == segs.len();
+                let seg_prefix = if is_last { ends_star } else { true };
+                if let Some(expr) = render_single_term_segment(seg, seg_prefix) {
+                    rendered.push(expr);
                 }
+            }
+            if rendered.is_empty() {
+                Ok(None)
+            } else if rendered.len() == 1 {
+                Ok(rendered.into_iter().next())
             } else {
-                let joined = toks
-                    .iter()
-                    .map(|t| escape_fts_token(t))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                Ok(Some(format!("\"{joined}\"{suffix}")))
+                Ok(Some(format!("({})", rendered.join(" AND "))))
             }
         }
         AstNode::And(left, right) => {
@@ -603,19 +656,24 @@ fn flatten_and<'a>(node: &'a AstNode, out: &mut Vec<&'a AstNode>) {
 fn collect_highlight_terms(node: &AstNode, out: &mut Vec<String>) {
     match node {
         AstNode::Term { text, .. } => {
-            let trimmed = text.trim().trim_end_matches('*').trim();
-            if !trimmed.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
-                out.push(trimmed.to_string());
-            }
-            // Keep whole user-entered phrases intact (never push split single CJK characters
-            // like "年"/"会" or "丹"/"东"/"港" into highlight slots). Only add a simplified
-            // regional phrase equivalent if normalization maps to a distinct whole phrase.
-            let norm = crate::tokenizer::normalize_cjk_phrases(trimmed);
-            if norm != trimmed
-                && !norm.is_empty()
-                && !out.iter().any(|x| x.eq_ignore_ascii_case(&norm))
-            {
-                out.push(norm.into_owned());
+            for part in text.split('*') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                    out.push(trimmed.to_string());
+                }
+                // Keep whole user-entered phrases intact (never push split single CJK characters
+                // like "年"/"会" or "丹"/"东"/"港" into highlight slots). Only add a simplified
+                // regional phrase equivalent if normalization maps to a distinct whole phrase.
+                let norm = crate::tokenizer::normalize_cjk_phrases(trimmed);
+                if norm != trimmed
+                    && !norm.is_empty()
+                    && !out.iter().any(|x| x.eq_ignore_ascii_case(&norm))
+                {
+                    out.push(norm.into_owned());
+                }
             }
         }
         AstNode::And(l, r) | AstNode::Or(l, r) => {
@@ -753,6 +811,42 @@ mod tests {
         assert_eq!(slash.regex_pattern.as_deref(), Some("INV-[0-9]{4}"));
         assert!(slash.name_only);
         assert_eq!(slash.residual_query, "cwbb");
+    }
+
+    #[test]
+    fn compiles_minus_exclusion_boolean_keywords_and_infix_wildcards() {
+        // AnyTXT / Everything minus exclusion + hyphenated literal preservation
+        let q1 = compile_query("合同 -草稿 -\"临时版\"").expect("minus exclude");
+        assert_eq!(q1.positive.as_deref(), Some("\"合同\""));
+        assert_eq!(q1.negatives, vec!["\"草稿\"", "\"临时 版\"*"]);
+
+        let q_hyphen = compile_query("2025-2026").expect("hyphen inside term");
+        assert_eq!(q_hyphen.positive.as_deref(), Some("\"2025 2026\""));
+        assert!(q_hyphen.negatives.is_empty());
+
+        // Uppercase boolean keywords
+        let q_kw = compile_query("(合同 OR 协议) NOT 作废").expect("keywords");
+        assert_eq!(q_kw.positive.as_deref(), Some("(\"合同\" OR \"协议\")"));
+        assert_eq!(q_kw.negatives, vec!["\"作废\""]);
+        let q_and = compile_query("合同 AND 协议 -作废").expect("and keyword");
+        assert_eq!(q_and.positive.as_deref(), Some("\"合同\" AND \"协议\""));
+        assert_eq!(q_and.negatives, vec!["\"作废\""]);
+
+        // Infix & leading/trailing wildcards strip '*' cleanly from highlight terms
+        let q_wc = compile_query("*预算* 2026*报告").expect("infix wildcard");
+        assert_eq!(
+            q_wc.positive.as_deref(),
+            Some("\"预算\"* AND (\"2026\"* AND \"报告\")")
+        );
+        assert_eq!(
+            q_wc.highlight_terms,
+            vec!["预算".to_string(), "2026".to_string(), "报告".to_string()]
+        );
+
+        // Extension glob shorthand `*.pdf *.docx`
+        let m = extract_inline_modifiers("*.pdf *.docx 考核 -草稿");
+        assert_eq!(m.exts, vec![".pdf".to_string(), ".docx".to_string()]);
+        assert_eq!(m.residual_query, "考核 -草稿");
     }
 
     #[test]

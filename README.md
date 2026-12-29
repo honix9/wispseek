@@ -19,7 +19,7 @@
   <a href="THIRD_PARTY.md">Third-Party Licenses</a>
 </p>
 
-> **Current Release (`v0.3.10`)**: Pure-local Windows desktop document search workbench + offline CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`), native zero-spin Windows IOCP directory watching, persistent isolated extraction workers (`--extract-worker-batch`), 4-lane priority indexing, non-blocking async search, cross-format document diff, Chinese whole-word + time-aware multi-version ranking, GBK archive Chinese filename decoding, and zero-rate-limit Ed25519-verified domestic CDN updates.
+> **Current Release (`v0.3.11`)**: Pure-local Windows desktop document search workbench + offline CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`), native zero-spin Windows IOCP directory watching, MS-DOC PieceTable + GBK RTF + PDFium/OCR extraction, persistent isolated worker pool, 4-lane priority indexing, non-blocking async search with `-exclude`/`*.ext`/`*wildcard*`, multi-version folding + one-click cross-format Diff, full archive inner-document preview, and zero-rate-limit Ed25519-verified domestic CDN updates.
 
 ---
 
@@ -54,7 +54,7 @@
 
 ---
 
-## Lite vs Full Edition (Windows, `v0.3.10`)
+## Lite vs Full Edition (Windows, `v0.3.11`)
 
 | Edition | Installer | Portable Zip | PDF Engine & Preview |
 |---|---:|---:|---|
@@ -85,7 +85,7 @@ WispSeek release binaries are **currently unsigned** (Authenticode certificate a
 
 1. **Verify integrity before running** against `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` from the release:
    ```powershell
-   Get-FileHash .\WispSeek-Setup-0.3.10-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.3.11-x64-Full.exe -Algorithm SHA256
    ```
 2. **Proceed in SmartScreen**: click **More info** → **Run anyway**.
 3. **Prefer building yourself?** Compile directly from source: `cargo build --release`.

@@ -125,7 +125,9 @@ mod win_gui {
     };
     use wispseek::api::ApiServer;
     use wispseek::disks::{list_local_drives, LocalDrive};
-    use wispseek::extractor::{extract_text_file, route_extractor, ExtractorKind};
+    use wispseek::extractor::{
+        extract_large_text_window_around_terms, extract_text_file, route_extractor, ExtractorKind,
+    };
     use wispseek::index::{
         extract_snippet_source_text, hydrate_snippet_from_text, SavedView, ScanPhase, SearchFilter,
         SearchHit, SearchResult, SnippetHydration, SortOrder, Store,
@@ -133,8 +135,8 @@ mod win_gui {
     use wispseek::power::query_power_state;
     use wispseek::query::{compile_query, extract_inline_modifiers};
     use wispseek::subproc::{
-        current_worker_executable, format_csv_as_aligned_table, run_subprocess_extract,
-        DEFAULT_SUBPROC_TIMEOUT,
+        current_worker_executable, extract_archive_inner_preview, format_csv_as_aligned_table,
+        run_subprocess_extract, DEFAULT_SUBPROC_TIMEOUT,
     };
     use wispseek::watcher::{WatchConfig, WatchHandle};
 
@@ -145,6 +147,7 @@ mod win_gui {
     use crate::theme::{dip, file_badge, palette, rgb, Palette};
 
     // RichEdit & Win32 extended message constants
+    const EM_CHARFROMPOS_MSG: u32 = 0x00D7;
     const EM_EXLINEFROMCHAR_MSG: u32 = 0x0436;
     const EM_SETBKGNDCOLOR: u32 = 0x0443;
     const EM_SETCHARFORMAT: u32 = 0x0444;
@@ -571,11 +574,17 @@ mod win_gui {
         watcher: Arc<Mutex<Option<WatchHandle>>>,
         _api: Option<ApiServer>,
         hits: Vec<SearchHit>,
+        raw_hits: Vec<SearchHit>,
+        fold_old_versions: bool,
+        older_version_counts: std::collections::HashMap<i64, usize>,
+        prev_version_paths: std::collections::HashMap<i64, PathBuf>,
+        total_older_versions: usize,
         active_query: String,
         active_filter: SearchFilter,
         highlight_terms: Vec<String>,
         active_regex: Option<String>,
         match_entries: Vec<MatchEntry>,
+        summary_jump_map: Vec<(usize, usize, usize)>,
         current_match_idx: usize,
         selected_hit_idx: Option<usize>,
         preview_req_id: u64,
@@ -1110,11 +1119,20 @@ mod win_gui {
         }
     }
 
-    /// Identifies the newest revision (`max mtime`) within every multi-version document family
-    /// present in `hits` (reusing `diff::normalize_version_stem`), returning hit IDs that earn
-    /// a subtle `最新` badge on the result card.
-    fn compute_latest_version_ids(hits: &[SearchHit]) -> std::collections::HashSet<i64> {
-        let mut groups: std::collections::HashMap<String, (usize, i64, f64)> =
+    #[derive(Default)]
+    struct VersionFamilySummary {
+        latest_ids: std::collections::HashSet<i64>,
+        older_counts: std::collections::HashMap<i64, usize>,
+        prev_version_paths: std::collections::HashMap<i64, PathBuf>,
+        hidden_older_ids: std::collections::HashSet<i64>,
+        total_older_versions: usize,
+    }
+
+    /// Analyzes multi-version document families across `hits` (reusing `diff::normalize_version_stem`),
+    /// identifying each family's newest revision, older revision count, hidden IDs for version
+    /// folding, and the closest previous disk revision for one-click "Diff vs Previous".
+    fn analyze_version_families(hits: &[SearchHit]) -> VersionFamilySummary {
+        let mut groups: std::collections::HashMap<String, Vec<(i64, f64, &str)>> =
             std::collections::HashMap::new();
         for h in hits {
             let effective = h.path.split_once("!/").map(|(_, i)| i).unwrap_or(&h.path);
@@ -1128,19 +1146,63 @@ mod win_gui {
             }
             groups
                 .entry(stem)
-                .and_modify(|(cnt, best_id, best_mt)| {
-                    *cnt += 1;
-                    if h.mtime > *best_mt {
-                        *best_id = h.id;
-                        *best_mt = h.mtime;
-                    }
-                })
-                .or_insert((1, h.id, h.mtime));
+                .or_default()
+                .push((h.id, h.mtime, &h.path));
         }
-        groups
-            .into_values()
-            .filter_map(|(cnt, best_id, _)| if cnt >= 2 { Some(best_id) } else { None })
-            .collect()
+
+        let mut out = VersionFamilySummary::default();
+        for mut members in groups.into_values() {
+            if members.len() < 2 {
+                continue;
+            }
+            // Sort newest mtime first (stable order preserves relevance rank on equal mtime)
+            members.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let (latest_id, _, latest_path) = members[0];
+            let older_cnt = members.len() - 1;
+            out.latest_ids.insert(latest_id);
+            out.older_counts.insert(latest_id, older_cnt);
+            out.total_older_versions += older_cnt;
+            for &(old_id, _, old_path) in &members[1..] {
+                out.hidden_older_ids.insert(old_id);
+                if !out.prev_version_paths.contains_key(&latest_id)
+                    && !latest_path.contains("!/")
+                    && !old_path.contains("!/")
+                    && !old_path.eq_ignore_ascii_case(latest_path)
+                {
+                    out.prev_version_paths
+                        .insert(latest_id, PathBuf::from(old_path));
+                }
+            }
+        }
+        out
+    }
+
+    fn apply_version_families_to_state(st: &mut AppState) {
+        let vf = analyze_version_families(&st.raw_hits);
+        st.latest_version_ids = vf.latest_ids;
+        st.older_version_counts = vf.older_counts;
+        st.prev_version_paths = vf.prev_version_paths;
+        st.total_older_versions = vf.total_older_versions;
+        if st.fold_old_versions && !vf.hidden_older_ids.is_empty() {
+            st.hits = st
+                .raw_hits
+                .iter()
+                .filter(|h| !vf.hidden_older_ids.contains(&h.id))
+                .cloned()
+                .collect();
+        } else {
+            st.hits = st.raw_hits.clone();
+        }
+        let chips = crate::facets::compute_facet_chips_with_versions(
+            &st.raw_hits,
+            st.facet_ext.as_deref(),
+            st.facet_dir.as_deref(),
+            st.fold_old_versions,
+            st.total_older_versions,
+            st.lang.is_en(),
+        );
+        *st.facet_chips.borrow_mut() = chips;
+        st.hovered_facet_idx = None;
     }
 
     fn sort_idx_to_setting(idx: usize) -> &'static str {
@@ -1397,6 +1459,12 @@ mod win_gui {
             .unwrap_or(true);
         let init_sort_idx =
             parse_sort_setting(store.get_setting("ui.sort_by").ok().flatten().as_deref());
+        let init_fold_versions = store
+            .get_setting("ui.fold_versions")
+            .ok()
+            .flatten()
+            .map(|s| s == "1" || s == "true")
+            .unwrap_or(false);
         let needs_migration_rebuild = store.migrated_needs_rebuild();
         let (init_indexed, init_docs, init_roots) = store
             .status()
@@ -2154,11 +2222,17 @@ mod win_gui {
                     watcher: watcher_slot,
                     _api: api,
                     hits: Vec::new(),
+                    raw_hits: Vec::new(),
+                    fold_old_versions: init_fold_versions,
+                    older_version_counts: std::collections::HashMap::new(),
+                    prev_version_paths: std::collections::HashMap::new(),
+                    total_older_versions: 0,
                     active_query: String::new(),
                     active_filter: SearchFilter::default(),
                     highlight_terms: Vec::new(),
                     active_regex: None,
                     match_entries: Vec::new(),
+                    summary_jump_map: Vec::new(),
                     current_match_idx: 0,
                     selected_hit_idx: None,
                     preview_req_id: 0,
@@ -2423,6 +2497,37 @@ mod win_gui {
                     if !h_clear.is_null() {
                         InvalidateRect(h_clear, null(), 0);
                     }
+                }
+            }
+            WM_LBUTTONDBLCLK => {
+                let target_u16 = STATE.with(|c| {
+                    let b = c.borrow();
+                    let st = b.as_ref()?;
+                    if st.preview_mode != PreviewMode::MatchesSummary
+                        || st.summary_jump_map.is_empty()
+                    {
+                        return None;
+                    }
+                    let pt = POINT {
+                        x: (lparam & 0xFFFF) as i16 as i32,
+                        y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    let clicked =
+                        SendMessageW(hwnd, EM_CHARFROMPOS_MSG, 0, &pt as *const POINT as isize)
+                            .max(0) as usize;
+                    st.summary_jump_map
+                        .iter()
+                        .find(|&&(s, e, _)| clicked >= s && clicked <= e)
+                        .or_else(|| {
+                            st.summary_jump_map
+                                .iter()
+                                .min_by_key(|&&(s, _, _)| s.abs_diff(clicked))
+                        })
+                        .map(|&(_, _, full_u16)| full_u16)
+                });
+                if let Some(full_u16) = target_u16 {
+                    jump_from_summary_to_full_offset(full_u16);
+                    return 0;
                 }
             }
             WM_KEYDOWN => {
@@ -2927,7 +3032,7 @@ mod win_gui {
                     let st = b.as_mut()?;
                     let hit = st.hits.get(row)?.clone();
                     let need_more = row + 40 >= st.hits.len()
-                        && st.hits.len() < st.total_hits.min(MAX_GUI_HITS);
+                        && st.raw_hits.len() < st.total_hits.min(MAX_GUI_HITS);
                     let need_hydrate_row = !st.active_filter.name_only
                         && hit.snippet.is_empty()
                         && !st.hydrated_ids.contains(&hit.id)
@@ -2946,6 +3051,11 @@ mod win_gui {
                     let is_hydrating = (st.hydrating_gen == st.search_gen && st.hydrating_gen > 0)
                         || need_hydrate_row;
                     let is_latest_ver = st.latest_version_ids.contains(&hit.id);
+                    let folded_older_cnt = if st.fold_old_versions {
+                        st.older_version_counts.get(&hit.id).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
                     Some((
                         hit,
                         st.highlight_terms.clone(),
@@ -2953,6 +3063,7 @@ mod win_gui {
                         st.side_by_side,
                         st.hovered_row == row as i32,
                         is_latest_ver,
+                        folded_older_cnt,
                         st.hwnd_list,
                         st.hwnd_main,
                         need_more,
@@ -2974,6 +3085,7 @@ mod win_gui {
                     side_by_side,
                     hovered,
                     is_latest_ver,
+                    folded_older_cnt,
                     hwnd_list,
                     hwnd_main,
                     need_more,
@@ -3142,11 +3254,36 @@ mod win_gui {
                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
 
-                    // Subtle green `最新` pill when multiple versions of the same document appear in results
+                    // Subtle green `最新` (or `最新 +N` when older versions are folded) pill
                     let mut name_right =
                         (sz_rc.left - dip(6, dpi)).max(badge_rc.right + dip(20, dpi));
                     if is_latest_ver && name_right > badge_rc.right + dip(88, dpi) {
-                        let nw = dip(if en { 34 } else { 30 }, dpi);
+                        let badge_txt = if folded_older_cnt > 0 {
+                            if en {
+                                format!("NEW +{folded_older_cnt}")
+                            } else {
+                                format!("最新 +{folded_older_cnt}")
+                            }
+                        } else if en {
+                            "NEW".to_string()
+                        } else {
+                            "最新".to_string()
+                        };
+                        SelectObject(hdc, font_badge as HGDIOBJ);
+                        let wnew = to_wide(&badge_txt);
+                        let mut bsz: SIZE = zeroed();
+                        GetTextExtentPoint32W(
+                            hdc,
+                            wnew.as_ptr(),
+                            (wnew.len() - 1) as i32,
+                            &mut bsz,
+                        );
+                        let min_nw = if folded_older_cnt > 0 {
+                            dip(if en { 54 } else { 48 }, dpi)
+                        } else {
+                            dip(if en { 34 } else { 30 }, dpi)
+                        };
+                        let nw = (bsz.cx + dip(10, dpi)).max(min_nw);
                         let nh = dip(16, dpi);
                         let nrc = RECT {
                             left: name_right - nw,
@@ -3166,7 +3303,6 @@ mod win_gui {
                         }
                         SelectObject(hdc, font_badge as HGDIOBJ);
                         SetTextColor(hdc, nfg);
-                        let wnew = to_wide(if en { "NEW" } else { "最新" });
                         let mut ntr = nrc;
                         DrawTextW(
                             hdc,
@@ -4725,7 +4861,11 @@ mod win_gui {
                 let d_act_y = dos_top + dip(10, d);
                 let w_copy = dip(56, d);
                 let w_dir = dip(56, d);
-                let w_diff = dip(56, d);
+                let has_prev_ver = st
+                    .selected_hit_idx
+                    .and_then(|i| st.hits.get(i))
+                    .is_some_and(|h| st.prev_version_paths.contains_key(&h.id));
+                let w_diff = dip(if has_prev_ver { 76 } else { 56 }, d);
                 let w_open = dip(72, d);
                 let agap = dip(6, d);
                 let rpad = dip(16, d);
@@ -5976,6 +6116,37 @@ mod win_gui {
                 }
                 return 0;
             }
+            WM_LBUTTONDBLCLK => {
+                let target_u16 = STATE.with(|c| {
+                    let b = c.borrow();
+                    let st = b.as_ref()?;
+                    if st.preview_mode != PreviewMode::MatchesSummary
+                        || st.summary_jump_map.is_empty()
+                    {
+                        return None;
+                    }
+                    let pt = POINT {
+                        x: (lparam & 0xFFFF) as i16 as i32,
+                        y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    let clicked =
+                        SendMessageW(hwnd, EM_CHARFROMPOS_MSG, 0, &pt as *const POINT as isize)
+                            .max(0) as usize;
+                    st.summary_jump_map
+                        .iter()
+                        .find(|&&(s, e, _)| clicked >= s && clicked <= e)
+                        .or_else(|| {
+                            st.summary_jump_map
+                                .iter()
+                                .min_by_key(|&&(s, _, _)| s.abs_diff(clicked))
+                        })
+                        .map(|&(_, _, full_u16)| full_u16)
+                });
+                if let Some(full_u16) = target_u16 {
+                    jump_from_summary_to_full_offset(full_u16);
+                    return 0;
+                }
+            }
             WM_KEYDOWN => {
                 let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
                 if ctrl {
@@ -6368,6 +6539,21 @@ mod win_gui {
                 "命中汇总".to_string()
             };
             let is_visual = st.preview_mode == PreviewMode::VisualPage && st.current_has_visual;
+            let has_prev_ver = st
+                .selected_hit_idx
+                .and_then(|i| st.hits.get(i))
+                .is_some_and(|h| st.prev_version_paths.contains_key(&h.id));
+            let diff_btn_label = if has_prev_ver {
+                if en {
+                    "Diff Prev"
+                } else {
+                    "比对旧版"
+                }
+            } else if en {
+                "Diff"
+            } else {
+                "对比"
+            };
             Some((
                 st.selected_hit_idx.is_some(),
                 !st.hits.is_empty(),
@@ -6377,6 +6563,7 @@ mod win_gui {
                 st.current_pdf_page + 1 < st.current_pdf_page_count,
                 ml_label,
                 matches_tab_label,
+                diff_btn_label,
                 st.hwnd_btn_open_file,
                 st.hwnd_btn_mode_full,
                 st.hwnd_btn_mode_matches,
@@ -6401,6 +6588,7 @@ mod win_gui {
             can_pg_next,
             ml_label,
             matches_tab_label,
+            diff_btn_label,
             h_open,
             h_mfull,
             h_mmatch,
@@ -6420,7 +6608,9 @@ mod win_gui {
         };
         set_window_text(h_ml, &ml_label);
         set_window_text(h_mmatch, &matches_tab_label);
-        let mut need_relayout = false;
+        let prev_diff_txt = get_window_text(h_diff);
+        let mut need_relayout = prev_diff_txt != diff_btn_label;
+        set_window_text(h_diff, diff_btn_label);
         if has_hits {
             let want_ml = !is_visual && has_matches;
             let was_ml = IsWindowVisible(h_ml) != 0;
@@ -7771,7 +7961,11 @@ mod win_gui {
             st.pending_focus_path = None;
             let had_hits = !st.hits.is_empty();
             st.hits.clear();
+            st.raw_hits.clear();
             st.latest_version_ids.clear();
+            st.older_version_counts.clear();
+            st.prev_version_paths.clear();
+            st.total_older_versions = 0;
             st.active_query.clear();
             st.highlight_terms.clear();
             st.active_regex = None;
@@ -7972,18 +8166,10 @@ mod win_gui {
             match payload.result {
                 Ok(sr) => {
                     st.total_hits = sr.total;
-                    st.hits = sr.hits;
-                    st.latest_version_ids = compute_latest_version_ids(&st.hits);
+                    st.raw_hits = sr.hits;
+                    apply_version_families_to_state(st);
                     st.hovered_row = -1;
                     st.selected_hit_idx = None;
-                    let chips = crate::facets::compute_facet_chips(
-                        &st.hits,
-                        st.facet_ext.as_deref(),
-                        st.facet_dir.as_deref(),
-                        st.lang.is_en(),
-                    );
-                    *st.facet_chips.borrow_mut() = chips;
-                    st.hovered_facet_idx = None;
                     let cnt = st.hits.len();
                     let now_empty = cnt == 0;
 
@@ -8063,7 +8249,11 @@ mod win_gui {
                 }
                 Err(err) => {
                     st.hits.clear();
+                    st.raw_hits.clear();
                     st.latest_version_ids.clear();
+                    st.older_version_counts.clear();
+                    st.prev_version_paths.clear();
+                    st.total_older_versions = 0;
                     st.total_hits = 0;
                     st.selected_hit_idx = None;
                     st.hydrating_gen = 0;
@@ -8292,11 +8482,20 @@ mod win_gui {
                 };
                 match upd.outcome {
                     SnippetHydration::Matched(s) | SnippetHydration::FilenameOnly(s) => {
+                        if let Some(rh) = st
+                            .raw_hits
+                            .iter_mut()
+                            .find(|h| h.id == upd.file_id && h.path == upd.path)
+                        {
+                            rh.snippet = s.clone();
+                        }
                         st.hits[pos].snippet = s;
                         redraw_rows.push(pos);
                     }
                     SnippetHydration::FalsePositive => {
                         // Filter out legacy-index cross-punctuation false positive cleanly.
+                        st.raw_hits
+                            .retain(|h| !(h.id == upd.file_id && h.path == upd.path));
                         st.hits.remove(pos);
                         st.total_hits = st.total_hits.saturating_sub(1);
                         removed_any = true;
@@ -8370,7 +8569,7 @@ mod win_gui {
         let job = STATE.with(|cell| {
             let b = cell.borrow();
             let st = b.as_ref()?;
-            let offset = st.hits.len();
+            let offset = st.raw_hits.len();
             if st.active_query.trim().is_empty() || offset >= st.total_hits.min(MAX_GUI_HITS) {
                 return None;
             }
@@ -8439,16 +8638,27 @@ mod win_gui {
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take())?;
-            if payload.gen != st.search_gen || payload.offset != st.hits.len() {
+            if payload.gen != st.search_gen || payload.offset != st.raw_hits.len() {
                 return None;
             }
             if payload.hits.is_empty() {
-                st.total_hits = st.hits.len();
+                st.total_hits = st.raw_hits.len();
+                return None;
+            }
+            let existing_ids: std::collections::HashSet<i64> =
+                st.raw_hits.iter().map(|h| h.id).collect();
+            let new_hits: Vec<SearchHit> = payload
+                .hits
+                .into_iter()
+                .filter(|h| !existing_ids.contains(&h.id))
+                .collect();
+            if new_hits.is_empty() {
+                st.total_hits = st.raw_hits.len();
                 return None;
             }
             let hydrate_targets: Vec<(i64, String, u64)> = if !st.active_filter.name_only {
                 let mut targets = Vec::new();
-                for h in payload.hits.iter().take(32) {
+                for h in new_hits.iter().take(32) {
                     if h.snippet.is_empty() && st.hydrated_ids.insert(h.id) {
                         targets.push((h.id, h.path.clone(), h.mtime.to_bits()));
                     }
@@ -8457,8 +8667,8 @@ mod win_gui {
             } else {
                 Vec::new()
             };
-            st.hits.extend(payload.hits);
-            st.latest_version_ids = compute_latest_version_ids(&st.hits);
+            st.raw_hits.extend(new_hits);
+            apply_version_families_to_state(st);
             Some((
                 st.hwnd_main,
                 st.hwnd_list,
@@ -8716,7 +8926,7 @@ mod win_gui {
                         route_extractor(Path::new(&hit.path)),
                         Some(ExtractorKind::Text)
                     );
-                    let text = load_preview_text(&hit, en);
+                    let text = load_preview_text(&hit, &terms, en);
                     if let Ok(mut slot) = pending_slot.lock() {
                         *slot = Some(PreviewPayload {
                             req_id,
@@ -8894,7 +9104,7 @@ mod win_gui {
         }
 
         let char_cnt = full_text.chars().count();
-        let display_text = match mode {
+        let (display_text, summary_jumps) = match mode {
             PreviewMode::MatchesSummary => build_matches_summary_text(
                 &full_text,
                 &terms,
@@ -8902,7 +9112,7 @@ mod win_gui {
                 is_code_like,
                 en,
             ),
-            PreviewMode::FullText | PreviewMode::VisualPage => full_text.clone(),
+            PreviewMode::FullText | PreviewMode::VisualPage => (full_text.clone(), Vec::new()),
         };
 
         SendMessageW(hwnd_preview, WM_SETREDRAW_MSG, 0, 0);
@@ -8948,6 +9158,7 @@ mod win_gui {
         STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.match_entries = entries;
+                st.summary_jump_map = summary_jumps;
                 st.current_match_idx = 0;
                 st.inspector_meta = meta;
                 if let Some(pg0) = first_pg {
@@ -8972,7 +9183,7 @@ mod win_gui {
         regex_pattern: Option<&str>,
         is_code_like: bool,
         en: bool,
-    ) -> String {
+    ) -> (String, Vec<(usize, usize, usize)>) {
         let clean = full_text.replace("\r\n", "\n");
         let lines: Vec<(usize, &str)> = {
             let mut v = Vec::new();
@@ -8984,7 +9195,7 @@ mod win_gui {
             v
         };
         if lines.is_empty() {
-            return String::new();
+            return (String::new(), Vec::new());
         }
 
         // Collect all match byte positions
@@ -9004,7 +9215,7 @@ mod win_gui {
             }
         }
         for term in terms {
-            let needle = term.trim_end_matches('*').to_lowercase();
+            let needle = term.trim_matches('*').to_lowercase();
             if needle.is_empty() {
                 continue;
             }
@@ -9028,13 +9239,14 @@ mod win_gui {
         match_offsets.dedup();
 
         if match_offsets.is_empty() {
-            return if en {
+            let msg = if en {
                 "No in-body keyword matches (matched by filename or path). Switch to Full text to inspect the entire document."
                     .to_string()
             } else {
                 "正文中未找到直接匹配的关键词（可能为文件名或路径命中）。可点击上方「全文预览」查看完整内容。"
                     .to_string()
             };
+            return (msg, Vec::new());
         }
 
         // Map match byte offsets to line windows (+/- 2 context lines) and coalesce overlapping windows
@@ -9059,57 +9271,86 @@ mod win_gui {
         }
 
         let mut out = String::new();
+        let mut jumps: Vec<(usize, usize, usize)> = Vec::with_capacity(windows.len());
+        // Track RichEdit UTF-16 char offset (each `\r\n` counts as 1 char inside RichEdit50W).
+        let mut summary_u16 = 0usize;
+        let push_chunk = |buf: &mut String, cur_u16: &mut usize, s: &str| {
+            buf.push_str(s);
+            let crlf_cnt = s.matches("\r\n").count();
+            *cur_u16 += s.encode_utf16().count().saturating_sub(crlf_cnt);
+        };
+
         for (idx, (ws, we, first_bs)) in windows.iter().enumerate() {
             let (_, loc, _) = describe_match_location(&clean, *first_bs, is_code_like, en);
             if idx > 0 {
-                out.push_str("\r\n\r\n");
+                push_chunk(&mut out, &mut summary_u16, "\r\n\r\n");
             }
+            let block_start_u16 = summary_u16;
             let is_line_only =
                 loc.starts_with("Line ") || (loc.starts_with("第 ") && loc.ends_with(" 行"));
-            if en {
+            let banner = if en {
                 if is_line_only {
-                    out.push_str(&format!(
-                        "--- [Match #{} · Lines {}–{}] ---\r\n",
+                    format!(
+                        "--- [Match #{} · Lines {}–{} · Double-click to jump] ---\r\n",
                         idx + 1,
                         ws + 1,
                         we + 1
-                    ));
+                    )
                 } else {
-                    out.push_str(&format!(
-                        "--- [Match #{} · {} · Lines {}–{}] ---\r\n",
+                    format!(
+                        "--- [Match #{} · {} · Lines {}–{} · Double-click to jump] ---\r\n",
                         idx + 1,
                         loc,
                         ws + 1,
                         we + 1
-                    ));
+                    )
                 }
             } else if is_line_only {
-                out.push_str(&format!(
-                    "--- [命中 #{} · 第 {}–{} 行] ---\r\n",
+                format!(
+                    "--- [命中 #{} · 第 {}–{} 行 · 双击跳原文] ---\r\n",
                     idx + 1,
                     ws + 1,
                     we + 1
-                ));
+                )
             } else {
-                out.push_str(&format!(
-                    "--- [命中 #{} · {} · 第 {}–{} 行] ---\r\n",
+                format!(
+                    "--- [命中 #{} · {} · 第 {}–{} 行 · 双击跳原文] ---\r\n",
                     idx + 1,
                     loc,
                     ws + 1,
                     we + 1
-                ));
-            }
+                )
+            };
+            push_chunk(&mut out, &mut summary_u16, &banner);
             for (li, &(_, text)) in lines.iter().enumerate().take(*we + 1).skip(*ws) {
                 if text.trim().starts_with("--- [") && text.trim().ends_with("] ---") {
                     continue;
                 }
-                out.push_str(text);
+                push_chunk(&mut out, &mut summary_u16, text);
                 if li < *we {
-                    out.push_str("\r\n");
+                    push_chunk(&mut out, &mut summary_u16, "\r\n");
                 }
             }
+            let full_u16 = clean[..(*first_bs).min(clean.len())].encode_utf16().count();
+            jumps.push((block_start_u16, summary_u16, full_u16));
         }
-        out
+        (out, jumps)
+    }
+
+    unsafe fn jump_from_summary_to_full_offset(target_full_u16: usize) {
+        switch_preview_mode(PreviewMode::FullText);
+        let best_idx = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            st.match_entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.start.max(0) as usize).abs_diff(target_full_u16))
+                .map(|(idx, _)| idx)
+        });
+        if let Some(idx) = best_idx {
+            jump_to_match_index(idx);
+        }
     }
 
     unsafe fn scroll_match_into_view(hwnd_preview: HWND, start: isize, _end: isize) {
@@ -9509,11 +9750,13 @@ mod win_gui {
     }
 
     const SYNTAX_TEMPLATES: &[(&str, &str)] = &[
-        ("按后缀过滤 (ext:pdf,ofd)", "ext:pdf,ofd "),
+        ("按后缀过滤 (*.pdf 或 ext:pdf,ofd)", "*.pdf "),
+        ("排除指定词 (-草稿)", "-草稿 "),
         ("按目录路径过滤 (path:)", "path:"),
         ("近 7 天修改 (mtime:7d)", "mtime:7d "),
         ("按文件大小过滤 (size:>1mb)", "size:>1mb "),
         ("仅搜文件名/拼音 (name:)", "name:"),
+        ("通配符/布尔组合 (*预算* OR 协议)", "*预算* OR 协议 "),
         ("正则匹配模板 (/HT-\\d{4}/)", "/HT-\\d{4}/ "),
     ];
 
@@ -9907,37 +10150,70 @@ mod win_gui {
         }
     }
 
-    fn load_preview_text(hit: &SearchHit, en: bool) -> String {
+    fn load_preview_text(hit: &SearchHit, terms: &[String], en: bool) -> String {
         let path = hit.path.as_str();
         let fallback_snippet = hit.snippet.as_str();
-        if let Some((archive, _)) = path.split_once("!/") {
+        if let Some((archive, inner)) = path.split_once("!/") {
+            let worker = worker_exe_for_gui();
+            if let Some(inner_text) = extract_archive_inner_preview(
+                Path::new(archive),
+                inner,
+                worker.as_deref(),
+                PREVIEW_MAX_BYTES,
+            ) {
+                let banner = if en {
+                    format!("--- [Archive entry: {inner}] ---\n\n")
+                } else {
+                    format!("--- [压缩包内文档：{inner}] ---\n\n")
+                };
+                return format!("{banner}{inner_text}");
+            }
             return format!("[压缩包内文档: {archive}]\n\n命中片段：\n{fallback_snippet}");
         }
         let p = Path::new(path);
         match route_extractor(p) {
-            Some(ExtractorKind::Text) => extract_text_file(p, PREVIEW_MAX_BYTES)
-                .map(|r| {
-                    let ext = p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if ext == "csv" || ext == "tsv" {
-                        let delim = if ext == "tsv" { '\t' } else { ',' };
-                        let aligned = format_csv_as_aligned_table(&r.text, delim, 2000);
-                        if !aligned.trim().is_empty() {
-                            return aligned;
-                        }
-                    }
-                    format_with_line_numbers(&r.text)
-                })
-                .unwrap_or_else(|_| {
-                    if fallback_snippet.is_empty() {
-                        format_filename_only_dossier(hit, en)
+            Some(ExtractorKind::Text) => {
+                // For large plain-text/log/CSV files (> PREVIEW_MAX_BYTES), jump directly to a
+                // window centered on the first matched term if the hit lies past the head slice.
+                if let Ok(Some((win_text, skipped_bytes))) =
+                    extract_large_text_window_around_terms(p, terms, PREVIEW_MAX_BYTES)
+                {
+                    let skipped_mb = skipped_bytes as f64 / (1024.0 * 1024.0);
+                    let banner = if en {
+                        format!(
+                            "--- [Large file smart preview: skipped first {skipped_mb:.1} MB to first match] ---\n"
+                        )
                     } else {
-                        fallback_snippet.to_string()
-                    }
-                }),
+                        format!(
+                            "--- [大文件智能定位预览：已跳过前 {skipped_mb:.1} MB，直接定位首个命中附近] ---\n"
+                        )
+                    };
+                    return format!("{banner}{win_text}");
+                }
+                extract_text_file(p, PREVIEW_MAX_BYTES)
+                    .map(|r| {
+                        let ext = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if ext == "csv" || ext == "tsv" {
+                            let delim = if ext == "tsv" { '\t' } else { ',' };
+                            let aligned = format_csv_as_aligned_table(&r.text, delim, 2000);
+                            if !aligned.trim().is_empty() {
+                                return aligned;
+                            }
+                        }
+                        format_with_line_numbers(&r.text)
+                    })
+                    .unwrap_or_else(|_| {
+                        if fallback_snippet.is_empty() {
+                            format_filename_only_dossier(hit, en)
+                        } else {
+                            fallback_snippet.to_string()
+                        }
+                    })
+            }
             Some(ExtractorKind::Image) => {
                 if let Some(exe) = worker_exe_for_gui() {
                     if let Ok(resp) =
@@ -10202,7 +10478,7 @@ mod win_gui {
                 .unwrap_or(false)
                 && !st.current_full_text.trim().is_empty()
             {
-                let summary = build_matches_summary_text(
+                let (summary, _) = build_matches_summary_text(
                     &st.current_full_text,
                     &st.highlight_terms,
                     st.active_regex.as_deref(),
@@ -10366,16 +10642,23 @@ mod win_gui {
                 let p2 = st.hits.get(idxs[1]).map(|h| PathBuf::from(&h.path));
                 return Some((p1, p2, Vec::new(), dark, en, dpi));
             }
-            let primary = idxs
+            let primary_hit = idxs
                 .first()
                 .copied()
                 .or(st.selected_hit_idx)
-                .and_then(|i| st.hits.get(i))
-                .map(|h| PathBuf::from(&h.path));
+                .and_then(|i| st.hits.get(i));
+            let primary = primary_hit.map(|h| PathBuf::from(&h.path));
+            // One-click "Diff vs Previous": if this hit is the latest in a multi-version family,
+            // pair (previous_version -> left, current_latest -> right) immediately!
+            if let Some(h) = primary_hit {
+                if let Some(prev_path) = st.prev_version_paths.get(&h.id).cloned() {
+                    return Some((Some(prev_path), primary, Vec::new(), dark, en, dpi));
+                }
+            }
             // Do NOT scan sibling directories synchronously on the UI thread;
             // pass current hit paths and let the Diff window resolve suggestions asynchronously.
             let candidates: Vec<PathBuf> = if primary.is_some() {
-                st.hits.iter().map(|h| PathBuf::from(&h.path)).collect()
+                st.raw_hits.iter().map(|h| PathBuf::from(&h.path)).collect()
             } else {
                 Vec::new()
             };
@@ -12760,6 +13043,10 @@ mod win_gui {
                     trigger_update_check(true);
                     return 0;
                 }
+                enum FacetAction {
+                    Requery,
+                    Refold(HWND, usize, bool),
+                }
                 let clicked_facet = STATE.with(|c| {
                     let mut b = c.borrow_mut();
                     let st = b.as_mut()?;
@@ -12769,6 +13056,17 @@ mod win_gui {
                     let idx = crate::facets::hit_test_facet(&st.facet_chips.borrow(), x, y)?;
                     let kind = st.facet_chips.borrow().get(idx)?.kind.clone();
                     match kind {
+                        crate::facets::FacetKind::FoldVersions => {
+                            st.fold_old_versions = !st.fold_old_versions;
+                            let val = if st.fold_old_versions { "1" } else { "0" };
+                            if let Ok(mut g) = st.store.lock() {
+                                let _ = g.set_setting("ui.fold_versions", val);
+                            }
+                            apply_version_families_to_state(st);
+                            st.hovered_row = -1;
+                            let cnt = st.hits.len();
+                            return Some(FacetAction::Refold(st.hwnd_list, cnt, cnt > 0));
+                        }
                         crate::facets::FacetKind::ClearAll => {
                             st.facet_ext = None;
                             st.facet_dir = None;
@@ -12796,11 +13094,30 @@ mod win_gui {
                             }
                         }
                     }
-                    Some(())
+                    Some(FacetAction::Requery)
                 });
-                if clicked_facet.is_some() {
-                    perform_search();
-                    return 0;
+                match clicked_facet {
+                    Some(FacetAction::Requery) => {
+                        perform_search();
+                        return 0;
+                    }
+                    Some(FacetAction::Refold(hl, cnt, has_any)) => {
+                        SendMessageW(hl, LVM_SETITEMCOUNT, cnt, 0);
+                        if has_any {
+                            const LVM_SETITEMSTATE_MSG: u32 = 0x102B;
+                            const LVIS_FOCUSED_FLAG: u32 = 0x0001;
+                            let mut lvi: LVITEMW = zeroed();
+                            lvi.stateMask = LVIS_SELECTED | LVIS_FOCUSED_FLAG;
+                            lvi.state = LVIS_SELECTED | LVIS_FOCUSED_FLAG;
+                            SendMessageW(hl, LVM_SETITEMSTATE_MSG, 0, &lvi as *const _ as isize);
+                            show_preview_for_index(0);
+                        }
+                        layout_controls(hwnd);
+                        InvalidateRect(hl, null(), 1);
+                        InvalidateRect(hwnd, null(), 0);
+                        return 0;
+                    }
+                    None => {}
                 }
                 let hit_split = STATE.with(|c| {
                     let mut b = c.borrow_mut();
@@ -13056,9 +13373,9 @@ mod win_gui {
                         return None;
                     }
                     let was_empty = st.hits.is_empty();
-                    st.hits = fused;
-                    st.latest_version_ids = compute_latest_version_ids(&st.hits);
-                    st.total_hits = st.total_hits.saturating_add(added).max(st.hits.len());
+                    st.raw_hits = fused;
+                    apply_version_families_to_state(st);
+                    st.total_hits = st.total_hits.saturating_add(added).max(st.raw_hits.len());
                     Some((st.hwnd_list, st.hits.len(), was_empty))
                 });
                 if let Some((hl, cnt, was_empty)) = applied {

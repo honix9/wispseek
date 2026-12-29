@@ -26,6 +26,7 @@ pub const FACET_AUTO_THRESHOLD: usize = 6;
 pub enum FacetKind {
     Ext(String),
     Dir(String),
+    FoldVersions,
     ClearAll,
 }
 
@@ -83,14 +84,29 @@ fn extract_parent_dir(path: &str) -> Option<(String, String)> {
 /// Computes compact Top-Extension and Top-Folder facet chips from the current result set.
 /// Returns an empty vector when results are small and no facet filter is active, keeping
 /// focused queries completely uncluttered.
+#[cfg(test)]
 pub fn compute_facet_chips(
     hits: &[SearchHit],
     active_ext: Option<&str>,
     active_dir: Option<&str>,
     en: bool,
 ) -> Vec<FacetChip> {
+    compute_facet_chips_with_versions(hits, active_ext, active_dir, false, 0, en)
+}
+
+/// Extended facet builder that also surfaces a one-click multi-version folding pill
+/// (`合并旧版 · N` / `Fold Old · N`) whenever duplicate/older document revisions are present.
+pub fn compute_facet_chips_with_versions(
+    hits: &[SearchHit],
+    active_ext: Option<&str>,
+    active_dir: Option<&str>,
+    fold_versions: bool,
+    older_version_count: usize,
+    en: bool,
+) -> Vec<FacetChip> {
     let has_active = active_ext.is_some() || active_dir.is_some();
-    if !has_active && hits.len() < FACET_AUTO_THRESHOLD {
+    let has_version_chip = older_version_count > 0 || fold_versions;
+    if !has_active && !has_version_chip && hits.len() < FACET_AUTO_THRESHOLD {
         return Vec::new();
     }
 
@@ -125,6 +141,26 @@ pub fn compute_facet_chips(
                 "× 清除".to_string()
             },
             active: false,
+            rect: zero_rc,
+        });
+    }
+
+    if has_version_chip {
+        let lbl = if fold_versions {
+            if en {
+                format!("Folded · {older_version_count}")
+            } else {
+                format!("已合旧版 · {older_version_count}")
+            }
+        } else if en {
+            format!("Fold Old · {older_version_count}")
+        } else {
+            format!("合并旧版 · {older_version_count}")
+        };
+        chips.push(FacetChip {
+            kind: FacetKind::FoldVersions,
+            label: lbl,
+            active: fold_versions,
             rect: zero_rc,
         });
     }
@@ -361,5 +397,21 @@ mod tests {
         assert!(chips.iter().any(|c| c.label == "PDF · 3"));
         assert!(chips.iter().any(|c| c.label == "DOCX · 2"));
         assert!(chips.iter().any(|c| c.label == "2026材料 · 3"));
+    }
+
+    #[test]
+    fn facet_surfaces_fold_versions_pill_when_older_revisions_exist() {
+        let small = vec![
+            mk_hit(r"D:\docs\合同_v1.docx"),
+            mk_hit(r"D:\docs\合同_v2.docx"),
+        ];
+        let chips = compute_facet_chips_with_versions(&small, None, None, false, 1, false);
+        assert!(chips
+            .iter()
+            .any(|c| c.kind == FacetKind::FoldVersions && !c.active && c.label == "合并旧版 · 1"));
+        let folded = compute_facet_chips_with_versions(&small, None, None, true, 1, false);
+        assert!(folded
+            .iter()
+            .any(|c| c.kind == FacetKind::FoldVersions && c.active && c.label == "已合旧版 · 1"));
     }
 }

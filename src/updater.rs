@@ -1094,7 +1094,10 @@ fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), String> {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("读取压缩包条目失败：{e}"))?;
-        let rel = sanitize_zip_entry_path(entry.name())?;
+        let entry_name = entry
+            .name()
+            .map_err(|e| format!("读取压缩包条目路径失败：{e}"))?;
+        let rel = sanitize_zip_entry_path(&entry_name)?;
         let out_path = dest.join(&rel);
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| format!("创建解压目录失败：{e}"))?;

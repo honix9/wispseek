@@ -1,7 +1,7 @@
 //! Text format routing and encoding-aware text extraction.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use encoding_rs::{GB18030, UTF_16BE, UTF_16LE, WINDOWS_1252};
@@ -281,6 +281,134 @@ pub fn extract_text_file(path: &Path, max_bytes: usize) -> Result<ExtractedText,
     })
 }
 
+/// Scans a large plain-text file (up to 64 MiB) in streaming chunks to locate the first match
+/// for any term in `terms` (supporting both UTF-8 and GB18030 encodings) and returns a clean
+/// UTF-8 window centered around that match along with the skipped leading byte offset.
+///
+/// Returns `Ok(None)` when the file fits inside `window_bytes` or no match lies past the head.
+pub fn extract_large_text_window_around_terms(
+    path: &Path,
+    terms: &[String],
+    window_bytes: usize,
+) -> Result<Option<(String, u64)>, AppError> {
+    if terms.is_empty() || window_bytes < 4096 {
+        return Ok(None);
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|err| AppError::with_source(ErrorKind::Io, "stat large text file failed", err))?;
+    let file_len = meta.len();
+    if file_len <= window_bytes as u64 {
+        return Ok(None);
+    }
+
+    // Build case-folded UTF-8 + GB18030 search needles
+    let mut needles_lower: Vec<String> = Vec::new();
+    let mut gb_needles: Vec<Vec<u8>> = Vec::new();
+    for t in terms {
+        let clean = t.trim().trim_matches('*').trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let low = clean.to_lowercase();
+        if !needles_lower.contains(&low) {
+            needles_lower.push(low);
+        }
+        if !clean.is_ascii() {
+            let (enc, _, had_err) = GB18030.encode(clean);
+            if !had_err && !enc.is_empty() {
+                gb_needles.push(enc.into_owned());
+            }
+        }
+    }
+    if needles_lower.is_empty() {
+        return Ok(None);
+    }
+
+    let mut file = File::open(path)
+        .map_err(|err| AppError::with_source(ErrorKind::Io, "open large text file failed", err))?;
+
+    const SCAN_CAP: u64 = 64 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 256 * 1024;
+    const OVERLAP: usize = 256;
+
+    let scan_limit = file_len.min(SCAN_CAP);
+    let mut pos: u64 = 0;
+    let mut buf = vec![0u8; CHUNK_SIZE + OVERLAP];
+    let mut carry = 0usize;
+    let mut hit_offset: Option<u64> = None;
+
+    while pos < scan_limit {
+        let to_read = (CHUNK_SIZE as u64).min(scan_limit - pos) as usize;
+        let n = file
+            .read(&mut buf[carry..carry + to_read])
+            .map_err(|err| AppError::with_source(ErrorKind::Io, "stream scan text failed", err))?;
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..carry + n];
+        let chunk_base = pos.saturating_sub(carry as u64);
+
+        let utf8_lossy = String::from_utf8_lossy(slice);
+        let low_chunk = utf8_lossy.to_lowercase();
+        for needle in &needles_lower {
+            if let Some(rel) = low_chunk.find(needle.as_str()) {
+                hit_offset = Some(chunk_base.saturating_add(rel as u64));
+                break;
+            }
+        }
+        if hit_offset.is_none() {
+            for gb in &gb_needles {
+                if let Some(rel) = slice.windows(gb.len()).position(|w| w == gb.as_slice()) {
+                    hit_offset = Some(chunk_base.saturating_add(rel as u64));
+                    break;
+                }
+            }
+        }
+
+        if hit_offset.is_some() {
+            break;
+        }
+
+        pos = pos.saturating_add(n as u64);
+        let keep = (carry + n).min(OVERLAP);
+        buf.copy_within((carry + n - keep)..(carry + n), 0);
+        carry = keep;
+    }
+
+    let Some(match_pos) = hit_offset else {
+        return Ok(None);
+    };
+    if match_pos < (window_bytes as u64).saturating_sub(32 * 1024) {
+        return Ok(None);
+    }
+
+    let back = (window_bytes / 4).min(256 * 1024) as u64;
+    let start_off = match_pos.saturating_sub(back);
+    file.seek(SeekFrom::Start(start_off)).map_err(|err| {
+        AppError::with_source(ErrorKind::Io, "seek large text window failed", err)
+    })?;
+
+    let mut win_raw = Vec::with_capacity(window_bytes.min(1024 * 1024));
+    file.take(window_bytes as u64)
+        .read_to_end(&mut win_raw)
+        .map_err(|err| {
+            AppError::with_source(ErrorKind::Io, "read large text window failed", err)
+        })?;
+
+    let trim_start = if start_off > 0 {
+        win_raw
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let effective_start = start_off.saturating_add(trim_start as u64);
+    let (text, _) = decode_bytes(&win_raw[trim_start..])?;
+    Ok(Some((text, effective_start)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +503,36 @@ mod tests {
             Some(ExtractorKind::Pdf)
         );
         assert_eq!(route_extractor(Path::new("movie.mp4")), None);
+    }
+
+    #[test]
+    fn large_text_window_locates_match_past_head_limit() {
+        let path = temp_file_path("large-window");
+        let mut content = String::with_capacity(96 * 1024);
+        for i in 0..1_200 {
+            content.push_str(&format!(
+                "line {i:04}: normal background filler text abcdefghijklmnop\n"
+            ));
+        }
+        content.push_str("line 1200: 关键目标条款_TAIL_NEEDLE_2026 审批通过\n");
+        for i in 1_201..1_500 {
+            content.push_str(&format!("line {i:04}: trailing filler text\n"));
+        }
+        fs::write(&path, &content).expect("write large file");
+
+        let res = extract_large_text_window_around_terms(
+            &path,
+            &["关键目标条款_TAIL_NEEDLE_2026".to_string()],
+            16 * 1024,
+        )
+        .expect("window scan")
+        .expect("should jump to tail match");
+
+        assert!(res.1 > 0, "should skip leading bytes, skipped={}", res.1);
+        assert!(
+            res.0.contains("关键目标条款_TAIL_NEEDLE_2026"),
+            "centered window must include tail hit"
+        );
+        let _ = fs::remove_file(&path);
     }
 }

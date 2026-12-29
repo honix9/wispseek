@@ -902,3 +902,93 @@ fn golden_05_time_aware_multiversion_ranking() {
     drop(store2);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn golden_06_anytxt_parity_legacy_formats_syntax_and_archive_preview() {
+    let root = unique_temp_dir("anytxt-parity");
+    let corpus = root.join("corpus");
+    let db_path = root.join("golden.db");
+    fs::create_dir_all(&corpus).expect("mkdir corpus");
+
+    // 1) GBK (\ansicpg936) Chinese RTF file + \uc2 Unicode escape (预算发 + 2026)
+    let rtf_path = corpus.join("2026预算执行说明.rtf");
+    let rtf_bytes = br#"{\rtf1\ansi\ansicpg936{\fonttbl{\f0 SimSun;}}\uc2\'d4\'a4\'cb\'e3\u21457\'b7\'a2\par 2026 OK\par}"#;
+    fs::write(&rtf_path, rtf_bytes).expect("write gbk rtf");
+
+    // 2) Draft document to verify `-草稿` and `NOT` exclusion syntax
+    let draft_path = corpus.join("2026预算_草稿.txt");
+    fs::write(&draft_path, "2026年度预算草稿版本，尚未定稿。").expect("write draft");
+
+    // 3) Formal contract document to verify `OR` + `*.txt` + `*infix*` wildcards
+    let contract_path = corpus.join("港口协议_正式版.txt");
+    fs::write(&contract_path, "丹东港口合作协议已正式签章生效，归档备查。")
+        .expect("write contract");
+
+    // 4) ZIP archive with nested Chinese document to verify full inner-document preview
+    let zip_path = corpus.join("归档附件包.zip");
+    {
+        let f = fs::File::create(&zip_path).expect("create zip");
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("附件1_专项审查办法.txt", opts)
+            .expect("start zip entry");
+        zw.write_all(
+            "第一章 总则\n本专项审查办法全文用于验证压缩包内文档完整预览功能。\n第二章 附则\n"
+                .as_bytes(),
+        )
+        .expect("write zip entry");
+        zw.finish().expect("finish zip");
+    }
+
+    let mut store = open_golden_store(&db_path, &corpus);
+    store
+        .scan_with_control(false, None, None)
+        .expect("scan parity corpus");
+
+    // A) GBK RTF decoded and searchable by Chinese phrase
+    let rtf_hits = hit_basenames(&store, "*.rtf 预算");
+    assert_eq!(
+        rtf_hits,
+        vec!["2026预算执行说明.rtf".to_string()],
+        "*.rtf glob + GBK RTF Chinese decoding failed: {rtf_hits:?}"
+    );
+
+    // B) Minus exclusion `-草稿` excludes draft while keeping formal RTF
+    let no_draft = hit_basenames(&store, "预算 -草稿");
+    assert!(
+        no_draft.contains(&"2026预算执行说明.rtf".to_string())
+            && !no_draft.contains(&"2026预算_草稿.txt".to_string()),
+        "minus exclusion `-草稿` failed: {no_draft:?}"
+    );
+
+    // C) Uppercase OR + NOT boolean keywords + `*infix*` wildcard
+    let bool_hits = hit_basenames(&store, "(*预算* OR 协议) NOT 草稿");
+    assert!(
+        bool_hits.contains(&"2026预算执行说明.rtf".to_string())
+            && bool_hits.contains(&"港口协议_正式版.txt".to_string())
+            && !bool_hits.contains(&"2026预算_草稿.txt".to_string()),
+        "boolean OR/NOT + infix wildcard failed: {bool_hits:?}"
+    );
+
+    // D) Full archive inner document preview (not truncated 5-line snippet!)
+    let inner_full = wispseek::subproc::extract_archive_inner_preview(
+        &zip_path,
+        "附件1_专项审查办法.txt",
+        None,
+        512 * 1024,
+    )
+    .expect("extract full inner document from zip");
+    assert!(
+        inner_full.contains("第一章 总则")
+            && inner_full.contains("压缩包内文档完整预览功能")
+            && inner_full.contains("第二章 附则"),
+        "archive inner preview incomplete: {inner_full}"
+    );
+
+    println!(
+        "GOLDEN_BASELINE_06_PASS: gbk_rtf=ok minus_exclude=ok ext_glob=ok infix_wildcard=ok archive_full_preview=ok"
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
