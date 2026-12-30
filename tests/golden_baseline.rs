@@ -992,3 +992,121 @@ fn golden_06_anytxt_parity_legacy_formats_syntax_and_archive_preview() {
     drop(store);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn golden_07_multiterm_proximity_filename_and_backup_demotion() {
+    let root = unique_temp_dir("golden-07");
+    let work_dir = root.join("WorklinkCache");
+    let kpi_dir = root.join("监察部KPI");
+    let wps_backup_dir = root.join("kingsoft").join("office6").join("backup");
+    let wechat_dir = root.join("wechat").join("xwechat_files").join("2026-07");
+    fs::create_dir_all(&work_dir).expect("mkdir work");
+    fs::create_dir_all(&kpi_dir).expect("mkdir kpi");
+    fs::create_dir_all(&wps_backup_dir).expect("mkdir wps backup");
+    fs::create_dir_all(&wechat_dir).expect("mkdir wechat");
+
+    // 1) The exact target document: older (2024), filename starts with 提醒函, and 提醒函 + 党群工作部 are adjacent.
+    let target_memo = work_dir.join("提醒函（丹港纪提醒字2024第9号）.txt");
+    fs::write(
+        &target_memo,
+        "丹港纪提醒字〔2024〕009号\n提醒函\n党群工作部：\n近期，丹东港纪委在日常监督过程中，发现发展党员和新任职支部书记培训工作需要进一步重视和加强。",
+    )
+    .expect("write target memo");
+
+    // 2) A brand-new 2026 KPI spreadsheet repeating 党群工作部 25 times far away from a lone mention of 提醒函.
+    let mut kpi_body =
+        String::from("丹东港口集团2026年度党建工作暨党风廉政建设关键业绩指标KPI情况汇总表\n");
+    for i in 1..=25 {
+        kpi_body.push_str(&format!(
+            "第{i}项 落实全面从严治党主体责任与廉洁风险防控任务 | 责任部门：党群工作部 | 配合部门：行政部 | 完成时限：2026.12.31\n"
+        ));
+    }
+    kpi_body.push_str(&"常规日常督导检查与季度台账核对情况说明。\n".repeat(40));
+    kpi_body.push_str("备注：全年累计向相关单位发出提醒函3份并完成整改闭环。\n");
+
+    let kpi_file = kpi_dir.join("附件1：关于丹东港口集团2026年度KPI情况（全年）.txt");
+    fs::write(&kpi_file, &kpi_body).expect("write kpi");
+
+    // 3) Multiple WPS office6 auto-backup & WeChat cache copies with brand-new timestamps.
+    let wps_bak = wps_backup_dir.join("附件1_07140659128.txt");
+    fs::write(&wps_bak, &kpi_body).expect("write wps backup");
+    let wechat_copy = wechat_dir.join("附件：丹东港7月20日(1).txt");
+    fs::write(&wechat_copy, &kpi_body).expect("write wechat copy");
+
+    // 4) A document where 提醒函 and 党群工作部 appear in the same paragraph (medium proximity), filename unrelated.
+    let para_doc = kpi_dir.join("日常监督工作台账.txt");
+    fs::write(
+        &para_doc,
+        "2025年日常监督台账：针对基层党建检查发现的问题，纪委向党群工作部下发了书面提醒函，要求限期整改。",
+    )
+    .expect("write para doc");
+
+    // Make target_memo artificially older (2024) than the brand-new 2026 KPI & backup files.
+    let old_mtime = filetime_secs(1_720_079_100); // 2024-07-04
+    let _ = set_file_mtime(&target_memo, old_mtime);
+
+    let db_path = root.join("golden07.db");
+    let mut store = Store::open(&db_path).expect("open db");
+    store.add_root(&root).expect("add root");
+    store.scan().expect("scan");
+
+    let res = store.search("提醒函 党群工作部", 10, 0).expect("search");
+    let ranked: Vec<String> = res
+        .hits
+        .iter()
+        .map(|h| {
+            Path::new(&h.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&h.path)
+                .to_string()
+        })
+        .collect();
+
+    assert_eq!(
+        ranked.first().map(String::as_str),
+        Some("提醒函（丹港纪提醒字2024第9号）.txt"),
+        "expected tight-proximity + filename-matched 2024 memo at Rank #1, got: {ranked:?}"
+    );
+    let pos_para = ranked
+        .iter()
+        .position(|n| n == "日常监督工作台账.txt")
+        .expect("para doc present");
+    let pos_kpi = ranked
+        .iter()
+        .position(|n| n == "附件1：关于丹东港口集团2026年度KPI情况（全年）.txt")
+        .expect("kpi present");
+    let pos_wechat = ranked
+        .iter()
+        .position(|n| n == "附件：丹东港7月20日(1).txt")
+        .expect("wechat copy present");
+    let pos_wps_bak = ranked
+        .iter()
+        .position(|n| n == "附件1_07140659128.txt")
+        .expect("wps backup present");
+    assert!(
+        pos_para < pos_kpi,
+        "same-paragraph strong association should outrank distant KPI spam: {ranked:?}"
+    );
+    assert!(
+        pos_kpi < pos_wechat,
+        "working directory KPI should outrank WeChat cache copy: {ranked:?}"
+    );
+    assert!(
+        pos_wechat < pos_wps_bak,
+        "WeChat cache should still outrank kingsoft/office6/backup auto-backup: {ranked:?}"
+    );
+
+    println!("GOLDEN_BASELINE_07_PASS: ranked={ranked:?}");
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn filetime_secs(unix_secs: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_secs)
+}
+
+fn set_file_mtime(path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+    let f = fs::File::options().write(true).open(path)?;
+    f.set_modified(time)
+}

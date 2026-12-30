@@ -175,6 +175,8 @@ mod win_gui {
     const WM_SNIPPET_READY: u32 = WM_APP + 12;
     const WM_LOAD_MORE_READY: u32 = WM_APP + 13;
     const WM_HYDRATE_VISIBLE: u32 = WM_APP + 14;
+    const WM_OPTIMIZE_DONE: u32 = WM_APP + 15;
+    const WM_RESET_DONE: u32 = WM_APP + 16;
     const LVM_REDRAWITEMS_MSG: u32 = 0x1015;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const LVM_ENSUREVISIBLE_MSG: u32 = 0x1013;
@@ -459,6 +461,8 @@ mod win_gui {
         chk_cjk_seg: HWND,
         chk_auto_update: HWND,
         btn_update_source: HWND,
+        btn_optimize: HWND,
+        btn_reset: HWND,
         update_source_pref: wispseek::updater::UpdateSourcePref,
         edit_excl_dirs: HWND,
         edit_excl_exts: HWND,
@@ -608,6 +612,10 @@ mod win_gui {
         last_query_ms: f64,
         paused: bool,
         scanning: bool,
+        optimizing: bool,
+        optimize_result: Arc<Mutex<Option<Result<wispseek::index::OptimizeReport, String>>>>,
+        resetting: bool,
+        reset_result: Arc<Mutex<Option<Result<(), String>>>>,
         opt_name_only: bool,
         opt_regex: bool,
         opt_semantic: bool,
@@ -2256,6 +2264,10 @@ mod win_gui {
                     last_query_ms: 0.0,
                     paused: false,
                     scanning: false,
+                    optimizing: false,
+                    optimize_result: Arc::new(Mutex::new(None)),
+                    resetting: false,
+                    reset_result: Arc::new(Mutex::new(None)),
                     opt_name_only: false,
                     opt_regex: false,
                     opt_semantic: false,
@@ -11598,8 +11610,24 @@ mod win_gui {
             102,
             36,
         );
-        mk_btn(
-            if en { "Optimize DB" } else { "优化索引库" },
+        let (is_optimizing, is_resetting) = STATE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|s| (s.optimizing, s.resetting))
+                .unwrap_or((false, false))
+        });
+        let btn_optimize = mk_btn(
+            if is_optimizing {
+                if en {
+                    "Optimizing..."
+                } else {
+                    "整理中..."
+                }
+            } else if en {
+                "Optimize DB"
+            } else {
+                "优化索引库"
+            },
             ID_SET_BTN_OPTIMIZE,
             254,
             y_foot + 14,
@@ -11614,14 +11642,28 @@ mod win_gui {
             108,
             36,
         );
-        mk_btn(
-            if en { "Clear index" } else { "清空索引" },
+        let btn_reset = mk_btn(
+            if is_resetting {
+                if en {
+                    "Clearing..."
+                } else {
+                    "清空中..."
+                }
+            } else if en {
+                "Clear index"
+            } else {
+                "清空索引"
+            },
             ID_SET_BTN_RESET,
             488,
             y_foot + 14,
             108,
             36,
         );
+        if is_optimizing || is_resetting {
+            EnableWindow(btn_optimize, 0);
+            EnableWindow(btn_reset, 0);
+        }
 
         STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
@@ -11640,6 +11682,8 @@ mod win_gui {
                     chk_cjk_seg,
                     chk_auto_update,
                     btn_update_source,
+                    btn_optimize,
+                    btn_reset,
                     update_source_pref: wispseek::updater::UpdateSourcePref::Auto,
                     edit_excl_dirs,
                     edit_excl_exts,
@@ -12261,31 +12305,137 @@ mod win_gui {
                         trigger_update_check(true);
                     }
                     ID_SET_BTN_OPTIMIZE => {
-                        let rep_msg = STATE.with(|cell| {
-                            let b = cell.borrow();
-                            let st = b.as_ref()?;
-                            let mut g = st.store.lock().ok()?;
-                            match g.optimize() {
-                                Ok(r) => Some(format!(
-                                    "索引库整理完成（耗时 {:.1} ms）：\n优化前：{}\n优化后：{}\n净释放：{}",
-                                    r.elapsed_ms,
-                                    format_size(r.before_bytes),
-                                    format_size(r.after_bytes),
-                                    format_size(r.saved_bytes)
-                                )),
-                                Err(e) => Some(format!("优化失败：{e}")),
+                        let launch = STATE.with(|cell| {
+                            let mut b = cell.borrow_mut();
+                            let st = b.as_mut()?;
+                            let en = st.lang.is_en();
+                            if st.optimizing || st.resetting {
+                                return Some(Err(String::new()));
                             }
+                            if st.scanning {
+                                return Some(Err(if en {
+                                    "An index update is currently running. Click 'Stop' first before optimizing the database.".to_string()
+                                } else {
+                                    "当前正在更新索引，请先点击主界面的「停止更新」后再优化索引库。".to_string()
+                                }));
+                            }
+                            st.optimizing = true;
+                            st.status_override = Some(if en {
+                                "Optimizing index DB in background (merging FTS5 segments & reclaiming space)...".to_string()
+                            } else {
+                                "正在后台优化索引库（合并 FTS5 段并压缩空间，可正常关闭设置窗口）...".to_string()
+                            });
+                            if let Some(ref dlg) = st.settings_dlg {
+                                set_window_text(
+                                    dlg.btn_optimize,
+                                    if en { "Optimizing..." } else { "整理中..." },
+                                );
+                                EnableWindow(dlg.btn_optimize, 0);
+                                EnableWindow(dlg.btn_reset, 0);
+                                InvalidateRect(dlg.btn_optimize, null(), 0);
+                                InvalidateRect(dlg.btn_reset, null(), 0);
+                            }
+                            Some(Ok((
+                                st.db_path_str.clone(),
+                                Arc::clone(&st.store),
+                                Arc::clone(&st.watcher),
+                                st.hwnd_main as usize,
+                                Arc::clone(&st.optimize_result),
+                            )))
                         });
-                        if let Some(m) = rep_msg {
-                            MessageBoxW(
-                                hwnd,
-                                to_wide(&m).as_ptr(),
-                                to_wide("优化索引库").as_ptr(),
-                                MB_OK | MB_ICONINFORMATION,
-                            );
+                        match launch {
+                            Some(Err(msg)) if !msg.is_empty() => {
+                                MessageBoxW(
+                                    hwnd,
+                                    to_wide(&msg).as_ptr(),
+                                    to_wide("优化索引库").as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            Some(Ok((db_path, store_arc, watcher_arc, main_raw, res_slot))) => {
+                                InvalidateRect(main_raw as HWND, null(), 0);
+                                thread::spawn(move || {
+                                    let _ = SetThreadPriority(
+                                        GetCurrentThread(),
+                                        THREAD_MODE_BACKGROUND_BEGIN,
+                                    );
+                                    // Pause live watcher briefly so incremental writes never contend with VACUUM.
+                                    let was_paused = watcher_arc
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| {
+                                            g.as_ref().map(|w| {
+                                                let prev = w.is_paused();
+                                                if !prev {
+                                                    w.pause();
+                                                }
+                                                prev
+                                            })
+                                        })
+                                        .unwrap_or(true);
+
+                                    let outcome = if !db_path.is_empty() && db_path != ":memory:" {
+                                        match Store::open(&db_path) {
+                                            Ok(mut bg_store) => {
+                                                bg_store.optimize().map_err(|e| e.to_string())
+                                            }
+                                            Err(e) => Err(e.to_string()),
+                                        }
+                                    } else {
+                                        store_arc
+                                            .lock()
+                                            .map_err(|_| "store lock poisoned".to_string())
+                                            .and_then(|mut g| {
+                                                g.optimize().map_err(|e| e.to_string())
+                                            })
+                                    };
+
+                                    if !was_paused {
+                                        if let Ok(g) = watcher_arc.lock() {
+                                            if let Some(ref w) = *g {
+                                                w.resume();
+                                            }
+                                        }
+                                    }
+                                    if let Ok(mut slot) = res_slot.lock() {
+                                        *slot = Some(outcome);
+                                    }
+                                    PostMessageW(main_raw as HWND, WM_OPTIMIZE_DONE, 0, 0);
+                                });
+                            }
+                            _ => {}
                         }
                     }
                     ID_SET_BTN_RESET => {
+                        let busy_msg = STATE.with(|cell| {
+                            let b = cell.borrow();
+                            let st = b.as_ref()?;
+                            let en = st.lang.is_en();
+                            if st.optimizing || st.resetting {
+                                Some(if en {
+                                    "Database maintenance is already running. Please wait until it finishes.".to_string()
+                                } else {
+                                    "索引库正在后台维护中，请稍候完成后再试。".to_string()
+                                })
+                            } else if st.scanning {
+                                Some(if en {
+                                    "An index update is running. Click 'Stop' first before clearing the index.".to_string()
+                                } else {
+                                    "当前正在更新索引，请先点击主界面的「停止更新」后再清空索引。".to_string()
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(msg) = busy_msg {
+                            MessageBoxW(
+                                hwnd,
+                                to_wide(&msg).as_ptr(),
+                                to_wide("清空索引").as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                            return 0;
+                        }
                         let ans = MessageBoxW(
                             hwnd,
                             to_wide("确定清空所有已索引数据吗？（将保留目录与排除设置）").as_ptr(),
@@ -12293,15 +12443,83 @@ mod win_gui {
                             MB_YESNO | MB_ICONWARNING,
                         );
                         if ans == IDYES {
-                            STATE.with(|cell| {
-                                if let Some(st) = cell.borrow_mut().as_mut() {
-                                    if let Ok(mut g) = st.store.lock() {
-                                        let _ = g.reset_index();
-                                    }
+                            let launch = STATE.with(|cell| {
+                                let mut b = cell.borrow_mut();
+                                let st = b.as_mut()?;
+                                if st.scanning || st.optimizing || st.resetting {
+                                    return None;
                                 }
+                                let en = st.lang.is_en();
+                                st.resetting = true;
+                                st.status_override = Some(if en {
+                                    "Clearing index in background...".to_string()
+                                } else {
+                                    "正在后台清空索引数据...".to_string()
+                                });
+                                if let Some(ref dlg) = st.settings_dlg {
+                                    set_window_text(
+                                        dlg.btn_reset,
+                                        if en { "Clearing..." } else { "清空中..." },
+                                    );
+                                    EnableWindow(dlg.btn_optimize, 0);
+                                    EnableWindow(dlg.btn_reset, 0);
+                                    InvalidateRect(dlg.btn_optimize, null(), 0);
+                                    InvalidateRect(dlg.btn_reset, null(), 0);
+                                }
+                                Some((
+                                    st.db_path_str.clone(),
+                                    Arc::clone(&st.store),
+                                    Arc::clone(&st.watcher),
+                                    st.hwnd_main as usize,
+                                    Arc::clone(&st.reset_result),
+                                ))
                             });
-                            refresh_index_counts();
-                            perform_search();
+                            if let Some((db_path, store_arc, watcher_arc, main_raw, res_slot)) =
+                                launch
+                            {
+                                InvalidateRect(main_raw as HWND, null(), 0);
+                                thread::spawn(move || {
+                                    let was_paused = watcher_arc
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| {
+                                            g.as_ref().map(|w| {
+                                                let prev = w.is_paused();
+                                                if !prev {
+                                                    w.pause();
+                                                }
+                                                prev
+                                            })
+                                        })
+                                        .unwrap_or(true);
+                                    let outcome = if !db_path.is_empty() && db_path != ":memory:" {
+                                        match Store::open(&db_path) {
+                                            Ok(mut bg_store) => {
+                                                bg_store.reset_index().map_err(|e| e.to_string())
+                                            }
+                                            Err(e) => Err(e.to_string()),
+                                        }
+                                    } else {
+                                        store_arc
+                                            .lock()
+                                            .map_err(|_| "store lock poisoned".to_string())
+                                            .and_then(|mut g| {
+                                                g.reset_index().map_err(|e| e.to_string())
+                                            })
+                                    };
+                                    if !was_paused {
+                                        if let Ok(g) = watcher_arc.lock() {
+                                            if let Some(ref w) = *g {
+                                                w.resume();
+                                            }
+                                        }
+                                    }
+                                    if let Ok(mut slot) = res_slot.lock() {
+                                        *slot = Some(outcome);
+                                    }
+                                    PostMessageW(main_raw as HWND, WM_RESET_DONE, 0, 0);
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -12360,6 +12578,14 @@ mod win_gui {
             let mut borrow = cell.borrow_mut();
             let st = borrow.as_mut()?;
             let en = st.lang.is_en();
+            if st.optimizing || st.resetting {
+                st.status_override = Some(if en {
+                    "Database maintenance in progress; please wait before scanning...".to_string()
+                } else {
+                    "索引库正在整理/清空中，完成后再执行更新...".to_string()
+                });
+                return None;
+            }
             if st.scanning {
                 st.cancel_scan.store(true, Ordering::Relaxed);
                 st.status_override = Some(if en {
@@ -13339,6 +13565,116 @@ mod win_gui {
                     set_status_override(Some(msg));
                 }
                 InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_OPTIMIZE_DONE => {
+                let done_info = STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    let en = st.lang.is_en();
+                    st.optimizing = false;
+                    st.status_override = None;
+                    let owner = st.settings_dlg.as_ref().map(|d| d.hwnd).unwrap_or(hwnd);
+                    if let Some(ref dlg) = st.settings_dlg {
+                        set_window_text(
+                            dlg.btn_optimize,
+                            if en { "Optimize DB" } else { "优化索引库" },
+                        );
+                        EnableWindow(dlg.btn_optimize, 1);
+                        EnableWindow(dlg.btn_reset, 1);
+                        InvalidateRect(dlg.btn_optimize, null(), 0);
+                        InvalidateRect(dlg.btn_reset, null(), 0);
+                    }
+                    let outcome = st.optimize_result.lock().ok().and_then(|mut g| g.take())?;
+                    Some((owner, en, outcome))
+                });
+                refresh_index_counts();
+                InvalidateRect(hwnd, null(), 0);
+                if let Some((owner, en, outcome)) = done_info {
+                    let (title, body, icon) = match outcome {
+                        Ok(r) => {
+                            let dur = if r.elapsed_ms >= 1000.0 {
+                                format!("{:.1} s", r.elapsed_ms / 1000.0)
+                            } else {
+                                format!("{:.0} ms", r.elapsed_ms)
+                            };
+                            if en {
+                                (
+                                    "Optimize DB",
+                                    format!(
+                                        "Index optimization completed ({dur}):\nBefore: {}\nAfter: {}\nReclaimed: {}",
+                                        format_size(r.before_bytes),
+                                        format_size(r.after_bytes),
+                                        format_size(r.saved_bytes)
+                                    ),
+                                    MB_OK | MB_ICONINFORMATION,
+                                )
+                            } else {
+                                (
+                                    "优化索引库",
+                                    format!(
+                                        "索引库整理完成（耗时 {dur}）：\n优化前：{}\n优化后：{}\n净释放：{}",
+                                        format_size(r.before_bytes),
+                                        format_size(r.after_bytes),
+                                        format_size(r.saved_bytes)
+                                    ),
+                                    MB_OK | MB_ICONINFORMATION,
+                                )
+                            }
+                        }
+                        Err(e) => (
+                            if en { "Optimize DB" } else { "优化索引库" },
+                            if en {
+                                format!("Optimization failed: {e}")
+                            } else {
+                                format!("优化失败：{e}")
+                            },
+                            MB_OK | MB_ICONWARNING,
+                        ),
+                    };
+                    MessageBoxW(
+                        owner,
+                        to_wide(&body).as_ptr(),
+                        to_wide(title).as_ptr(),
+                        icon,
+                    );
+                }
+                0
+            }
+            WM_RESET_DONE => {
+                let done_info = STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    let en = st.lang.is_en();
+                    st.resetting = false;
+                    st.status_override = None;
+                    let owner = st.settings_dlg.as_ref().map(|d| d.hwnd).unwrap_or(hwnd);
+                    if let Some(ref dlg) = st.settings_dlg {
+                        set_window_text(dlg.btn_reset, if en { "Clear index" } else { "清空索引" });
+                        EnableWindow(dlg.btn_optimize, 1);
+                        EnableWindow(dlg.btn_reset, 1);
+                        InvalidateRect(dlg.btn_optimize, null(), 0);
+                        InvalidateRect(dlg.btn_reset, null(), 0);
+                    }
+                    let outcome = st.reset_result.lock().ok().and_then(|mut g| g.take())?;
+                    Some((owner, en, outcome))
+                });
+                refresh_index_counts();
+                perform_search();
+                InvalidateRect(hwnd, null(), 0);
+                if let Some((owner, en, Err(e))) = done_info {
+                    MessageBoxW(
+                        owner,
+                        to_wide(&if en {
+                            format!("Clear index failed: {e}")
+                        } else {
+                            format!("清空索引失败：{e}")
+                        })
+                        .as_ptr(),
+                        to_wide(if en { "Clear index" } else { "清空索引" }).as_ptr(),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
                 0
             }
             WM_UPDATE_CHECK_DONE => {

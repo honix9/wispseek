@@ -19,7 +19,7 @@
   <a href="THIRD_PARTY.md">Third-Party Licenses</a>
 </p>
 
-> **Current Release (`v0.3.12`)**: Pure-local Windows desktop document search workbench + AI-Agent-ready read-only CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`), native zero-spin Windows IOCP directory watching, MS-DOC PieceTable + GBK RTF + PDFium/OCR extraction, persistent isolated worker pool, 4-lane priority indexing, non-blocking async search with `-exclude`/`*.ext`/`*wildcard*`, multi-version folding + one-click cross-format Diff, full archive inner-document preview, token-budgeted / content-deduplicated / parallel-batch MCP & CLI, and zero-rate-limit Ed25519-verified domestic CDN updates.
+> **Current Release (`v0.3.13`)**: Pure-local Windows desktop document search workbench + AI-Agent-ready read-only CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`) with native multi-term `NEAR` proximity & filename-boost ranking, native zero-spin Windows IOCP directory watching, non-blocking background DB optimization, MS-DOC PieceTable + GBK RTF + PDFium/OCR extraction, persistent isolated worker pool, 4-lane priority indexing, multi-version folding + one-click cross-format Diff, full archive inner-document preview, token-budgeted / content-deduplicated / parallel-batch MCP & CLI, and zero-rate-limit Ed25519-verified domestic CDN updates.
 
 ---
 
@@ -54,7 +54,7 @@
 
 ---
 
-## Lite vs Full Edition (Windows, `v0.3.12`)
+## Lite vs Full Edition (Windows, `v0.3.13`)
 
 | Edition | Installer | Portable Zip | PDF Engine & Preview |
 |---|---:|---:|---|
@@ -85,7 +85,7 @@ WispSeek release binaries are **currently unsigned** (Authenticode certificate a
 
 1. **Verify integrity before running** against `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` from the release:
    ```powershell
-   Get-FileHash .\WispSeek-Setup-0.3.12-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.3.13-x64-Full.exe -Algorithm SHA256
    ```
 2. **Proceed in SmartScreen**: click **More info** → **Run anyway**.
 3. **Prefer building yourself?** Compile directly from source: `cargo build --release`.

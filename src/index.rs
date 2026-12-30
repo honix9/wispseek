@@ -1838,13 +1838,16 @@ impl Store {
         };
         let before_bytes = measure_size(db_file);
 
-        self.conn
-            .execute_batch(
-                "INSERT INTO docs(docs) VALUES('optimize');
-                 PRAGMA optimize;
-                 PRAGMA wal_checkpoint(TRUNCATE);
-                 VACUUM;",
-            )
+        let _ = self.conn.busy_timeout(std::time::Duration::from_secs(15));
+        let batch_res = self.conn.execute_batch(
+            "INSERT INTO docs(docs) VALUES('optimize');
+             PRAGMA optimize;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        );
+        let _ = self.conn.busy_timeout(std::time::Duration::from_secs(5));
+        batch_res
             .map_err(|err| AppError::with_source(ErrorKind::Internal, "optimize database", err))?;
 
         let after_bytes = measure_size(db_file);
@@ -2283,15 +2286,38 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
+
+        let highlight_terms: Vec<String> = compiled_opt
+            .as_ref()
+            .map(|c| c.highlight_terms.clone())
+            .unwrap_or_default();
+        let near_phrases: Vec<String> = compiled_opt
+            .as_ref()
+            .map(|c| c.near_phrases.clone())
+            .unwrap_or_default();
+        let pos_match_expr: Option<String> = compiled_opt.as_ref().and_then(|c| c.positive.clone());
+        let neg_match_exprs: Vec<String> = compiled_opt
+            .as_ref()
+            .map(|c| c.negatives.clone())
+            .unwrap_or_default();
+
+        let use_multi_signal_rerank = has_positive
+            && matches!(eff_filter.sort_by, SortOrder::Relevance)
+            && !eff_filter.name_only
+            && offset < 400;
+
         let score_expr = if has_positive {
-            match eff_filter.sort_by {
-                // Smooth time-decayed BM25: recent revisions get up to 1.35x boost (90-day half-window)
-                // so the newest version of a repeatedly edited document ranks first while high-relevance
-                // older documents still outrank low-relevance noise touched today.
-                SortOrder::Relevance => format!(
-                    "(bm25(docs, 0.0, 4.0, 1.0) * (1.0 + 0.35 / (1.0 + MAX(0.0, ({now_secs:.3} - f.mtime) / 86400.0) / 90.0)))"
-                ),
-                _ => "bm25(docs, 0.0, 4.0, 1.0)".to_string(),
+            if use_multi_signal_rerank {
+                // Fetch pure BM25; multi-signal reranker below applies proximity, filename,
+                // path-quality demotion, and gentle time decay cleanly without truncating strong hits.
+                "bm25(docs, 0.0, 4.0, 1.0)".to_string()
+            } else {
+                match eff_filter.sort_by {
+                    SortOrder::Relevance => format!(
+                        "(bm25(docs, 0.0, 4.0, 1.0) * (1.0 + 0.15 / (1.0 + MAX(0.0, ({now_secs:.3} - f.mtime) / 86400.0) / 90.0)))"
+                    ),
+                    _ => "bm25(docs, 0.0, 4.0, 1.0)".to_string(),
+                }
             }
         } else {
             "0.0".to_string()
@@ -2309,14 +2335,21 @@ impl Store {
             SortOrder::NameAsc => "f.path ASC",
         };
 
+        let fetch_limit = if use_multi_signal_rerank {
+            (offset.saturating_add(eff_limit)).clamp(400, 800)
+        } else {
+            eff_limit
+        };
+        let fetch_offset = if use_multi_signal_rerank { 0 } else { offset };
+
         let select_sql = format!(
-            "SELECT f.id AS id, f.path AS path, {score_expr} AS score \
+            "SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime AS mtime, f.status AS status, {score_expr} AS score \
              {from_clause} WHERE {where_sql} ORDER BY {order_expr} LIMIT ? OFFSET ?"
         );
 
-        let mut all_params = params_vec;
-        all_params.push(rusqlite::types::Value::Integer(eff_limit as i64));
-        all_params.push(rusqlite::types::Value::Integer(offset as i64));
+        let mut all_params = params_vec.clone();
+        all_params.push(rusqlite::types::Value::Integer(fetch_limit as i64));
+        all_params.push(rusqlite::types::Value::Integer(fetch_offset as i64));
 
         let mut stmt = self.conn.prepare(&select_sql).map_err(|err| {
             SearchError::Storage(AppError::with_source(
@@ -2326,13 +2359,26 @@ impl Store {
             ))
         })?;
 
+        #[derive(Clone)]
+        struct CandidateRow {
+            id: i64,
+            path: String,
+            size: u64,
+            mtime: f64,
+            status: i64,
+            score: f64,
+        }
+
         let rows = stmt
             .query_map(params_from_iter(all_params.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, f64>(2)?,
-                ))
+                Ok(CandidateRow {
+                    id: row.get::<_, i64>(0)?,
+                    path: row.get::<_, String>(1)?,
+                    size: row.get::<_, i64>(2)?.max(0) as u64,
+                    mtime: row.get::<_, f64>(3)?,
+                    status: row.get::<_, i64>(4)?,
+                    score: row.get::<_, f64>(5)?,
+                })
             })
             .map_err(|err| {
                 SearchError::Storage(AppError::with_source(
@@ -2342,33 +2388,233 @@ impl Store {
                 ))
             })?;
 
-        let highlight_terms: Vec<String> =
-            compiled_opt.map(|c| c.highlight_terms).unwrap_or_default();
-
-        let mut hits = Vec::new();
+        let mut candidates: Vec<CandidateRow> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
         for row_res in rows {
-            let (id, path, score) = row_res.map_err(|err| {
+            let row = row_res.map_err(|err| {
                 SearchError::Storage(AppError::with_source(
                     ErrorKind::Internal,
                     "read search hit row",
                     err,
                 ))
             })?;
+            if seen_ids.insert(row.id) {
+                candidates.push(row);
+            }
+        }
 
-            let (size, mtime, status) = self
-                .conn
-                .query_row(
-                    "SELECT size, mtime, status FROM files WHERE id = ?1",
-                    [id],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?.max(0) as u64,
-                            row.get::<_, f64>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    },
-                )
-                .unwrap_or((0, 0.0, STATUS_OK));
+        // Multi-signal recall & reranking for `SortOrder::Relevance`:
+        // Combines native FTS5 NEAR proximity (zero re-indexing, zero disk I/O), filename term
+        // coverage, gentle recency (1.15x), and auto-backup / WeChat cache demotion so strongly
+        // associated documents (e.g. `提醒函` adjacent to `党群工作部`) always surface at the top.
+        if use_multi_signal_rerank && !candidates.is_empty() {
+            let mut tight_near_ids: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            let mut para_near_ids: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+
+            // Helper to run an auxiliary FTS5 recall lane sharing identical metadata filters.
+            let run_aux_lane =
+                |conn: &Connection, aux_match: String, aux_limit: usize| -> Vec<CandidateRow> {
+                    if params_vec.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut aux_params = params_vec.clone();
+                    aux_params[0] = rusqlite::types::Value::Text(aux_match);
+                    aux_params.push(rusqlite::types::Value::Integer(aux_limit as i64));
+                    aux_params.push(rusqlite::types::Value::Integer(0));
+                    let Ok(mut aux_stmt) = conn.prepare(&select_sql) else {
+                        return Vec::new();
+                    };
+                    let Ok(iter) = aux_stmt.query_map(params_from_iter(aux_params.iter()), |row| {
+                        Ok(CandidateRow {
+                            id: row.get::<_, i64>(0)?,
+                            path: row.get::<_, String>(1)?,
+                            size: row.get::<_, i64>(2)?.max(0) as u64,
+                            mtime: row.get::<_, f64>(3)?,
+                            status: row.get::<_, i64>(4)?,
+                            score: row.get::<_, f64>(5)?,
+                        })
+                    }) else {
+                        return Vec::new();
+                    };
+                    iter.flatten().collect()
+                };
+
+            let append_negatives = |base: String| -> String {
+                let mut expr = base;
+                for neg in &neg_match_exprs {
+                    expr.push_str(&format!(" NOT ({neg})"));
+                }
+                expr
+            };
+
+            if near_phrases.len() >= 2 && near_phrases.len() <= 6 {
+                if let Some(ref pos) = pos_match_expr {
+                    let joined = near_phrases.join(" ");
+                    let tight_match = append_negatives(format!("({pos}) AND NEAR({joined}, 15)"));
+                    for row in run_aux_lane(&self.conn, tight_match, 200) {
+                        tight_near_ids.insert(row.id);
+                        if seen_ids.insert(row.id) {
+                            candidates.push(row);
+                        }
+                    }
+
+                    let para_match = append_negatives(format!("({pos}) AND NEAR({joined}, 60)"));
+                    for row in run_aux_lane(&self.conn, para_match, 250) {
+                        para_near_ids.insert(row.id);
+                        if seen_ids.insert(row.id) {
+                            candidates.push(row);
+                        }
+                    }
+                }
+            }
+
+            // Recall Lane 4: If result set exceeded initial BM25 pool, explicitly pull filename hits
+            // so core documents named after a query keyword never fall below the top pool.
+            if total as usize > fetch_limit && !near_phrases.is_empty() {
+                if let Some(ref pos) = pos_match_expr {
+                    let name_or = near_phrases.join(" OR ");
+                    let name_match =
+                        append_negatives(format!("({pos}) AND (name_tokens : ({name_or}))"));
+                    for row in run_aux_lane(&self.conn, name_match, 200) {
+                        if seen_ids.insert(row.id) {
+                            candidates.push(row);
+                        }
+                    }
+                }
+            }
+
+            // Deduplicate user query terms for filename coverage scoring.
+            let norm_query_terms: Vec<String> = {
+                let mut out: Vec<String> = Vec::new();
+                for raw in &highlight_terms {
+                    let t = raw.trim().trim_matches('*').to_lowercase();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let norm = crate::tokenizer::normalize_cjk_phrases(&t).into_owned();
+                    if !out.contains(&norm) {
+                        out.push(norm);
+                    }
+                }
+                out
+            };
+
+            let total_terms = norm_query_terms.len().max(1);
+            for cand in &mut candidates {
+                let low_path = cand.path.to_lowercase();
+                let fname_raw = Path::new(&cand.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&cand.path);
+                let fname_stem = Path::new(fname_raw)
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(fname_raw);
+                let fname_norm =
+                    crate::tokenizer::normalize_cjk_phrases(&fname_stem.to_lowercase())
+                        .into_owned();
+
+                // Auto-backup & chat cache demotion (never hides files, only yields priority to working docs).
+                let (path_mult, allow_recency, noise_penalty) = if fname_raw.starts_with("~$")
+                    || low_path.contains("kingsoft\\office6\\backup")
+                    || low_path.contains("kingsoft/office6/backup")
+                    || low_path.contains("\\office6\\backup\\")
+                    || low_path.contains("/office6/backup/")
+                {
+                    (0.50_f64, false, 6.0_f64)
+                } else if low_path.contains("xwechat_files")
+                    || low_path.contains("wechat files")
+                    || low_path.contains("\\backup\\")
+                    || low_path.contains("/backup/")
+                    || low_path.contains("\\backups\\")
+                    || low_path.contains("/backups/")
+                {
+                    (0.72_f64, false, 3.5_f64)
+                } else if low_path.contains("\\temp\\")
+                    || low_path.contains("/temp/")
+                    || low_path.contains("\\tmp\\")
+                    || low_path.contains("/tmp/")
+                    || low_path.contains("\\cache\\")
+                    || low_path.contains("/cache/")
+                {
+                    (0.85_f64, false, 1.5_f64)
+                } else {
+                    (1.0_f64, true, 0.0_f64)
+                };
+
+                // Gentle time decay (up to 1.15x, 90-day half-life): keeps newest revisions above
+                // older copies of the same document without letting weak 2026 noise beat strong 2024 hits.
+                let age_days = ((now_secs - cand.mtime) / 86_400.0).max(0.0);
+                let recency_mult = if allow_recency {
+                    1.0 + 0.15 / (1.0 + age_days / 90.0)
+                } else {
+                    1.0
+                };
+
+                // Multi-term proximity boost (FTS5 native NEAR position matching).
+                let prox_bonus = if tight_near_ids.contains(&cand.id) {
+                    -16.0
+                } else if para_near_ids.contains(&cand.id) {
+                    -7.0
+                } else {
+                    0.0
+                };
+
+                // Filename term coverage & prefix boost.
+                let mut matched_in_name = 0usize;
+                let mut prefix_in_name = false;
+                for term in &norm_query_terms {
+                    if fname_norm.contains(term.as_str()) {
+                        matched_in_name += 1;
+                        if fname_norm.starts_with(term.as_str()) {
+                            prefix_in_name = true;
+                        }
+                    }
+                }
+                let name_bonus = if matched_in_name == 0 {
+                    0.0
+                } else if matched_in_name >= total_terms {
+                    -24.0 - if prefix_in_name { 3.5 } else { 0.0 }
+                } else {
+                    let ratio = matched_in_name as f64 / total_terms as f64;
+                    -(6.0 + 8.0 * ratio) - if prefix_in_name { 3.5 } else { 0.0 }
+                };
+
+                let base = cand.score.min(-0.1);
+                cand.score =
+                    base * path_mult * recency_mult + prox_bonus + name_bonus + noise_penalty;
+            }
+
+            candidates.sort_by(|a, b| {
+                a.score
+                    .total_cmp(&b.score)
+                    .then_with(|| b.mtime.total_cmp(&a.mtime))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+
+            if offset >= candidates.len() {
+                candidates.clear();
+            } else {
+                candidates = candidates
+                    .into_iter()
+                    .skip(offset)
+                    .take(eff_limit)
+                    .collect();
+            }
+        }
+
+        let mut hits = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let CandidateRow {
+                id,
+                path,
+                size,
+                mtime,
+                status,
+                score,
+            } = cand;
 
             let snippet = if eff_filter.skip_heavy_snippets {
                 if status != STATUS_OK || eff_filter.name_only {
@@ -4505,6 +4751,41 @@ mod tests {
         assert!(store.roots().expect("empty roots").is_empty());
 
         drop(store);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&db_dir);
+    }
+
+    #[test]
+    fn optimize_succeeds_from_second_wal_connection_without_busy() {
+        let root = make_temp_dir("opt-wal-root");
+        let db_dir = make_temp_dir("opt-wal-db");
+        let db_path = db_dir.join("index.db");
+        for i in 0..20 {
+            fs::write(
+                root.join(format!("doc_{i}.txt")),
+                format!("预算审批制度第{i}份 测试 WAL 并发优化与空间回收"),
+            )
+            .expect("write doc");
+        }
+
+        // Primary connection remains open (simulating GUI AppState.store)
+        let mut primary = Store::open(&db_path).expect("open primary");
+        primary.add_root(&root).expect("add root");
+        primary.scan().expect("scan");
+
+        // Second independent connection executes optimize() (simulating GUI background thread)
+        let mut bg = Store::open(&db_path).expect("open bg");
+        let rep = bg.optimize().expect("optimize on second WAL connection");
+        assert!(rep.after_bytes > 0);
+        drop(bg);
+
+        // Primary connection continues searching seamlessly after VACUUM
+        let sr = primary
+            .search("预算审批", 10, 0)
+            .expect("search after vacuum");
+        assert_eq!(sr.total, 20);
+
+        drop(primary);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&db_dir);
     }

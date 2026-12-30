@@ -270,6 +270,8 @@ pub struct CompiledQuery {
     pub negatives: Vec<String>,
     /// Positive query terms used to locate context snippets.
     pub highlight_terms: Vec<String>,
+    /// Independent positive FTS5 phrase tokens suitable for `NEAR(p1 p2 ..., N)` proximity boosting.
+    pub near_phrases: Vec<String>,
 }
 
 /// Parsed abstract syntax tree node for boolean/phrase queries.
@@ -693,6 +695,7 @@ pub fn compile_query(input: &str) -> Result<CompiledQuery, QueryError> {
     let mut positives = Vec::new();
     let mut negatives = Vec::new();
     let mut highlight_terms = Vec::new();
+    let mut near_phrases = Vec::new();
 
     for part in parts {
         match part {
@@ -704,6 +707,13 @@ pub fn compile_query(input: &str) -> Result<CompiledQuery, QueryError> {
             other => {
                 collect_highlight_terms(other, &mut highlight_terms);
                 if let Some(expr) = render_positive(other)? {
+                    if matches!(other, AstNode::Term { .. })
+                        && expr.starts_with('"')
+                        && (expr.ends_with('"') || expr.ends_with("\"*"))
+                        && !near_phrases.contains(&expr)
+                    {
+                        near_phrases.push(expr.clone());
+                    }
                     positives.push(expr);
                 }
             }
@@ -724,6 +734,7 @@ pub fn compile_query(input: &str) -> Result<CompiledQuery, QueryError> {
         positive,
         negatives,
         highlight_terms,
+        near_phrases,
     })
 }
 

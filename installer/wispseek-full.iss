@@ -3,7 +3,7 @@
 
 #define AppName "WispSeek"
 #ifndef AppVersion
-  #define AppVersion "0.3.12"
+  #define AppVersion "0.3.13"
 #endif
 #define AppPublisher "WispSeek Open Source"
 #define AppExeGui "wispseek-gui.exe"

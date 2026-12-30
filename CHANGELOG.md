@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.13] — 2026-12-30 (Multi-Term Proximity Relevance Ranking & Non-Blocking Background DB Optimization)
+
+### Improved
+- **Multi-Signal Relevance Ranking with Native FTS5 `NEAR` Proximity, Filename Boost & Backup Demotion (`src/query.rs`, `src/index.rs`)**:
+  - Added multi-lane recall for `SortOrder::Relevance` (no index rebuild required on existing 800k-file databases): native FTS5 `NEAR(..., 15)` tight proximity (`-16.0`), `NEAR(..., 60)` same-paragraph proximity (`-7.0`), explicit filename-hit recall & prefix boost (`-13.5` to `-27.5`), and a 3-tier path demotion curve (`working docs > temp/cache > WeChat cache / backup > WPS office6 auto-backup / ~$`) that never hides files while preventing auto-backups from burying real documents.
+  - Tuned cross-document recency boost from `1.35x` to a balanced `1.15x` (90-day half-life) so newer revisions of the same document still rank first without letting loosely related recent spreadsheets outrank strongly associated older memos.
+  - Eliminated N+1 per-row `files` metadata lookups during search by projecting `size`, `mtime`, and `status` directly in the primary SQL join.
+  - Added `golden_07_multiterm_proximity_filename_and_backup_demotion` regression test (`tests/golden_baseline.rs`).
+
+### Fixed
+- **Non-Blocking Background "Optimize DB" & "Clear Index" (`src/bin/wispseek-gui/main.rs`, `src/index.rs`)**:
+  - Moved `ID_SET_BTN_OPTIMIZE` and `ID_SET_BTN_RESET` off the Win32 UI thread onto low-priority background threads using independent WAL connections, pausing the live watcher during `VACUUM` and notifying the UI via `WM_OPTIMIZE_DONE` / `WM_RESET_DONE` with clear progress labels (`整理中...` / `清空中...`) and scan-conflict guards—completely eliminating GUI freezes (`未响应`) on large databases.
+  - Hardened `Store::optimize()` with a 15-second `busy_timeout` and post-`VACUUM` `PRAGMA wal_checkpoint(TRUNCATE)` so WAL space is fully reclaimed and verified via `optimize_succeeds_from_second_wal_connection_without_busy`.
+
+---
+
 ## [0.3.12] — 2026-12-30 (AI-Agent-Native Read-Only MCP & CLI Upgrade: Token Budgets, Content-Hash Dedup, Parallel Batch Queries, Structured Hints, Freshness & Exit Codes)
 
 ### Added
