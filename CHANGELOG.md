@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.14] — 2026-12-31 (Zero-Blocking Main Window Close & Async UI Preference Persistence During DB Optimize)
+
+### Fixed
+- **Eliminated Main Window `X` Freeze While Optimizing DB (`src/bin/wispseek-gui/main.rs`)**:
+  - Previously, clicking the main window's `X` (`WM_CLOSE`) while background `VACUUM` / `optimize` held SQLite's exclusive write lock ran 5 synchronous `set_setting` calls inside `save_window_layout`, stalling the Win32 UI thread for up to 25 seconds (`5 × 5s busy_timeout`).
+  - Added `persist_settings_async_from_state()` so window layout, dark mode, preview font zoom, sort order, fold-versions toggle, split layout, language, and update preferences persist asynchronously off the UI thread and automatically skip write contention during `optimizing || resetting`.
+  - Updated `WM_CLOSE` to close any open Settings dialog and hide the main window immediately (`< 1 ms`) before non-blocking `try_lock()` memory trimming; `WM_OPTIMIZE_DONE` now updates the status bar without trapping a modal `MessageBoxW` behind a tray-hidden window, and `save_settings_from_dialog` guards against saving mid-`VACUUM`.
+
+---
+
 ## [0.3.13] — 2026-12-30 (Multi-Term Proximity Relevance Ranking & Non-Blocking Background DB Optimization)
 
 ### Improved

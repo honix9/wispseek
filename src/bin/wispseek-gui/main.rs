@@ -6054,9 +6054,10 @@ mod win_gui {
                 return None;
             }
             st.preview_font_pt = next_pt;
-            if let Ok(mut g) = st.store.lock() {
-                let _ = g.set_setting("ui.preview_font_pt", &next_pt.to_string());
-            }
+            persist_settings_async_from_state(
+                st,
+                vec![("ui.preview_font_pt", next_pt.to_string())],
+            );
             Some((
                 st.hwnd_preview,
                 st.hwnd_main,
@@ -6203,9 +6204,10 @@ mod win_gui {
             st.dark_mode = dark;
             st.brushes.destroy();
             st.brushes = ThemeBrushes::create(pal);
-            if let Ok(mut g) = st.store.lock() {
-                let _ = g.set_setting("ui.dark_mode", if dark { "1" } else { "0" });
-            }
+            persist_settings_async_from_state(
+                st,
+                vec![("ui.dark_mode", if dark { "1" } else { "0" }.to_string())],
+            );
             Some((
                 st.rich_edit_loaded,
                 st.hwnd_list,
@@ -6302,9 +6304,10 @@ mod win_gui {
             let st = borrow.as_mut()?;
             st.lang = lang;
             if persist {
-                if let Ok(mut g) = st.store.lock() {
-                    let _ = g.set_setting("ui.lang", lang.as_code());
-                }
+                persist_settings_async_from_state(
+                    st,
+                    vec![("ui.lang", lang.as_code().to_string())],
+                );
             }
             Some((
                 st.scanning,
@@ -6657,9 +6660,13 @@ mod win_gui {
             let st = b.as_mut()?;
             st.side_by_side = !st.side_by_side;
             let side = st.side_by_side;
-            if let Ok(mut g) = st.store.lock() {
-                let _ = g.set_setting("ui.split_layout", if side { "side" } else { "stack" });
-            }
+            persist_settings_async_from_state(
+                st,
+                vec![(
+                    "ui.split_layout",
+                    if side { "side" } else { "stack" }.to_string(),
+                )],
+            );
             Some((
                 st.hwnd_list,
                 st.hwnd_btn_layout,
@@ -7553,6 +7560,31 @@ mod win_gui {
         perform_search();
     }
 
+    /// Persists lightweight UI preferences on a background thread so the Win32 UI thread NEVER
+    /// stalls on SQLite `busy_timeout` during background `VACUUM` / `optimize` / full-disk scans.
+    fn persist_settings_async_from_state(st: &AppState, pairs: Vec<(&'static str, String)>) {
+        if pairs.is_empty() || st.optimizing || st.resetting {
+            return;
+        }
+        let db_path = st.db_path_str.clone();
+        let store_arc = Arc::clone(&st.store);
+        thread::spawn(move || {
+            if !db_path.is_empty() && db_path != ":memory:" {
+                if let Ok(mut bg) = Store::open(&db_path) {
+                    for (k, v) in pairs {
+                        let _ = bg.set_setting(k, &v);
+                    }
+                    return;
+                }
+            }
+            if let Ok(mut g) = store_arc.lock() {
+                for (k, v) in pairs {
+                    let _ = g.set_setting(k, &v);
+                }
+            }
+        });
+    }
+
     unsafe fn save_window_layout(hwnd: HWND) {
         let mut wr: RECT = zeroed();
         if GetWindowRect(hwnd, &mut wr) == 0 {
@@ -7562,16 +7594,19 @@ mod win_gui {
         let h = (wr.bottom - wr.top).clamp(540, 1600);
         STATE.with(|cell| {
             if let Some(st) = cell.borrow().as_ref() {
-                if let Ok(mut g) = st.store.lock() {
-                    let _ = g.set_setting("ui.win_w", &w.to_string());
-                    let _ = g.set_setting("ui.win_h", &h.to_string());
-                    let _ = g.set_setting("ui.splitter_pct", &st.splitter_pct.to_string());
-                    let _ = g.set_setting("ui.split_x_pct", &st.split_x_pct.to_string());
-                    let _ = g.set_setting(
-                        "ui.split_layout",
-                        if st.side_by_side { "side" } else { "stack" },
-                    );
-                }
+                persist_settings_async_from_state(
+                    st,
+                    vec![
+                        ("ui.win_w", w.to_string()),
+                        ("ui.win_h", h.to_string()),
+                        ("ui.splitter_pct", st.splitter_pct.to_string()),
+                        ("ui.split_x_pct", st.split_x_pct.to_string()),
+                        (
+                            "ui.split_layout",
+                            if st.side_by_side { "side" } else { "stack" }.to_string(),
+                        ),
+                    ],
+                );
             }
         });
     }
@@ -11805,6 +11840,36 @@ mod win_gui {
     }
 
     unsafe fn save_settings_from_dialog() {
+        let busy_warn = STATE.with(|cell| {
+            let b = cell.borrow();
+            let st = b.as_ref()?;
+            if st.optimizing || st.resetting {
+                let owner = st
+                    .settings_dlg
+                    .as_ref()
+                    .map(|d| d.hwnd)
+                    .unwrap_or(st.hwnd_main);
+                Some((
+                    owner,
+                    if st.lang.is_en() {
+                        "Index maintenance is running in the background. Please wait until it finishes before saving settings."
+                    } else {
+                        "索引库正在后台整理/清空中，请稍候完成后再保存设置。"
+                    },
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((owner, msg)) = busy_warn {
+            MessageBoxW(
+                owner,
+                to_wide(msg).as_ptr(),
+                to_wide("WispSeek").as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+            return;
+        }
         let saved = STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let Some(st) = borrow.as_mut() else {
@@ -12721,8 +12786,10 @@ mod win_gui {
         STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.preview_cache.clear();
-                if let Ok(g) = st.store.lock() {
-                    g.shrink_memory();
+                if !st.optimizing && !st.resetting {
+                    if let Ok(g) = st.store.try_lock() {
+                        g.shrink_memory();
+                    }
                 }
             }
         });
@@ -12902,9 +12969,10 @@ mod win_gui {
             let st = b.as_mut()?;
             st.update_checking = false;
             let item = st.update_check_slot.lock().ok()?.take()?;
-            if let Ok(mut g) = st.store.lock() {
-                let _ = g.set_setting("update.last_check_ts", &now_unix_secs().to_string());
-            }
+            persist_settings_async_from_state(
+                st,
+                vec![("update.last_check_ts", now_unix_secs().to_string())],
+            );
             let skipped = st
                 .store
                 .lock()
@@ -13285,9 +13353,10 @@ mod win_gui {
                         crate::facets::FacetKind::FoldVersions => {
                             st.fold_old_versions = !st.fold_old_versions;
                             let val = if st.fold_old_versions { "1" } else { "0" };
-                            if let Ok(mut g) = st.store.lock() {
-                                let _ = g.set_setting("ui.fold_versions", val);
-                            }
+                            persist_settings_async_from_state(
+                                st,
+                                vec![("ui.fold_versions", val.to_string())],
+                            );
                             apply_version_families_to_state(st);
                             st.hovered_row = -1;
                             let cnt = st.hits.len();
@@ -13591,7 +13660,7 @@ mod win_gui {
                 refresh_index_counts();
                 InvalidateRect(hwnd, null(), 0);
                 if let Some((owner, en, outcome)) = done_info {
-                    let (title, body, icon) = match outcome {
+                    let (title, body, icon, short_status) = match outcome {
                         Ok(r) => {
                             let dur = if r.elapsed_ms >= 1000.0 {
                                 format!("{:.1} s", r.elapsed_ms / 1000.0)
@@ -13608,6 +13677,10 @@ mod win_gui {
                                         format_size(r.saved_bytes)
                                     ),
                                     MB_OK | MB_ICONINFORMATION,
+                                    format!(
+                                        "Index optimized ({dur}, reclaimed {})",
+                                        format_size(r.saved_bytes)
+                                    ),
                                 )
                             } else {
                                 (
@@ -13619,6 +13692,10 @@ mod win_gui {
                                         format_size(r.saved_bytes)
                                     ),
                                     MB_OK | MB_ICONINFORMATION,
+                                    format!(
+                                        "索引库整理完成（耗时 {dur}，净释放 {}）",
+                                        format_size(r.saved_bytes)
+                                    ),
                                 )
                             }
                         }
@@ -13630,14 +13707,24 @@ mod win_gui {
                                 format!("优化失败：{e}")
                             },
                             MB_OK | MB_ICONWARNING,
+                            if en {
+                                format!("Optimization failed: {e}")
+                            } else {
+                                format!("优化失败：{e}")
+                            },
                         ),
                     };
-                    MessageBoxW(
-                        owner,
-                        to_wide(&body).as_ptr(),
-                        to_wide(title).as_ptr(),
-                        icon,
-                    );
+                    set_status_override(Some(short_status));
+                    InvalidateRect(hwnd, null(), 0);
+                    // Only show modal dialog when the window is visible (never trap a dialog behind a hidden tray window).
+                    if IsWindowVisible(owner) != 0 {
+                        MessageBoxW(
+                            owner,
+                            to_wide(&body).as_ptr(),
+                            to_wide(title).as_ptr(),
+                            icon,
+                        );
+                    }
                 }
                 0
             }
@@ -13685,9 +13772,10 @@ mod win_gui {
                 if let Some(ver) = crate::update_ui::take_skipped_version() {
                     STATE.with(|c| {
                         if let Some(st) = c.borrow_mut().as_mut() {
-                            if let Ok(mut g) = st.store.lock() {
-                                let _ = g.set_setting("update.skipped_version", &ver);
-                            }
+                            persist_settings_async_from_state(
+                                st,
+                                vec![("update.skipped_version", ver)],
+                            );
                             st.available_update = None;
                         }
                     });
@@ -13869,9 +13957,10 @@ mod win_gui {
                         let mut b = c.borrow_mut();
                         let st = b.as_mut()?;
                         st.sort_idx = idx;
-                        if let Ok(mut g) = st.store.lock() {
-                            let _ = g.set_setting("ui.sort_by", sort_idx_to_setting(idx));
-                        }
+                        persist_settings_async_from_state(
+                            st,
+                            vec![("ui.sort_by", sort_idx_to_setting(idx).to_string())],
+                        );
                         Some((st.hwnd_btn_sort, st.hwnd_header, st.lang.is_en()))
                     });
                     if let Some((hb, hh, en)) = info {
@@ -14105,9 +14194,10 @@ mod win_gui {
                             let mut b = c.borrow_mut();
                             let st = b.as_mut()?;
                             st.sort_idx = sort_idx;
-                            if let Ok(mut g) = st.store.lock() {
-                                let _ = g.set_setting("ui.sort_by", sort_idx_to_setting(sort_idx));
-                            }
+                            persist_settings_async_from_state(
+                                st,
+                                vec![("ui.sort_by", sort_idx_to_setting(sort_idx).to_string())],
+                            );
                             Some((st.hwnd_btn_sort, st.hwnd_header, st.lang.is_en()))
                         });
                         if let Some((hb, hh, en)) = info {
@@ -14155,8 +14245,18 @@ mod win_gui {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CLOSE => {
-                save_window_layout(hwnd);
+                // Hide instantly BEFORE any background layout persistence or working-set trim so
+                // clicking `X` during background VACUUM/optimize or full-disk scan is always < 1 ms.
+                let open_dlg = STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .and_then(|s| s.settings_dlg.as_ref().map(|d| d.hwnd))
+                });
+                if let Some(dlg_hwnd) = open_dlg {
+                    DestroyWindow(dlg_hwnd);
+                }
                 ShowWindow(hwnd, SW_HIDE);
+                save_window_layout(hwnd);
                 trim_idle_memory();
                 0
             }
