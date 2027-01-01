@@ -870,23 +870,77 @@ pub fn fts_tokens(text: &str) -> String {
     out.join(" ")
 }
 
+/// Emits segmented CJK sub-phrase pinyin initials & full-spellings for a single CJK run
+/// (e.g. `"年财务报表"` -> segments `["年", "财务", "报表"]` -> emits `"cwbb"`, `"caiwubaobiao"`, `"cw"`, `"bb"`).
+fn push_cjk_run_segmented_pinyin(run: &str, tokens: &mut Vec<String>) {
+    let segs = crate::cjk_seg::segment_cjk_for_fts(run);
+    if segs.len() < 2 {
+        return;
+    }
+    let seg_py: Vec<(String, String, usize)> = segs
+        .iter()
+        .map(|seg| {
+            let mut full = String::new();
+            let mut init = String::new();
+            let mut cnt = 0usize;
+            for ch in seg.chars() {
+                if let Some(py) = ch.to_pinyin() {
+                    let plain = py.plain().to_ascii_lowercase();
+                    if let Some(first) = plain.chars().next() {
+                        full.push_str(&plain);
+                        init.push(first);
+                        cnt += 1;
+                    }
+                }
+            }
+            (full, init, cnt)
+        })
+        .collect();
+
+    let n = seg_py.len();
+    for i in 0..n {
+        let mut acc_full = String::new();
+        let mut acc_init = String::new();
+        let mut acc_chars = 0usize;
+        for seg in seg_py.iter().skip(i).take(5) {
+            if seg.2 == 0 {
+                break;
+            }
+            acc_full.push_str(&seg.0);
+            acc_init.push_str(&seg.1);
+            acc_chars += seg.2;
+            if acc_chars >= 2 {
+                if !acc_init.is_empty() && !tokens.contains(&acc_init) {
+                    tokens.push(acc_init.clone());
+                }
+                if acc_chars <= 8 && !acc_full.is_empty() && !tokens.contains(&acc_full) {
+                    tokens.push(acc_full.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Tokenizes a filename into standard FTS tokens plus Chinese Pinyin full-spelling and initials
-/// so queries like `cwbb` or `caiwubaobiao` match `2026财务报表.xlsx` instantly.
+/// so queries like `cwbb` or `caiwubaobiao` match `2026财务报表.xlsx` and `丹东港2026年财务报表.xlsx` instantly.
 pub fn filename_fts_tokens(filename: &str) -> String {
     let mut tokens: Vec<String> = fts_tokens(filename)
         .split_whitespace()
         .map(str::to_string)
         .collect();
 
+    let mut run_chars = String::new();
     let mut run_full = String::new();
     let mut run_initials = String::new();
     let mut run_syllables: Vec<String> = Vec::new();
 
     let flush_pinyin = |tokens: &mut Vec<String>,
+                        chars: &mut String,
                         full: &mut String,
                         initials: &mut String,
                         syllables: &mut Vec<String>| {
         if syllables.is_empty() {
+            chars.clear();
             return;
         }
         if syllables.len() >= 2 {
@@ -896,12 +950,14 @@ pub fn filename_fts_tokens(filename: &str) -> String {
             if !initials.is_empty() && !tokens.contains(initials) {
                 tokens.push(initials.clone());
             }
+            push_cjk_run_segmented_pinyin(chars, tokens);
         }
         for syl in syllables.drain(..) {
             if !syl.is_empty() && !tokens.contains(&syl) {
                 tokens.push(syl);
             }
         }
+        chars.clear();
         full.clear();
         initials.clear();
     };
@@ -910,6 +966,7 @@ pub fn filename_fts_tokens(filename: &str) -> String {
         if let Some(py) = ch.to_pinyin() {
             let plain = py.plain().to_ascii_lowercase();
             if let Some(first) = plain.chars().next() {
+                run_chars.push(normalize_cjk_char(ch));
                 run_full.push_str(&plain);
                 run_initials.push(first);
                 run_syllables.push(plain);
@@ -917,6 +974,7 @@ pub fn filename_fts_tokens(filename: &str) -> String {
         } else {
             flush_pinyin(
                 &mut tokens,
+                &mut run_chars,
                 &mut run_full,
                 &mut run_initials,
                 &mut run_syllables,
@@ -925,12 +983,56 @@ pub fn filename_fts_tokens(filename: &str) -> String {
     }
     flush_pinyin(
         &mut tokens,
+        &mut run_chars,
         &mut run_full,
         &mut run_initials,
         &mut run_syllables,
     );
 
     tokens.join(" ")
+}
+
+/// Reports whether an ASCII alphabetic query token (e.g. `cwbb` or `caiwubaobiao`) matches
+/// the Chinese Pinyin initials or full spelling of any CJK run/sub-phrase in `fname_stem`.
+pub fn filename_matches_pinyin_query(fname_stem: &str, ascii_term: &str) -> bool {
+    let q = ascii_term.trim().to_ascii_lowercase();
+    if q.len() < 2 || q.len() > 32 || !q.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut run_chars = String::new();
+    let mut run_full = String::new();
+    let mut run_initials = String::new();
+
+    let check_run = |chars: &str, full: &str, initials: &str| -> bool {
+        if initials.len() < 2 {
+            return false;
+        }
+        if initials == q || full == q || initials.contains(&q) || full.contains(&q) {
+            return true;
+        }
+        let mut sub_tokens = Vec::new();
+        push_cjk_run_segmented_pinyin(chars, &mut sub_tokens);
+        sub_tokens.iter().any(|t| t == &q)
+    };
+
+    for ch in fname_stem.nfkc() {
+        if let Some(py) = ch.to_pinyin() {
+            let plain = py.plain().to_ascii_lowercase();
+            if let Some(first) = plain.chars().next() {
+                run_chars.push(normalize_cjk_char(ch));
+                run_full.push_str(&plain);
+                run_initials.push(first);
+            }
+        } else if !run_initials.is_empty() {
+            if check_run(&run_chars, &run_full, &run_initials) {
+                return true;
+            }
+            run_chars.clear();
+            run_full.clear();
+            run_initials.clear();
+        }
+    }
+    !run_initials.is_empty() && check_run(&run_chars, &run_full, &run_initials)
 }
 
 /// Extracts a UTF-8 safe context snippet around the first regex match in `body`.

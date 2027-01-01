@@ -5,6 +5,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.3.15] — 2027-01-02 (Deep Stability Audit, Zero UI-Thread SQLite Blocking & 19-Case Red-Team Relevance Ranking Hardening)
+
+### Improved
+- **Comprehensive Relevance Ranking & Pagination Hardening (`src/index.rs`, `src/query.rs`, `src/tokenizer.rs`, `tests/v150_ranking_redteam.rs`)**:
+  - Added 19-case adversarial office ranking, pagination, and MCP red-team test suite (`tests/v150_ranking_redteam.rs`), bringing recall & ranking accuracy from `7/19` baseline to `19/19 PASS` with zero schema/tokenizer rebuilds (`TOKENIZER_VERSION = "nfkc-cjk-seg-v2"` preserved).
+  - Widened paragraph-level `NEAR` proximity window to 120 tokens, enabled CamelCase identifier & bounded `OR`-branch `NEAR` proximity matching, and added logical AND slot counting for filename coverage.
+  - Added deterministic version maturity ranking (`终稿 > 定稿 > v2 > v1 > 终稿 (1) > 初稿`), CJK Traditional↔Simplified filename normalization, segmented CJK sub-word pinyin initials/full-pinyin filename matching, hard demotion for `~$`/`~wrl`/`.~lock.` temp lock files, and root-relative 5-tier path noise scoring that protects `WorklinkCache` and host `%TEMP%` directories.
+  - Fixed pagination consistency (`RERANK_WINDOW = 800`), moved deterministic filename CJK boundary boost pre-slice, added `name_tokens` all-terms AND recall lane + clean-path recall lane when >450 backup copies flood FTS5 candidates, and replaced 200 per-row `media_meta` N+1 queries with a single `LEFT JOIN`.
+- **MCP Dedup & Global Batch Token Budget (`src/mcp.rs`)**:
+  - Switched parallel batch search readers to `Store::open_readonly`, aligned dedup canonical path priority (`kingsoft\office6\backup > WeChat Files`) plus `(1)`/`副本` tie-break penalties, and enforced 3-stage global `total_max_tokens` capping across batch results.
+
+### Fixed
+- **Read-Only WAL Concurrency & Zero UI-Thread SQLite Blocking (`src/index.rs`, `src/bin/wispseek-gui/main.rs`)**:
+  - Added `Store::open_readonly` (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only=ON`, zero DDL/meta writes) and a read-only `already_v3` fast path in `Store::init`, eliminating hidden write-lock contention on read paths during `VACUUM`/scan.
+  - Eliminated all remaining Win32 UI-thread `.store.lock()` calls in `main.rs` (`refresh_index_counts`, `render_visual_for_current` serialized with `PDFIUM_RENDER_LOCK`, `probe_local_endpoint`, CSV export, batch archive, wake reconcile, onboarding, settings writes, and post-search history recording).
+  - Merged `Store::status()` 4 full-table scans into 1 single SQL query and restored `busy_timeout(30s)` after `Store::optimize()`.
+- **Zero Idle CPU Polling & Low-Memory Trim (`src/api.rs`, `src/watcher.rs`)**:
+  - Switched loopback API listener to blocking `accept()` with loopback self-connect wake on stop (eliminating 20/sec idle wakeups) and async `icacls`.
+  - Parked watcher on long idle waits when `pending` is empty (eliminating 12.5/sec idle wakeups), capped background SQLite cache to 1 MB, and invoked `shrink_memory()` after flush/reconcile (`~7.9 MB` visible / `~3.0 MB` tray private RAM, `0%` idle CPU).
+- **`RefCell` Re-Entrancy & GDI / `unsafe` Hygiene (`src/bin/wispseek-gui/*.rs`)**:
+  - Eliminated `RefCell` re-entrancy `panic = "abort"` risks in `diff_ui.rs`, `launcher.rs`, and `main.rs` by releasing `borrow_mut()` before synchronous Win32 calls and using `try_borrow()` in WndProc/draw paths.
+  - Restored `old_font` in custom button painters, replaced raw `*const Gdip` with `Option<Rc<Gdip>>`, added clipboard `GlobalFree` and explicit `shutdown_diff_resources()`, unified `gfx::OffscreenCanvas`, pre-resolved graphics symbols before startup, and paired `GetModuleHandleW`/`FreeLibrary` to prevent DLL refcount leaks.
+
+---
+
 ## [0.3.14] — 2026-12-31 (Zero-Blocking Main Window Close & Async UI Preference Persistence During DB Optimize)
 
 ### Fixed

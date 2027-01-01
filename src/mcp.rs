@@ -302,37 +302,59 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+fn has_duplicate_copy_suffix(fname_stem: &str) -> bool {
+    let trimmed = fname_stem.trim();
+    // Matches trailing `(1)`, `(2)`, `（1）`, `（2）`
+    if let Some(inner) = trimmed
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once('(').map(|(_, d)| d))
+        .or_else(|| {
+            trimmed
+                .strip_suffix('）')
+                .and_then(|s| s.rsplit_once('（').map(|(_, d)| d))
+        })
+    {
+        if !inner.is_empty() && inner.len() <= 3 && inner.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.ends_with(" copy")
+        || low.ends_with("-copy")
+        || low.ends_with("_copy")
+        || low.contains(" - copy")
+        || trimmed.contains("副本")
+        || trimmed.ends_with("备份")
+}
+
 fn path_noise_penalty(path: &str) -> u32 {
-    let low = path.to_ascii_lowercase();
+    let low = path.replace('\\', "/").to_ascii_lowercase();
     let mut score = 0u32;
     let fname = Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(path);
+    let fname_stem = Path::new(fname)
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fname);
     let fname_low = fname.to_ascii_lowercase();
+
     if fname_low.starts_with("~$")
-        || fname_low.contains("copy")
-        || fname.contains("副本")
-        || fname.contains("备份")
+        || fname_low.starts_with("~wrl")
+        || fname_low.starts_with(".~lock.")
     {
-        score += 4;
+        score += 20;
     }
-    if low.contains("xwechat_files") || low.contains("wechat files") {
-        score += 3;
+    if low.contains("kingsoft/office6/backup") || low.contains("/office6/backup/") {
+        score += 12;
+    } else if low.contains("xwechat_files") || low.contains("wechat files") {
+        score += 8;
+    } else if low.contains("/backup/") || low.contains("/backups/") || low.contains("/cache/") {
+        score += 5;
     }
-    if low.contains("\\backup\\")
-        || low.contains("/backup/")
-        || low.contains("\\cache\\")
-        || low.contains("/cache/")
-    {
-        score += 2;
-    }
-    if low.contains("\\temp\\")
-        || low.contains("/temp/")
-        || low.contains("\\tmp\\")
-        || low.contains("/tmp/")
-    {
-        score += 1;
+    if has_duplicate_copy_suffix(fname_stem) {
+        score += 6;
     }
     score
 }
@@ -677,13 +699,18 @@ pub fn execute_agent_search_batch(
     let n = queries.len();
     let per_query_budget = total_max_tokens.map(|b| {
         let body = b.saturating_sub(64);
-        (body / n).max(200)
+        let fair = body / n;
+        if body >= n.saturating_mul(200) {
+            fair.max(200)
+        } else {
+            fair.max(64).min(body.max(1))
+        }
     });
 
     let db_path = store.db_path_str();
     let can_parallel = n > 1 && !db_path.is_empty() && db_path != ":memory:";
 
-    let results: Vec<AgentBatchItem> = if can_parallel {
+    let mut results: Vec<AgentBatchItem> = if can_parallel {
         let worker_count = n.min(4);
         let chunk_size = n.div_ceil(worker_count);
         let mut collected: Vec<(usize, AgentBatchItem)> = Vec::with_capacity(n);
@@ -694,7 +721,7 @@ pub fn execute_agent_search_batch(
                 let start_idx = chunk_idx * chunk_size;
                 let db_str = db_path.to_string();
                 handles.push(s.spawn(move || {
-                    let opened = Store::open(&db_str);
+                    let opened = Store::open_readonly(&db_str);
                     let mut local = Vec::with_capacity(chunk.len());
                     for (j, spec) in chunk.iter().enumerate() {
                         let opts = AgentSearchOptions {
@@ -772,6 +799,110 @@ pub fn execute_agent_search_batch(
             .collect()
     };
 
+    // Enforce strict global `total_max_tokens` budget across all batch items without breaking
+    // per-query error isolation or dropping the primary hit of any matching query.
+    if let Some(budget) = total_max_tokens {
+        let calc_item_tokens = |item: &AgentBatchItem| -> usize {
+            match &item.result {
+                Some(res) => {
+                    let hits_tok: usize = res
+                        .hits
+                        .iter()
+                        .map(|h| {
+                            serde_json::to_string(h)
+                                .map(|s| estimate_tokens(&s))
+                                .unwrap_or(64)
+                        })
+                        .sum();
+                    24 + hits_tok
+                }
+                None => 40,
+            }
+        };
+
+        let mut cur_total: usize = 64 + results.iter().map(calc_item_tokens).sum::<usize>();
+
+        // Pass 1: Round-robin trim trailing hits from queries that have > 1 hit.
+        while cur_total > budget {
+            let mut trimmed_any = false;
+            for item in results.iter_mut().rev() {
+                if cur_total <= budget {
+                    break;
+                }
+                let before = calc_item_tokens(item);
+                if let Some(ref mut res) = item.result {
+                    if res.hits.len() > 1 {
+                        res.hits.pop();
+                        res.returned = res.hits.len();
+                        res.truncated = true;
+                        if res.next_offset.is_none() && res.returned < res.total {
+                            res.next_offset = Some(res.offset.saturating_add(res.returned));
+                        }
+                        trimmed_any = true;
+                    }
+                }
+                let after = calc_item_tokens(item);
+                cur_total = cur_total.saturating_sub(before.saturating_sub(after));
+            }
+            if !trimmed_any {
+                break;
+            }
+        }
+
+        // Pass 2: If still over budget with <= 1 hit per query, trim `other_paths` and shorten snippets.
+        if cur_total > budget {
+            for item in &mut results {
+                if cur_total <= budget {
+                    break;
+                }
+                let before = calc_item_tokens(item);
+                if let Some(ref mut res) = item.result {
+                    for hit in &mut res.hits {
+                        if let Some(others) = hit.other_paths.take() {
+                            let prev_omitted = hit.other_paths_omitted.unwrap_or(0);
+                            hit.other_paths_omitted = Some(prev_omitted + others.len());
+                            res.truncated = true;
+                        }
+                        if hit.snippet.chars().count() > 36 {
+                            hit.snippet = truncate_chars_clean(&hit.snippet, 36);
+                            res.truncated = true;
+                        }
+                    }
+                }
+                let after = calc_item_tokens(item);
+                cur_total = cur_total.saturating_sub(before.saturating_sub(after));
+            }
+        }
+
+        // Pass 3: Final ultra-tight snippet trim if budget is still exceeded.
+        if cur_total > budget {
+            for item in &mut results {
+                if cur_total <= budget {
+                    break;
+                }
+                let before = calc_item_tokens(item);
+                if let Some(ref mut res) = item.result {
+                    for hit in &mut res.hits {
+                        if !hit.snippet.is_empty() {
+                            hit.snippet.clear();
+                            res.truncated = true;
+                        }
+                    }
+                }
+                let after = calc_item_tokens(item);
+                cur_total = cur_total.saturating_sub(before.saturating_sub(after));
+            }
+        }
+
+        // Recompute each item's `estimated_tokens` after trimming.
+        for item in &mut results {
+            let tok = calc_item_tokens(item);
+            if let Some(ref mut res) = item.result {
+                res.estimated_tokens = tok;
+            }
+        }
+    }
+
     let total_returned: usize = results
         .iter()
         .filter_map(|r| r.result.as_ref().map(|res| res.returned))
@@ -786,7 +917,7 @@ pub fn execute_agent_search_batch(
                 r.result
                     .as_ref()
                     .map(|res| res.estimated_tokens)
-                    .unwrap_or(48)
+                    .unwrap_or(40)
             })
             .sum::<usize>();
 

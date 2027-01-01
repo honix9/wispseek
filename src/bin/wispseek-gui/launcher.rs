@@ -19,12 +19,11 @@ use windows_sys::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
-    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH,
+    HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -168,7 +167,13 @@ unsafe fn make_font(pt_px: i32, weight: i32, face: &str) -> HFONT {
 }
 
 unsafe fn apply_win11_rounded(hwnd: HWND, dark: bool) {
-    let dwm = LoadLibraryW(to_wide("dwmapi.dll").as_ptr());
+    let w = to_wide("dwmapi.dll");
+    let mut owned = false;
+    let mut dwm = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(w.as_ptr());
+    if dwm.is_null() {
+        dwm = LoadLibraryW(w.as_ptr());
+        owned = !dwm.is_null();
+    }
     if dwm.is_null() {
         return;
     }
@@ -180,6 +185,9 @@ unsafe fn apply_win11_rounded(hwnd: HWND, dark: bool) {
         // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
         let round: u32 = 2;
         let _ = f(hwnd, 33, &round as *const _ as *const _, 4);
+    }
+    if owned {
+        windows_sys::Win32::Foundation::FreeLibrary(dwm);
     }
 }
 
@@ -316,37 +324,36 @@ pub unsafe fn hide() {
 
 /// Destroys the Quick Launcher window & GDI resources on app shutdown.
 pub unsafe fn destroy() {
-    QL_STATE.with(|c| {
-        if let Some(mut st) = c.borrow_mut().take() {
-            if !st.hwnd.is_null() {
-                DestroyWindow(st.hwnd);
-            }
-            if !st.bg_brush.is_null() {
-                DeleteObject(st.bg_brush as HGDIOBJ);
-            }
-            for f in [
-                st.font_search,
-                st.font_body,
-                st.font_bold,
-                st.font_small,
-                st.font_badge,
-            ] {
-                if !f.is_null() {
-                    DeleteObject(f as HGDIOBJ);
-                }
-            }
-            st.gdip = None;
+    // Release RefMut guard BEFORE calling DestroyWindow, which synchronously dispatches
+    // WM_ACTIVATE / WM_DESTROY back into ql_wnd_proc!
+    let taken = QL_STATE.with(|c| c.borrow_mut().take());
+    if let Some(mut st) = taken {
+        if !st.hwnd.is_null() {
+            DestroyWindow(st.hwnd);
         }
-    });
+        if !st.bg_brush.is_null() {
+            DeleteObject(st.bg_brush as HGDIOBJ);
+        }
+        for f in [
+            st.font_search,
+            st.font_body,
+            st.font_bold,
+            st.font_small,
+            st.font_badge,
+        ] {
+            if !f.is_null() {
+                DeleteObject(f as HGDIOBJ);
+            }
+        }
+        st.gdip = None;
+    }
 }
 
 /// Updates Quick Launcher theme & language when main settings change.
 pub unsafe fn sync_appearance(dark_mode: bool, en: bool) {
-    QL_STATE.with(|c| {
+    let handles = QL_STATE.with(|c| {
         let mut b = c.borrow_mut();
-        let Some(st) = b.as_mut() else {
-            return;
-        };
+        let st = b.as_mut()?;
         st.dark_mode = dark_mode;
         st.en = en;
         let pal = palette(dark_mode);
@@ -354,15 +361,18 @@ pub unsafe fn sync_appearance(dark_mode: bool, en: bool) {
             DeleteObject(st.bg_brush as HGDIOBJ);
         }
         st.bg_brush = CreateSolidBrush(pal.surface_elevated);
-        apply_win11_rounded(st.hwnd, dark_mode);
+        Some((st.hwnd, st.hwnd_edit))
+    });
+    if let Some((hwnd, hwnd_edit)) = handles {
+        apply_win11_rounded(hwnd, dark_mode);
         let cue = to_wide(if en {
             "Type & press Enter to search · Enter again to open · Tab workbench · Esc hide"
         } else {
             "输入关键词按 Enter 搜索 · 再按 Enter 直开 · Tab 展开工作台 · Esc 隐藏"
         });
-        SendMessageW(st.hwnd_edit, EM_SETCUEBANNER_VAL, 1, cue.as_ptr() as isize);
-        InvalidateRect(st.hwnd, null(), 1);
-    });
+        SendMessageW(hwnd_edit, EM_SETCUEBANNER_VAL, 1, cue.as_ptr() as isize);
+        InvalidateRect(hwnd, null(), 1);
+    }
 }
 
 /// Toggles the Spotlight-style Quick Launcher bar on `Alt+Q`.
@@ -370,6 +380,7 @@ pub unsafe fn sync_appearance(dark_mode: bool, en: bool) {
 pub unsafe fn toggle(
     hwnd_main: HWND,
     store: Arc<Mutex<Store>>,
+    db_path: String,
     dark_mode: bool,
     en: bool,
     dpi: i32,
@@ -386,7 +397,7 @@ pub unsafe fn toggle(
     let dialog_target =
         detect_foreground_file_dialog(hwnd_main, existing_hwnd.unwrap_or(null_mut()));
 
-    ensure_created(hwnd_main, store, dark_mode, en, dpi);
+    ensure_created(hwnd_main, store, db_path, dark_mode, en, dpi);
 
     let show_info = QL_STATE.with(|c| {
         let mut b = c.borrow_mut();
@@ -421,6 +432,7 @@ pub unsafe fn toggle(
 unsafe fn ensure_created(
     hwnd_main: HWND,
     store: Arc<Mutex<Store>>,
+    db_path: String,
     dark_mode: bool,
     en: bool,
     dpi: i32,
@@ -502,12 +514,6 @@ unsafe fn ensure_created(
         ql_edit_subclass_proc as *const () as usize as isize,
     );
     ORIG_QL_EDIT_PROC.store(prev as usize, Ordering::Relaxed);
-
-    let db_path = store
-        .lock()
-        .ok()
-        .map(|g| g.db_path().to_string())
-        .unwrap_or_default();
 
     QL_STATE.with(|c| {
         *c.borrow_mut() = Some(QuickLauncherState {
@@ -603,26 +609,29 @@ unsafe fn reposition_and_resize(hwnd: HWND, dpi: i32, hit_count: usize) {
         h,
         SWP_SHOWWINDOW | SWP_NOACTIVATE,
     );
-    QL_STATE.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            let btn_w = dip(124, dpi);
-            st.rc_expand_btn = RECT {
-                left: w - btn_w - dip(14, dpi),
-                top: dip(16, dpi),
-                right: w - dip(14, dpi),
-                bottom: dip(48, dpi),
-            };
-            let edit_w = (st.rc_expand_btn.left - dip(60, dpi)).max(dip(200, dpi));
-            MoveWindow(
-                st.hwnd_edit,
-                dip(48, dpi),
-                dip(18, dpi),
-                edit_w,
-                dip(28, dpi),
-                1,
-            );
-        }
+    let edit_move = QL_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut()?;
+        let btn_w = dip(124, dpi);
+        st.rc_expand_btn = RECT {
+            left: w - btn_w - dip(14, dpi),
+            top: dip(16, dpi),
+            right: w - dip(14, dpi),
+            bottom: dip(48, dpi),
+        };
+        let edit_w = (st.rc_expand_btn.left - dip(60, dpi)).max(dip(200, dpi));
+        Some((st.hwnd_edit, edit_w))
     });
+    if let Some((hwnd_edit, edit_w)) = edit_move {
+        MoveWindow(
+            hwnd_edit,
+            dip(48, dpi),
+            dip(18, dpi),
+            edit_w,
+            dip(28, dpi),
+            1,
+        );
+    }
 }
 
 unsafe fn run_quick_search_async() {
@@ -689,9 +698,9 @@ unsafe fn run_quick_search_async() {
         let hl_terms = compile_query(&trimmed)
             .map(|c| c.highlight_terms)
             .unwrap_or_default();
-        // Use a dedicated SQLite WAL reader connection so Quick Launcher never blocks on index writes.
+        // Use a dedicated read-only SQLite WAL reader connection so Quick Launcher never blocks on index writes.
         let res = if !db_path.is_empty() && db_path != ":memory:" {
-            Store::open(&db_path)
+            Store::open_readonly(&db_path)
                 .ok()
                 .and_then(|s| s.search_filtered(&trimmed, MAX_QL_HITS, 0, &filter).ok())
                 .or_else(|| {
@@ -927,12 +936,16 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
     let cw = (cr.right - cr.left).max(1);
     let ch = (cr.bottom - cr.top).max(1);
 
-    let mem_dc = CreateCompatibleDC(hdc);
-    let mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
-    let old_bmp = SelectObject(mem_dc, mem_bmp as HGDIOBJ);
+    let Some(canvas) = crate::gfx::OffscreenCanvas::new(hdc, &cr) else {
+        EndPaint(hwnd, &ps);
+        return;
+    };
+    let mem_dc = canvas.mem_dc;
 
     QL_STATE.with(|c| {
-        let b = c.borrow();
+        let Ok(b) = c.try_borrow() else {
+            return;
+        };
         let Some(st) = b.as_ref() else {
             return;
         };
@@ -1346,10 +1359,7 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
         }
     });
 
-    BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(mem_bmp as HGDIOBJ);
-    DeleteDC(mem_dc);
+    canvas.present();
     EndPaint(hwnd, &ps);
 }
 
@@ -1380,7 +1390,10 @@ unsafe extern "system" fn ql_wnd_proc(
         WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
             QL_STATE.with(|c| {
-                if let Some(st) = c.borrow().as_ref() {
+                let Ok(b) = c.try_borrow() else {
+                    return 0;
+                };
+                if let Some(st) = b.as_ref() {
                     let pal = palette(st.dark_mode);
                     SetTextColor(hdc, pal.ink_primary as COLORREF);
                     SetBkMode(hdc, TRANSPARENT as i32);
@@ -1431,10 +1444,10 @@ unsafe extern "system" fn ql_wnd_proc(
             let active = wparam & 0xFFFF;
             if active == WA_INACTIVE {
                 let suppress = QL_STATE.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .map(|s| s.suppress_deactivate)
-                        .unwrap_or(false)
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|s| s.suppress_deactivate))
+                        .unwrap_or(true)
                 });
                 if !suppress {
                     ShowWindow(hwnd, SW_HIDE);

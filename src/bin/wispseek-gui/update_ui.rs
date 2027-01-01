@@ -15,11 +15,11 @@ use std::thread;
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
@@ -756,7 +756,13 @@ pub fn take_skipped_version() -> Option<String> {
 }
 
 unsafe fn apply_dwm_dark_titlebar(hwnd: HWND, dark: bool) {
-    let dwmapi = LoadLibraryW(to_wide("dwmapi.dll").as_ptr());
+    let w = to_wide("dwmapi.dll");
+    let mut owned = false;
+    let mut dwmapi = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(w.as_ptr());
+    if dwmapi.is_null() {
+        dwmapi = LoadLibraryW(w.as_ptr());
+        owned = !dwmapi.is_null();
+    }
     if dwmapi.is_null() {
         return;
     }
@@ -771,6 +777,9 @@ unsafe fn apply_dwm_dark_titlebar(hwnd: HWND, dark: bool) {
             (&val as *const i32).cast(),
             size_of::<i32>() as u32,
         );
+    }
+    if owned {
+        windows_sys::Win32::Foundation::FreeLibrary(dwmapi);
     }
 }
 
@@ -1254,7 +1263,7 @@ unsafe fn draw_update_button(dis: &DRAWITEMSTRUCT) {
         ) as usize;
         SetBkMode(dis.hDC, TRANSPARENT as i32);
         SetTextColor(dis.hDC, text_clr);
-        SelectObject(
+        let old_font = SelectObject(
             dis.hDC,
             if is_primary {
                 st.font_bold
@@ -1270,6 +1279,9 @@ unsafe fn draw_update_button(dis: &DRAWITEMSTRUCT) {
             &mut trc,
             DT_SINGLELINE | DT_VCENTER | 0x0001 | DT_NOPREFIX, // DT_CENTER = 1
         );
+        if !old_font.is_null() {
+            SelectObject(dis.hDC, old_font);
+        }
     });
 }
 
@@ -1279,9 +1291,10 @@ unsafe fn paint_update_dialog(hwnd: HWND, hdc_screen: HDC) {
     let w = crc.right.max(1);
     let h = crc.bottom.max(1);
 
-    let mem_dc = CreateCompatibleDC(hdc_screen);
-    let mem_bmp = CreateCompatibleBitmap(hdc_screen, w, h);
-    let old_bmp = SelectObject(mem_dc, mem_bmp as HGDIOBJ);
+    let Some(canvas) = crate::gfx::OffscreenCanvas::new(hdc_screen, &crc) else {
+        return;
+    };
+    let mem_dc = canvas.mem_dc;
 
     UPD_STATE.with(|c| {
         let Ok(b) = c.try_borrow() else { return };
@@ -1476,10 +1489,7 @@ unsafe fn paint_update_dialog(hwnd: HWND, hdc_screen: HDC) {
         }
     });
 
-    BitBlt(hdc_screen, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(mem_bmp as HGDIOBJ);
-    DeleteDC(mem_dc);
+    canvas.present();
 }
 
 unsafe extern "system" fn update_wnd_proc(

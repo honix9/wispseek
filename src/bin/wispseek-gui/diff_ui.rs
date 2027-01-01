@@ -16,13 +16,13 @@ use std::thread;
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentExPointW,
-    GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, RedrawWindow, SelectObject, SetBkMode,
-    SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER,
+    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentExPointW, GetTextExtentPoint32W,
+    InvalidateRect, LineTo, MoveToEx, RedrawWindow, SelectObject, SetBkMode, SetTextColor,
+    UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_NORMAL,
     FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN, RDW_ERASE,
-    RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
+    RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -107,11 +107,21 @@ const OFN_EXPLORER: u32 = 0x0008_0000;
 /// Opens a native Windows file picker filtered for WispSeek-supported documents.
 pub unsafe fn pick_diff_file_dialog(owner: HWND, en: bool) -> Option<PathBuf> {
     let dll_w = to_wide("comdlg32.dll");
-    let hmod = LoadLibraryW(dll_w.as_ptr());
+    let mut owned = false;
+    let mut hmod = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(dll_w.as_ptr());
+    if hmod.is_null() {
+        hmod = LoadLibraryW(dll_w.as_ptr());
+        owned = !hmod.is_null();
+    }
     if hmod.is_null() {
         return None;
     }
-    let sym = GetProcAddress(hmod, c"GetOpenFileNameW".as_ptr().cast())?;
+    let Some(sym) = GetProcAddress(hmod, c"GetOpenFileNameW".as_ptr().cast()) else {
+        if owned {
+            windows_sys::Win32::Foundation::FreeLibrary(hmod);
+        }
+        return None;
+    };
     type FnGetOpenFileNameW = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
     let get_open: FnGetOpenFileNameW = std::mem::transmute(sym);
 
@@ -138,16 +148,23 @@ pub unsafe fn pick_diff_file_dialog(owner: HWND, en: bool) -> Option<PathBuf> {
     ofn.lpstr_title = title_w.as_ptr();
     ofn.flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
 
-    if get_open(&mut ofn) != 0 {
+    let res = if get_open(&mut ofn) != 0 {
         let end = file_buf
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(file_buf.len());
         if end > 0 {
-            return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])));
+            Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if owned {
+        windows_sys::Win32::Foundation::FreeLibrary(hmod);
     }
-    None
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -323,6 +340,22 @@ unsafe fn take_or_init_diff_gdip() -> Option<Gdip> {
         .or_else(|| Gdip::init())
 }
 
+/// Explicitly releases cached Diff window GDI+ resources on main window shutdown
+/// so `GdiplusShutdown`/`FreeLibrary` never execute inside TLS destructors under loader lock.
+pub unsafe fn shutdown_diff_resources() {
+    let hwnd = DIFF_STATE.with(|c| c.try_borrow().ok().and_then(|b| b.as_ref().map(|s| s.hwnd)));
+    if let Some(h) = hwnd {
+        if !h.is_null() {
+            DestroyWindow(h);
+        }
+    }
+    DIFF_GDIP_CACHE.with(|cache| {
+        if let Ok(mut b) = cache.try_borrow_mut() {
+            let _ = b.take();
+        }
+    });
+}
+
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
@@ -366,7 +399,12 @@ fn worker_exe_path() -> Option<PathBuf> {
 
 unsafe fn apply_dwm_dark(hwnd: HWND, dark: bool) {
     let dll_w = to_wide("dwmapi.dll");
-    let hmod = LoadLibraryW(dll_w.as_ptr());
+    let mut owned = false;
+    let mut hmod = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(dll_w.as_ptr());
+    if hmod.is_null() {
+        hmod = LoadLibraryW(dll_w.as_ptr());
+        owned = !hmod.is_null();
+    }
     if hmod.is_null() {
         return;
     }
@@ -380,6 +418,9 @@ unsafe fn apply_dwm_dark(hwnd: HWND, dark: bool) {
             (&val as *const i32).cast(),
             size_of::<i32>() as u32,
         );
+    }
+    if owned {
+        windows_sys::Win32::Foundation::FreeLibrary(hmod);
     }
 }
 
@@ -396,7 +437,11 @@ unsafe fn copy_string_to_clipboard(hwnd: HWND, text: &str) {
         if !ptr.is_null() {
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             GlobalUnlock(hmem);
-            let _ = SetClipboardData(13 /* CF_UNICODETEXT */, hmem);
+            if SetClipboardData(13 /* CF_UNICODETEXT */, hmem).is_null() {
+                windows_sys::Win32::Foundation::GlobalFree(hmem);
+            }
+        } else {
+            windows_sys::Win32::Foundation::GlobalFree(hmem);
         }
     }
     let _ = CloseClipboard();
@@ -1054,18 +1099,15 @@ unsafe fn layout_diff_window(hwnd: HWND) {
 }
 
 unsafe fn rebuild_canvas_layout() {
-    DIFF_STATE.with(|c| {
+    let sb_info = DIFF_STATE.with(|c| {
         let mut b = c.borrow_mut();
-        let Some(st) = b.as_mut() else {
-            return;
-        };
+        let st = b.as_mut()?;
         st.blocks.clear();
         st.hunk_block_y.clear();
         st.content_height = 0;
 
         let Some(report) = st.report.as_ref() else {
-            sync_scrollbar(st);
-            return;
+            return Some(compute_scrollbar_info(st));
         };
 
         let mut crc: RECT = zeroed();
@@ -1285,8 +1327,11 @@ unsafe fn rebuild_canvas_layout() {
         DeleteDC(hdc);
 
         st.content_height = y + dip(24, d);
-        sync_scrollbar(st);
+        Some(compute_scrollbar_info(st))
     });
+    if let Some((hc, si)) = sb_info {
+        SetScrollInfo(hc, SB_VERT, &si, 1);
+    }
 }
 
 /// Wraps a UTF-8 string into visual lines fitting `max_px` using Win32 `GetTextExtentExPointW`,
@@ -1397,7 +1442,7 @@ fn slice_segments(
     segs
 }
 
-unsafe fn sync_scrollbar(st: &mut DiffWindowState) {
+unsafe fn compute_scrollbar_info(st: &mut DiffWindowState) -> (HWND, SCROLLINFO) {
     let mut crc: RECT = zeroed();
     GetClientRect(st.hwnd_canvas, &mut crc);
     let view_h = (crc.bottom - crc.top).max(1);
@@ -1413,7 +1458,7 @@ unsafe fn sync_scrollbar(st: &mut DiffWindowState) {
         nPos: st.scroll_y,
         nTrackPos: 0,
     };
-    SetScrollInfo(st.hwnd_canvas, SB_VERT, &si, 1);
+    (st.hwnd_canvas, si)
 }
 
 unsafe fn jump_to_hunk(target_idx: usize) {
@@ -1427,10 +1472,11 @@ unsafe fn jump_to_hunk(target_idx: usize) {
         st.active_hunk = idx;
         let y = (st.hunk_block_y[idx] - dip(28, st.dpi)).max(0);
         st.scroll_y = y;
-        sync_scrollbar(st);
-        Some((st.hwnd, st.hwnd_canvas))
+        let (hc, si) = compute_scrollbar_info(st);
+        Some((st.hwnd, hc, si))
     });
-    if let Some((hmain, hcan)) = changed {
+    if let Some((hmain, hcan, si)) = changed {
+        SetScrollInfo(hcan, SB_VERT, &si, 1);
         InvalidateRect(hmain, null(), 0);
         InvalidateRect(hcan, null(), 0);
     }
@@ -1692,21 +1738,21 @@ unsafe fn handle_diff_command(hwnd: HWND, id: usize) {
         ID_DIFF_PREV_HUNK => step_hunk(false),
         ID_DIFF_NEXT_HUNK => step_hunk(true),
         ID_DIFF_COPY_MD => {
-            let md = DIFF_STATE.with(|c| {
+            let copied = DIFF_STATE.with(|c| {
                 let mut b = c.borrow_mut();
                 let st = b.as_mut()?;
                 let md = st.report.as_ref()?.to_markdown(st.en);
                 st.copy_flashed = true;
-                let lbl = to_wide(if st.en {
+                Some((md, st.hwnd_btn_copy_md, st.en))
+            });
+            if let Some((md, hbtn, is_en)) = copied {
+                let lbl = to_wide(if is_en {
                     "✓ Copied"
                 } else {
                     "✓ 已复制报告"
                 });
-                SetWindowTextW(st.hwnd_btn_copy_md, lbl.as_ptr());
-                InvalidateRect(st.hwnd_btn_copy_md, null(), 0);
-                Some(md)
-            });
-            if let Some(md) = md {
+                SetWindowTextW(hbtn, lbl.as_ptr());
+                InvalidateRect(hbtn, null(), 0);
                 copy_string_to_clipboard(hwnd, &md);
                 SetTimer(hwnd, TIMER_COPY_FLASH, 1800, None);
             }
@@ -1725,14 +1771,18 @@ unsafe fn paint_diff_chrome(hwnd: HWND) {
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
     let w = (rc.right - rc.left).max(1);
-    let h = (rc.bottom - rc.top).max(1);
+    let _h = (rc.bottom - rc.top).max(1);
 
-    let mem_dc = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, w, h);
-    let old_bmp = SelectObject(mem_dc, bmp as HGDIOBJ);
+    let Some(canvas) = crate::gfx::OffscreenCanvas::new(hdc, &rc) else {
+        EndPaint(hwnd, &ps);
+        return;
+    };
+    let mem_dc = canvas.mem_dc;
 
     DIFF_STATE.with(|c| {
-        let b = c.borrow();
+        let Ok(b) = c.try_borrow() else {
+            return;
+        };
         let Some(st) = b.as_ref() else {
             return;
         };
@@ -1830,10 +1880,7 @@ unsafe fn paint_diff_chrome(hwnd: HWND) {
         }
     });
 
-    BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(bmp as HGDIOBJ);
-    DeleteDC(mem_dc);
+    canvas.present();
     EndPaint(hwnd, &ps);
 }
 
@@ -2045,7 +2092,9 @@ unsafe fn paint_stats_strip(
 
 unsafe fn draw_diff_button(dis: &DRAWITEMSTRUCT) {
     DIFF_STATE.with(|c| {
-        let b = c.borrow();
+        let Ok(b) = c.try_borrow() else {
+            return;
+        };
         let Some(st) = b.as_ref() else {
             return;
         };
@@ -2152,7 +2201,7 @@ unsafe fn draw_diff_button(dis: &DRAWITEMSTRUCT) {
         ) as usize;
         if len > 0 {
             SetBkMode(dis.hDC, TRANSPARENT as i32);
-            SelectObject(
+            let old_font = SelectObject(
                 dis.hDC,
                 (if is_primary || is_seg_active || is_toggle_on {
                     st.font_bold
@@ -2169,6 +2218,9 @@ unsafe fn draw_diff_button(dis: &DRAWITEMSTRUCT) {
                 &mut tr,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+            if !old_font.is_null() {
+                SelectObject(dis.hDC, old_font);
+            }
         }
     });
 }
@@ -2262,14 +2314,14 @@ unsafe fn scroll_canvas_by(delta: i32) {
 }
 
 unsafe fn scroll_canvas_to(y: i32) {
-    let hc = DIFF_STATE.with(|c| {
+    let sb = DIFF_STATE.with(|c| {
         let mut b = c.borrow_mut();
         let st = b.as_mut()?;
         st.scroll_y = y;
-        sync_scrollbar(st);
-        Some(st.hwnd_canvas)
+        Some(compute_scrollbar_info(st))
     });
-    if let Some(h) = hc {
+    if let Some((h, si)) = sb {
+        SetScrollInfo(h, SB_VERT, &si, 1);
         InvalidateRect(h, null(), 0);
     }
 }
@@ -2282,12 +2334,16 @@ unsafe fn paint_diff_canvas(hwnd: HWND) {
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
 
-    let mem_dc = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, w, h);
-    let old_bmp = SelectObject(mem_dc, bmp as HGDIOBJ);
+    let Some(canvas) = crate::gfx::OffscreenCanvas::new(hdc, &rc) else {
+        EndPaint(hwnd, &ps);
+        return;
+    };
+    let mem_dc = canvas.mem_dc;
 
     DIFF_STATE.with(|c| {
-        let b = c.borrow();
+        let Ok(b) = c.try_borrow() else {
+            return;
+        };
         let Some(st) = b.as_ref() else {
             return;
         };
@@ -2679,10 +2735,7 @@ unsafe fn paint_diff_canvas(hwnd: HWND) {
         }
     });
 
-    BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(bmp as HGDIOBJ);
-    DeleteDC(mem_dc);
+    canvas.present();
     EndPaint(hwnd, &ps);
 }
 

@@ -19,7 +19,7 @@
   <a href="THIRD_PARTY.md">第三方许可</a>
 </p>
 
-> **当前版本（`v0.3.14`）**：纯本地 Windows 原生桌面全文检索工作台 + 面向 AI Agent 优化的纯只读 CLI/MCP。基于真无冗余内容表 FTS5（`content='', contentless_delete=1`）与多词 `NEAR` 词距强关联精排、原生零自旋 Windows IOCP 目录监控、全程零阻塞后台索引库优化与 UI 偏好落盘、MS-DOC PieceTable + GBK RTF + PDFium/OCR 全格式解析、常驻隔离子进程池、四通道分级建库、多版本折叠与一键「比对旧版」、压缩包内文档完整预览、Token 预算控制 / 副本哈希去重 / 并行批量检索 MCP & CLI，以及零限流 Ed25519 离线验签的国内 CDN 可选更新。
+> **当前版本（`v0.3.15`）**：纯本地 Windows 原生桌面全文检索工作台 + 面向 AI Agent 优化的纯只读 CLI/MCP。基于真无冗余内容表 FTS5（`content='', contentless_delete=1`）与多词 `NEAR` 词距/版本成熟度/文件名加权精排、纯只读 WAL 并发与零自旋 Windows IOCP 目录监控、UI 主线程零 SQLite 阻塞、MS-DOC PieceTable + GBK RTF + PDFium/OCR 全格式解析、常驻隔离子进程池、四通道分级建库、多版本折叠与一键「比对旧版」、压缩包内文档完整预览、Token 预算控制 / 副本哈希去重 / 并行批量检索 MCP & CLI，以及零限流 Ed25519 离线验签的国内 CDN 可选更新。
 
 ---
 
@@ -54,7 +54,7 @@
 
 ---
 
-## 版本选择（Windows，`v0.3.14`）
+## 版本选择（Windows，`v0.3.15`）
 
 | 版本 | 安装包 | 便携 zip | 说明 |
 |---|---:|---:|---|
@@ -85,7 +85,7 @@
 
 1. **运行前先核对校验值**（对照 Release 中的 `SHA256SUMS.txt` 与 Ed25519 签名 `SHA256SUMS.txt.sig`）：
    ```powershell
-   Get-FileHash .\WispSeek-Setup-0.3.14-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.3.15-x64-Full.exe -Algorithm SHA256
    ```
 2. **确认哈希一致后放行**：在 SmartScreen 弹窗点击 **更多信息** → **仍要运行**。
 3. **更放心的方式**：随时从源码自行编译：`cargo build --release`。

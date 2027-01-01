@@ -97,6 +97,25 @@ impl Gdip {
         }
         let startup: FnStartup = sym!("GdiplusStartup", FnStartup);
         let shutdown: FnShutdown = sym!("GdiplusShutdown", FnShutdown);
+        let create_from_hdc: FnCreateFromHdc = sym!("GdipCreateFromHDC", FnCreateFromHdc);
+        let delete_graphics: FnDeleteGraphics = sym!("GdipDeleteGraphics", FnDeleteGraphics);
+        let set_smoothing: FnSetSmoothing = sym!("GdipSetSmoothingMode", FnSetSmoothing);
+        let create_solid_fill: FnCreateSolidFill = sym!("GdipCreateSolidFill", FnCreateSolidFill);
+        let delete_brush: FnDeleteBrush = sym!("GdipDeleteBrush", FnDeleteBrush);
+        let create_pen1: FnCreatePen1 = sym!("GdipCreatePen1", FnCreatePen1);
+        let delete_pen: FnDeletePen = sym!("GdipDeletePen", FnDeletePen);
+        let create_path: FnCreatePath = sym!("GdipCreatePath", FnCreatePath);
+        let add_path_arc: FnAddPathArc = sym!("GdipAddPathArc", FnAddPathArc);
+        let close_path_figure: FnClosePathFigure = sym!("GdipClosePathFigure", FnClosePathFigure);
+        let delete_path: FnDeletePath = sym!("GdipDeletePath", FnDeletePath);
+        let fill_path: FnFillPath = sym!("GdipFillPath", FnFillPath);
+        let draw_path: FnDrawPath = sym!("GdipDrawPath", FnDrawPath);
+        let draw_line: FnDrawLine = sym!("GdipDrawLine", FnDrawLine);
+        let draw_ellipse: FnDrawEllipse = sym!("GdipDrawEllipse", FnDrawEllipse);
+        let fill_ellipse: FnFillEllipse = sym!("GdipFillEllipse", FnFillEllipse);
+        let set_pen_cap = GetProcAddress(module, c"GdipSetPenLineCap197819".as_ptr().cast())
+            .map(|p| std::mem::transmute::<FarProc, FnSetPenCap>(p));
+
         let input = GdiplusStartupInput {
             gdiplus_version: 1,
             debug_event_callback: null(),
@@ -109,30 +128,27 @@ impl Gdip {
             return None;
         }
 
-        let set_pen_cap = GetProcAddress(module, c"GdipSetPenLineCap197819".as_ptr().cast())
-            .map(|p| std::mem::transmute::<FarProc, FnSetPenCap>(p));
-
         Some(Self {
             module,
             token,
             shutdown,
-            create_from_hdc: sym!("GdipCreateFromHDC", FnCreateFromHdc),
-            delete_graphics: sym!("GdipDeleteGraphics", FnDeleteGraphics),
-            set_smoothing: sym!("GdipSetSmoothingMode", FnSetSmoothing),
-            create_solid_fill: sym!("GdipCreateSolidFill", FnCreateSolidFill),
-            delete_brush: sym!("GdipDeleteBrush", FnDeleteBrush),
-            create_pen1: sym!("GdipCreatePen1", FnCreatePen1),
+            create_from_hdc,
+            delete_graphics,
+            set_smoothing,
+            create_solid_fill,
+            delete_brush,
+            create_pen1,
             set_pen_cap,
-            delete_pen: sym!("GdipDeletePen", FnDeletePen),
-            create_path: sym!("GdipCreatePath", FnCreatePath),
-            add_path_arc: sym!("GdipAddPathArc", FnAddPathArc),
-            close_path_figure: sym!("GdipClosePathFigure", FnClosePathFigure),
-            delete_path: sym!("GdipDeletePath", FnDeletePath),
-            fill_path: sym!("GdipFillPath", FnFillPath),
-            draw_path: sym!("GdipDrawPath", FnDrawPath),
-            draw_line: sym!("GdipDrawLine", FnDrawLine),
-            draw_ellipse: sym!("GdipDrawEllipse", FnDrawEllipse),
-            fill_ellipse: sym!("GdipFillEllipse", FnFillEllipse),
+            delete_pen,
+            create_path,
+            add_path_arc,
+            close_path_figure,
+            delete_path,
+            fill_path,
+            draw_path,
+            draw_line,
+            draw_ellipse,
+            fill_ellipse,
         })
     }
 

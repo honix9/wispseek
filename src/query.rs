@@ -272,6 +272,10 @@ pub struct CompiledQuery {
     pub highlight_terms: Vec<String>,
     /// Independent positive FTS5 phrase tokens suitable for `NEAR(p1 p2 ..., N)` proximity boosting.
     pub near_phrases: Vec<String>,
+    /// Per-AND-slot alternative FTS5 phrases (supports camelCase & `OR` groups in `NEAR` recall).
+    pub near_groups: Vec<Vec<String>>,
+    /// Per-AND-slot raw user terms for accurate logical filename-coverage scoring (prevents `OR` dilution).
+    pub logical_term_groups: Vec<Vec<String>>,
 }
 
 /// Parsed abstract syntax tree node for boolean/phrase queries.
@@ -686,6 +690,77 @@ fn collect_highlight_terms(node: &AstNode, out: &mut Vec<String>) {
     }
 }
 
+fn collect_near_phrases_for_node(node: &AstNode, out: &mut Vec<String>) {
+    match node {
+        AstNode::Term { text, .. } => {
+            if out.len() >= 6 {
+                return;
+            }
+            if !text.contains('*') {
+                let toks = tokenize(text);
+                if toks.is_empty() {
+                    return;
+                }
+                let cjk_tail_prefix = text.chars().count() >= 3
+                    && text.chars().all(crate::tokenizer::is_cjk)
+                    && toks.len() >= 2
+                    && toks.last().is_some_and(|t| t.chars().count() == 1);
+                let suffix = if cjk_tail_prefix { "*" } else { "" };
+                if toks.len() == 1 {
+                    let exact = format!("\"{}\"{suffix}", escape_fts_token(&toks[0]));
+                    if !out.contains(&exact) {
+                        out.push(exact);
+                    }
+                    if let Some(parts) = crate::tokenizer::split_camel_identifier(text) {
+                        let joined = parts
+                            .iter()
+                            .map(|t| escape_fts_token(t))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let split_expr = format!("\"{joined}\"{suffix}");
+                        if out.len() < 6 && !out.contains(&split_expr) {
+                            out.push(split_expr);
+                        }
+                    }
+                } else {
+                    let joined = toks
+                        .iter()
+                        .map(|t| escape_fts_token(t))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let expr = format!("\"{joined}\"{suffix}");
+                    if !out.contains(&expr) {
+                        out.push(expr);
+                    }
+                }
+            } else {
+                let ends_star = text.ends_with('*');
+                let segs: Vec<&str> = text.split('*').filter(|s| !s.is_empty()).collect();
+                if segs.len() == 1 {
+                    let toks = tokenize(segs[0]);
+                    if !toks.is_empty() {
+                        let suffix = if ends_star { "*" } else { "" };
+                        let joined = toks
+                            .iter()
+                            .map(|t| escape_fts_token(t))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let expr = format!("\"{joined}\"{suffix}");
+                        if !out.contains(&expr) {
+                            out.push(expr);
+                        }
+                    }
+                }
+            }
+        }
+        AstNode::Or(l, r) => {
+            collect_near_phrases_for_node(l, out);
+            collect_near_phrases_for_node(r, out);
+        }
+        AstNode::And(_, _) | AstNode::Not { .. } => {}
+    }
+}
+
 /// Parses and compiles a user query string into an FTS5 [`CompiledQuery`].
 pub fn compile_query(input: &str) -> Result<CompiledQuery, QueryError> {
     let ast = parse_query(input)?;
@@ -694,8 +769,10 @@ pub fn compile_query(input: &str) -> Result<CompiledQuery, QueryError> {
 
     let mut positives = Vec::new();
     let mut negatives = Vec::new();
-    let mut highlight_terms = Vec::new();
-    let mut near_phrases = Vec::new();
+    let mut highlight_terms: Vec<String> = Vec::new();
+    let mut near_phrases: Vec<String> = Vec::new();
+    let mut near_groups: Vec<Vec<String>> = Vec::new();
+    let mut logical_term_groups: Vec<Vec<String>> = Vec::new();
 
     for part in parts {
         match part {
@@ -705,14 +782,27 @@ pub fn compile_query(input: &str) -> Result<CompiledQuery, QueryError> {
                 }
             }
             other => {
-                collect_highlight_terms(other, &mut highlight_terms);
+                let mut slot_hl = Vec::new();
+                collect_highlight_terms(other, &mut slot_hl);
+                for h in &slot_hl {
+                    if !highlight_terms.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                        highlight_terms.push(h.clone());
+                    }
+                }
+                if !slot_hl.is_empty() {
+                    logical_term_groups.push(slot_hl);
+                }
+
                 if let Some(expr) = render_positive(other)? {
-                    if matches!(other, AstNode::Term { .. })
-                        && expr.starts_with('"')
-                        && (expr.ends_with('"') || expr.ends_with("\"*"))
-                        && !near_phrases.contains(&expr)
-                    {
-                        near_phrases.push(expr.clone());
+                    let mut slot_near = Vec::new();
+                    collect_near_phrases_for_node(other, &mut slot_near);
+                    if !slot_near.is_empty() {
+                        if (slot_near.len() == 1 || matches!(other, AstNode::Term { .. }))
+                            && !near_phrases.contains(&slot_near[0])
+                        {
+                            near_phrases.push(slot_near[0].clone());
+                        }
+                        near_groups.push(slot_near);
                     }
                     positives.push(expr);
                 }
@@ -735,6 +825,8 @@ pub fn compile_query(input: &str) -> Result<CompiledQuery, QueryError> {
         negatives,
         highlight_terms,
         near_phrases,
+        near_groups,
+        logical_term_groups,
     })
 }
 

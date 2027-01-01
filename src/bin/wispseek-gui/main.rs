@@ -45,6 +45,7 @@ mod win_gui {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -177,6 +178,13 @@ mod win_gui {
     const WM_HYDRATE_VISIBLE: u32 = WM_APP + 14;
     const WM_OPTIMIZE_DONE: u32 = WM_APP + 15;
     const WM_RESET_DONE: u32 = WM_APP + 16;
+    const WM_COUNTS_READY: u32 = WM_APP + 17;
+    const WM_VISUAL_READY: u32 = WM_APP + 18;
+    const WM_SEM_PROBE_DONE: u32 = WM_APP + 19;
+    const WM_ARCHIVE_DONE: u32 = WM_APP + 20;
+    const WM_ISSUES_READY: u32 = WM_APP + 21;
+    const WM_WAKE_CHECK_DONE: u32 = WM_APP + 22;
+    const WM_SETTINGS_MSG_READY: u32 = WM_APP + 23;
     const LVM_REDRAWITEMS_MSG: u32 = 0x1015;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const LVM_ENSUREVISIBLE_MSG: u32 = 0x1013;
@@ -442,6 +450,7 @@ mod win_gui {
     type SemanticPendingSlot = Arc<Mutex<Option<(u64, Vec<SearchHit>, usize)>>>;
     type UpdateCheckSlot =
         Arc<Mutex<Option<(bool, Result<wispseek::updater::UpdateCheckOutcome, String>)>>>;
+    type SettingsMsgSlot = Arc<Mutex<Option<(String, String, u32, bool)>>>;
 
     const PREVIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
     const MAX_GUI_HITS: usize = 10_000;
@@ -629,9 +638,17 @@ mod win_gui {
         dpi: i32,
         thumb_visible: bool,
         thumb_hbitmap: HBITMAP,
-        gdip: Option<Gdip>,
+        gdip: Option<Rc<Gdip>>,
         pdfium_mod: HMODULE,
         pdfium_inited: bool,
+        counts_pending: Arc<Mutex<Option<(usize, usize, usize)>>>,
+        visual_req_id: u64,
+        visual_pending: Arc<Mutex<Option<(u64, usize, i32)>>>,
+        sem_probe_pending: Arc<Mutex<Option<(String, String, u32)>>>,
+        archive_pending: Arc<Mutex<Option<String>>>,
+        issues_pending: Arc<Mutex<Option<(String, String, String)>>>,
+        wake_should_scan: Arc<AtomicBool>,
+        settings_msg_pending: SettingsMsgSlot,
         // Interactive UI states & split layout
         side_by_side: bool,
         split_x_pct: i32,
@@ -754,6 +771,27 @@ mod win_gui {
     static ORIG_PREVIEW_PROC: AtomicUsize = AtomicUsize::new(0);
     static LOADING_MORE_HITS: AtomicBool = AtomicBool::new(false);
     static HYDRATE_VISIBLE_POSTED: AtomicBool = AtomicBool::new(false);
+    static PDFIUM_RENDER_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Resolves a loaded system DLL via `GetModuleHandleW` (zero refcount bump) or falls back
+    /// to a balanced `LoadLibraryW` + `FreeLibrary` pair to prevent module handle leaks.
+    unsafe fn with_system_dll<R>(name: &str, f: impl FnOnce(HMODULE) -> R) -> Option<R> {
+        let w = to_wide(name);
+        let mut owned = false;
+        let mut h = GetModuleHandleW(w.as_ptr());
+        if h.is_null() {
+            h = LoadLibraryW(w.as_ptr());
+            owned = !h.is_null();
+        }
+        if h.is_null() {
+            return None;
+        }
+        let res = f(h);
+        if owned {
+            FreeLibrary(h);
+        }
+        Some(res)
+    }
 
     const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
     const MK_CONTROL_FLAG: usize = 0x0008;
@@ -1245,16 +1283,15 @@ mod win_gui {
     }
 
     unsafe fn detect_window_dpi(hwnd: HWND) -> i32 {
-        let u32_mod = LoadLibraryW(to_wide("user32.dll").as_ptr());
-        if !u32_mod.is_null() {
-            if let Some(f) = GetProcAddress(u32_mod, c"GetDpiForWindow".as_ptr().cast()) {
+        if let Some(Some(d)) = with_system_dll("user32.dll", |u32_mod| {
+            GetProcAddress(u32_mod, c"GetDpiForWindow".as_ptr().cast()).and_then(|f| {
                 type GetDpiFn = unsafe extern "system" fn(HWND) -> u32;
                 let get_dpi: GetDpiFn = std::mem::transmute(f);
                 let d = get_dpi(hwnd) as i32;
-                if (72..=384).contains(&d) {
-                    return d;
-                }
-            }
+                (72..=384).contains(&d).then_some(d)
+            })
+        }) {
+            return d;
         }
         let hdc = GetDC(hwnd);
         let d = if !hdc.is_null() {
@@ -1506,7 +1543,7 @@ mod win_gui {
 
             let rich_mod = LoadLibraryW(to_wide("Msftedit.dll").as_ptr());
             let rich_edit_loaded = !rich_mod.is_null();
-            let gdip = Gdip::init();
+            let gdip = Gdip::init().map(Rc::new);
 
             let hinstance = GetModuleHandleW(null());
             let app_icon = load_app_icon(hinstance);
@@ -2284,6 +2321,14 @@ mod win_gui {
                     gdip,
                     pdfium_mod: null_mut(),
                     pdfium_inited: false,
+                    counts_pending: Arc::new(Mutex::new(None)),
+                    visual_req_id: 0,
+                    visual_pending: Arc::new(Mutex::new(None)),
+                    sem_probe_pending: Arc::new(Mutex::new(None)),
+                    archive_pending: Arc::new(Mutex::new(None)),
+                    issues_pending: Arc::new(Mutex::new(None)),
+                    wake_should_scan: Arc::new(AtomicBool::new(false)),
+                    settings_msg_pending: Arc::new(Mutex::new(None)),
                     side_by_side: init_side_by_side,
                     split_x_pct: init_split_x_pct,
                     splitter_x: 420,
@@ -2872,13 +2917,14 @@ mod win_gui {
                             st.font_small_bold,
                             st.sort_idx,
                             st.dpi,
-                            st.gdip.as_ref().map(|g| g as *const Gdip),
+                            st.gdip.clone(),
                         ))
                     })
                 });
-                let Some((pal, font, sort_idx, dpi, gdip_ptr)) = info else {
+                let Some((pal, font, sort_idx, dpi, gdip_rc)) = info else {
                     return CDRF_DODEFAULT as LRESULT;
                 };
+                let gdip_ptr = gdip_rc.as_deref();
                 let hdc = cd.hdc;
                 let rc = cd.rc;
                 let pressed = (cd.uItemState & ODS_SELECTED) != 0;
@@ -3087,7 +3133,7 @@ mod win_gui {
                         st.font_bold,
                         st.font_small,
                         st.font_badge,
-                        st.gdip.as_ref().map(|g| g as *const Gdip),
+                        st.gdip.clone(),
                     ))
                 });
                 let Some((
@@ -3109,11 +3155,12 @@ mod win_gui {
                     font_bold,
                     font_small,
                     font_badge,
-                    gdip_ptr,
+                    gdip_rc,
                 )) = row_data
                 else {
                     return CDRF_DODEFAULT as LRESULT;
                 };
+                let gdip_ptr = gdip_rc.as_deref();
                 if need_hydrate_row
                     && HYDRATE_VISIBLE_POSTED
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
@@ -3741,7 +3788,7 @@ mod win_gui {
         font_bold: HFONT,
         pal: &Palette,
         dpi: i32,
-        gdip_ptr: Option<*const Gdip>,
+        gdip_ptr: Option<&Gdip>,
     ) {
         if snippet.is_empty() || rc.right <= rc.left {
             return;
@@ -3946,7 +3993,7 @@ mod win_gui {
                     st.font_bold,
                     st.font_small,
                     st.font_small_bold,
-                    st.gdip.as_ref().map(|g| g as *const Gdip),
+                    st.gdip.clone(),
                 ))
             })
         });
@@ -3967,11 +4014,12 @@ mod win_gui {
             font_bold,
             font_small,
             font_small_bold,
-            gdip_ptr,
+            gdip_rc,
         )) = info
         else {
             return;
         };
+        let gdip_ptr = gdip_rc.as_deref();
 
         let id = dis.CtlID as usize;
         let pressed = (dis.itemState & ODS_SELECTED) != 0;
@@ -5139,7 +5187,7 @@ mod win_gui {
             let pal = palette(st.dark_mode);
             let d = st.dpi;
             let m = dip(20, d);
-            let gdip = st.gdip.as_ref();
+            let gdip = st.gdip.as_deref();
 
             // 1. Base chrome fill
             fill_solid(hdc, &client_rc, pal.chrome_bg);
@@ -5877,8 +5925,7 @@ mod win_gui {
 
     unsafe fn apply_dwm_chrome(hwnd: HWND, dark: bool) {
         let pal = palette(dark);
-        let dwm = LoadLibraryW(to_wide("dwmapi.dll").as_ptr());
-        if !dwm.is_null() {
+        with_system_dll("dwmapi.dll", |dwm| {
             if let Some(func) = GetProcAddress(dwm, c"DwmSetWindowAttribute".as_ptr().cast()) {
                 type DwmSetAttr =
                     unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
@@ -5892,50 +5939,48 @@ mod win_gui {
                 let _ = f(hwnd, 36, &pal.ink_primary as *const _ as *const _, 4);
                 // DWMWA_TEXT_COLOR
             }
-        }
+        });
     }
 
     unsafe fn apply_uxtheme(hwnd_ctrl: HWND, theme: &str) {
-        let ux = LoadLibraryW(to_wide("uxtheme.dll").as_ptr());
-        if ux.is_null() {
-            return;
-        }
-        if let Some(func) = GetProcAddress(ux, c"SetWindowTheme".as_ptr().cast()) {
-            type SetThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
-            let f: SetThemeFn = std::mem::transmute(func);
-            let wtheme = to_wide(theme);
-            let _ = f(hwnd_ctrl, wtheme.as_ptr(), null());
-        }
+        with_system_dll("uxtheme.dll", |ux| {
+            if let Some(func) = GetProcAddress(ux, c"SetWindowTheme".as_ptr().cast()) {
+                type SetThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+                let f: SetThemeFn = std::mem::transmute(func);
+                let wtheme = to_wide(theme);
+                let _ = f(hwnd_ctrl, wtheme.as_ptr(), null());
+            }
+        });
     }
 
     unsafe fn allow_dark_window(hwnd: HWND, dark: bool) {
-        let ux = LoadLibraryW(to_wide("uxtheme.dll").as_ptr());
-        if ux.is_null() {
-            return;
-        }
-        if let Some(f) = GetProcAddress(ux, std::ptr::without_provenance::<u8>(133)) {
-            type AllowDark = unsafe extern "system" fn(HWND, i32) -> i32;
-            let allow: AllowDark = std::mem::transmute(f);
-            let _ = allow(hwnd, i32::from(dark));
-        }
+        with_system_dll("uxtheme.dll", |ux| {
+            if let Some(f) = GetProcAddress(ux, std::ptr::without_provenance::<u8>(133)) {
+                type AllowDark = unsafe extern "system" fn(HWND, i32) -> i32;
+                let allow: AllowDark = std::mem::transmute(f);
+                let _ = allow(hwnd, i32::from(dark));
+            }
+        });
     }
 
     unsafe fn enable_uxtheme_dark_app(hwnd: HWND, dark: bool) {
-        let ux = LoadLibraryW(to_wide("uxtheme.dll").as_ptr());
-        if ux.is_null() {
-            return;
-        }
-        if let Some(f) = GetProcAddress(ux, std::ptr::without_provenance::<u8>(135)) {
-            type SetPrefMode = unsafe extern "system" fn(i32) -> i32;
-            let set_mode: SetPrefMode = std::mem::transmute(f);
-            let _ = set_mode(if dark { 2 } else { 3 });
-        }
-        allow_dark_window(hwnd, dark);
-        if let Some(f) = GetProcAddress(ux, std::ptr::without_provenance::<u8>(136)) {
-            type FlushFn = unsafe extern "system" fn();
-            let flush: FlushFn = std::mem::transmute(f);
-            flush();
-        }
+        with_system_dll("uxtheme.dll", |ux| {
+            if let Some(f) = GetProcAddress(ux, std::ptr::without_provenance::<u8>(135)) {
+                type SetPrefMode = unsafe extern "system" fn(i32) -> i32;
+                let set_mode: SetPrefMode = std::mem::transmute(f);
+                let _ = set_mode(if dark { 2 } else { 3 });
+            }
+            if let Some(f) = GetProcAddress(ux, std::ptr::without_provenance::<u8>(133)) {
+                type AllowDark = unsafe extern "system" fn(HWND, i32) -> i32;
+                let allow: AllowDark = std::mem::transmute(f);
+                let _ = allow(hwnd, i32::from(dark));
+            }
+            if let Some(f) = GetProcAddress(ux, std::ptr::without_provenance::<u8>(136)) {
+                type FlushFn = unsafe extern "system" fn();
+                let flush: FlushFn = std::mem::transmute(f);
+                flush();
+            }
+        });
     }
 
     fn current_preview_font_pt() -> i32 {
@@ -6709,21 +6754,43 @@ mod win_gui {
     }
 
     unsafe fn refresh_index_counts() {
-        let hm = STATE.with(|c| {
-            let mut b = c.borrow_mut();
-            let st = b.as_mut()?;
-            if let Ok(g) = st.store.lock() {
-                if let Ok(s) = g.status() {
-                    st.indexed_count = s.indexed;
-                    st.docs_count = s.docs;
-                    st.roots_count = s.roots.len();
-                }
+        let job = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            // Never contend with background VACUUM/reset maintenance on the UI thread.
+            if st.optimizing || st.resetting {
+                return None;
             }
-            Some(st.hwnd_main)
+            Some((
+                st.hwnd_main as usize,
+                st.db_path_str.clone(),
+                Arc::clone(&st.store),
+                Arc::clone(&st.counts_pending),
+            ))
         });
-        if let Some(h) = hm {
-            InvalidateRect(h, null(), 0);
-        }
+        let Some((hm_raw, db_path, store_arc, slot)) = job else {
+            return;
+        };
+        thread::spawn(move || {
+            let counts = if !db_path.is_empty() && db_path != ":memory:" {
+                Store::open_readonly(&db_path)
+                    .ok()
+                    .and_then(|s| s.status().ok())
+                    .map(|s| (s.indexed, s.docs, s.roots.len()))
+            } else {
+                store_arc
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| g.status().ok())
+                    .map(|s| (s.indexed, s.docs, s.roots.len()))
+            };
+            if let Some(c) = counts {
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(c);
+                }
+                PostMessageW(hm_raw as HWND, WM_COUNTS_READY, 0, 0);
+            }
+        });
     }
 
     unsafe fn set_status_override(msg: Option<String>) {
@@ -6859,38 +6926,57 @@ mod win_gui {
             open_settings_window(hwnd);
             return;
         }
-        let (added, en) = STATE.with(|c| {
+        let info = STATE.with(|c| {
             let b = c.borrow();
-            let Some(st) = b.as_ref() else {
-                return (0usize, false);
-            };
-            let mut count = 0usize;
-            if let Ok(mut g) = st.store.lock() {
+            let st = b.as_ref()?;
+            if st.optimizing || st.resetting {
+                return None;
+            }
+            Some((
+                st.db_path_str.clone(),
+                Arc::clone(&st.store),
+                st.lang.is_en(),
+                st.hwnd_search,
+                st.hwnd_main as usize,
+                Arc::clone(&st.counts_pending),
+            ))
+        });
+        let Some((db_path, store_arc, en, h_search, hm_raw, counts_slot)) = info else {
+            return;
+        };
+        let count = folders.len();
+        set_status_override(Some(if en {
+            format!("Quick Start adding {count} user folders — indexing now...")
+        } else {
+            format!("正在添加 {count} 个常用目录（桌面/文档/下载）并在后台建立索引...")
+        }));
+        SetFocus(h_search);
+        thread::spawn(move || {
+            let mut added = 0usize;
+            if !db_path.is_empty() && db_path != ":memory:" {
+                if let Ok(mut bg) = Store::open(&db_path) {
+                    for dir in &folders {
+                        if bg.add_root(dir).is_ok() {
+                            added += 1;
+                        }
+                    }
+                    if let Ok(s) = bg.status() {
+                        if let Ok(mut g) = counts_slot.lock() {
+                            *g = Some((s.indexed, s.docs, s.roots.len()));
+                        }
+                    }
+                }
+            } else if let Ok(mut g) = store_arc.lock() {
                 for dir in &folders {
                     if g.add_root(dir).is_ok() {
-                        count += 1;
+                        added += 1;
                     }
                 }
             }
-            (count, st.lang.is_en())
+            if added > 0 {
+                PostMessageW(hm_raw as HWND, WM_COUNTS_READY, 1, 0);
+            }
         });
-        if added > 0 {
-            refresh_index_counts();
-            layout_controls(hwnd);
-            set_status_override(Some(if en {
-                format!("Quick Start added {added} user folders — indexing now...")
-            } else {
-                format!("已极速添加 {added} 个常用目录（桌面/文档/下载），正在后台建立索引...")
-            }));
-            trigger_background_scan();
-            STATE.with(|c| {
-                if let Some(st) = c.borrow().as_ref() {
-                    SetFocus(st.hwnd_search);
-                }
-            });
-        } else {
-            open_settings_window(hwnd);
-        }
     }
 
     unsafe fn open_preview_find_bar() {
@@ -6991,30 +7077,28 @@ mod win_gui {
     }
 
     unsafe fn set_listview_row_height(hwnd_list: HWND, height_px: i32) {
-        let cc = LoadLibraryW(to_wide("comctl32.dll").as_ptr());
-        if cc.is_null() {
-            return;
-        }
-        if let Some(func) = GetProcAddress(cc, c"ImageList_Create".as_ptr().cast()) {
-            type ImgCreate = unsafe extern "system" fn(i32, i32, u32, i32, i32) -> isize;
-            let create: ImgCreate = std::mem::transmute(func);
-            let himl = create(1, height_px, 0x20, 1, 1);
-            if himl != 0 {
-                SendMessageW(hwnd_list, LVM_SETIMAGELIST_VAL, LVSIL_SMALL_VAL, himl);
+        with_system_dll("comctl32.dll", |cc| {
+            if let Some(func) = GetProcAddress(cc, c"ImageList_Create".as_ptr().cast()) {
+                type ImgCreate = unsafe extern "system" fn(i32, i32, u32, i32, i32) -> isize;
+                let create: ImgCreate = std::mem::transmute(func);
+                let himl = create(1, height_px, 0x20, 1, 1);
+                if himl != 0 {
+                    SendMessageW(hwnd_list, LVM_SETIMAGELIST_VAL, LVSIL_SMALL_VAL, himl);
+                }
             }
-        }
+        });
     }
 
-    unsafe fn load_image_hbitmap(
-        st: &mut AppState,
+    unsafe fn load_image_hbitmap_from_mod(
+        m: HMODULE,
+        dark_mode: bool,
         path: &Path,
         max_w: u32,
         max_h: u32,
     ) -> HBITMAP {
-        let Some(ref gdip) = st.gdip else {
+        if m.is_null() {
             return null_mut();
-        };
-        let m = gdip.module;
+        }
         let (Some(f_load), Some(f_w), Some(f_h), Some(f_thumb), Some(f_hbm), Some(f_disp)) = (
             GetProcAddress(m, c"GdipCreateBitmapFromFile".as_ptr().cast()),
             GetProcAddress(m, c"GdipGetImageWidth".as_ptr().cast()),
@@ -7065,11 +7149,7 @@ mod win_gui {
             (mw as u32, mh as u32)
         };
         let mut thumb: *mut core::ffi::c_void = null_mut();
-        let bg = if st.dark_mode {
-            0xFF12_151A
-        } else {
-            0xFFF1_F3F6
-        };
+        let bg = if dark_mode { 0xFF12_151A } else { 0xFFF1_F3F6 };
         let mut hbm: HBITMAP = null_mut();
         if thumb_fn(img, tw, th, &mut thumb, null(), null_mut()) == 0 && !thumb.is_null() {
             let _ = hbm_fn(thumb, &mut hbm, bg);
@@ -7263,24 +7343,28 @@ mod win_gui {
         text_close(text_page);
     }
 
-    unsafe fn render_pdf_page_hbitmap(
-        st: &mut AppState,
+    unsafe fn render_pdf_page_hbitmap_from_mod(
+        m: HMODULE,
+        dark_mode: bool,
         path: &Path,
         page_idx: i32,
         max_w: i32,
         max_h: i32,
         terms: &[String],
     ) -> (HBITMAP, i32) {
+        if m.is_null() {
+            return (null_mut(), 0);
+        }
         let Ok(meta) = fs::metadata(path) else {
             return (null_mut(), 0);
         };
-        if meta.len() > 64 * 1024 * 1024 || !ensure_pdfium_loaded(st) {
+        if meta.len() > 64 * 1024 * 1024 {
             return (null_mut(), 0);
         }
         let Ok(bytes) = fs::read(path) else {
             return (null_mut(), 0);
         };
-        let m = st.pdfium_mod;
+        let _pdf_guard = PDFIUM_RENDER_LOCK.lock().ok();
         let (
             Some(f_load_mem),
             Some(f_close_doc),
@@ -7418,7 +7502,7 @@ mod win_gui {
                         th,
                         bits as *mut u8,
                         terms,
-                        palette(st.dark_mode),
+                        palette(dark_mode),
                     );
                     hbm = dib;
                 }
@@ -7431,18 +7515,21 @@ mod win_gui {
     }
 
     unsafe fn clear_thumbnail() {
-        STATE.with(|cell| {
+        let old = STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
-            let Some(st) = borrow.as_mut() else {
-                return;
-            };
-            if !st.thumb_hbitmap.is_null() {
-                SendMessageW(st.hwnd_thumb, STM_SETIMAGE_VAL, IMAGE_BITMAP_VAL, 0);
-                DeleteObject(st.thumb_hbitmap as HGDIOBJ);
-                st.thumb_hbitmap = null_mut();
-            }
+            let st = borrow.as_mut()?;
+            st.visual_req_id = st.visual_req_id.wrapping_add(1);
+            let hbm = st.thumb_hbitmap;
+            st.thumb_hbitmap = null_mut();
             st.thumb_visible = false;
+            Some((st.hwnd_thumb, hbm))
         });
+        if let Some((h_thumb, old_hbm)) = old {
+            if !old_hbm.is_null() {
+                SendMessageW(h_thumb, STM_SETIMAGE_VAL, IMAGE_BITMAP_VAL, 0);
+                DeleteObject(old_hbm as HGDIOBJ);
+            }
+        }
     }
 
     fn path_visual_kind(raw_path: &str) -> u8 {
@@ -7463,46 +7550,140 @@ mod win_gui {
     }
 
     unsafe fn render_visual_for_current() {
-        let main_hwnd = STATE.with(|cell| {
+        let job = STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let st = borrow.as_mut()?;
             let raw_path = st.current_hit.as_ref()?.path.clone();
             let real = raw_path
                 .split_once("!/")
                 .map(|(a, _)| a)
-                .unwrap_or(&raw_path);
-            let p = Path::new(real);
+                .unwrap_or(&raw_path)
+                .to_string();
             let kind = path_visual_kind(&raw_path);
             let max_w = (st.rc_preview_area.right - st.rc_preview_area.left - dip(36, st.dpi))
                 .clamp(240, 1000);
             let max_h = (st.rc_preview_area.bottom - st.rc_preview_area.top - dip(36, st.dpi))
                 .clamp(240, 1000);
+            let gdip_mod = st.gdip.as_ref().map(|g| g.module as usize).unwrap_or(0);
+            let pdfium_mod = if kind == 2 && ensure_pdfium_loaded(st) {
+                st.pdfium_mod as usize
+            } else {
+                0
+            };
+            st.visual_req_id = st.visual_req_id.wrapping_add(1);
+            let req_id = st.visual_req_id;
+            Some((
+                req_id,
+                kind,
+                real,
+                st.dark_mode,
+                st.current_pdf_page,
+                max_w,
+                max_h,
+                st.highlight_terms.clone(),
+                gdip_mod,
+                pdfium_mod,
+                st.hwnd_main as usize,
+                Arc::clone(&st.visual_pending),
+            ))
+        });
+
+        let Some((
+            req_id,
+            kind,
+            real,
+            dark_mode,
+            page_idx,
+            max_w,
+            max_h,
+            hl_terms,
+            gdip_mod,
+            pdfium_mod,
+            hm_raw,
+            slot,
+        )) = job
+        else {
+            return;
+        };
+
+        if kind == 0 {
+            clear_thumbnail();
+            layout_controls(hm_raw as HWND);
+            update_action_enabled_states();
+            return;
+        }
+
+        thread::spawn(move || {
+            let p = Path::new(&real);
             let (new_hbm, page_cnt) = if kind == 1 {
-                (load_image_hbitmap(st, p, max_w as u32, max_h as u32), 1)
+                (
+                    load_image_hbitmap_from_mod(
+                        gdip_mod as HMODULE,
+                        dark_mode,
+                        p,
+                        max_w as u32,
+                        max_h as u32,
+                    ),
+                    1,
+                )
             } else if kind == 2 {
-                let hl_terms = st.highlight_terms.clone();
-                render_pdf_page_hbitmap(st, p, st.current_pdf_page, max_w, max_h, &hl_terms)
+                render_pdf_page_hbitmap_from_mod(
+                    pdfium_mod as HMODULE,
+                    dark_mode,
+                    p,
+                    page_idx,
+                    max_w,
+                    max_h,
+                    &hl_terms,
+                )
             } else {
                 (null_mut(), 0)
             };
-            SendMessageW(
-                st.hwnd_thumb,
-                STM_SETIMAGE_VAL,
-                IMAGE_BITMAP_VAL,
-                new_hbm as isize,
-            );
-            if !st.thumb_hbitmap.is_null() {
-                DeleteObject(st.thumb_hbitmap as HGDIOBJ);
+            let prev = slot
+                .lock()
+                .ok()
+                .and_then(|mut g| g.replace((req_id, new_hbm as usize, page_cnt)));
+            if let Some((_, stale_hbm, _)) = prev {
+                if stale_hbm != 0 {
+                    DeleteObject(stale_hbm as HGDIOBJ);
+                }
             }
+            PostMessageW(hm_raw as HWND, WM_VISUAL_READY, 0, 0);
+        });
+    }
+
+    unsafe fn handle_visual_ready() {
+        let applied = STATE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let st = borrow.as_mut()?;
+            let (req_id, new_hbm_raw, page_cnt) =
+                st.visual_pending.lock().ok().and_then(|mut g| g.take())?;
+            if req_id != st.visual_req_id {
+                if new_hbm_raw != 0 {
+                    DeleteObject(new_hbm_raw as HGDIOBJ);
+                }
+                return None;
+            }
+            let new_hbm = new_hbm_raw as HBITMAP;
+            let old_hbm = st.thumb_hbitmap;
             st.thumb_hbitmap = new_hbm;
             st.thumb_visible = !new_hbm.is_null();
             st.current_pdf_page_count = page_cnt;
             if page_cnt > 0 && st.current_pdf_page >= page_cnt {
                 st.current_pdf_page = page_cnt - 1;
             }
-            Some(st.hwnd_main)
+            Some((st.hwnd_main, st.hwnd_thumb, new_hbm, old_hbm))
         });
-        if let Some(hm) = main_hwnd {
+        if let Some((hm, h_thumb, new_hbm, old_hbm)) = applied {
+            SendMessageW(
+                h_thumb,
+                STM_SETIMAGE_VAL,
+                IMAGE_BITMAP_VAL,
+                new_hbm as isize,
+            );
+            if !old_hbm.is_null() {
+                DeleteObject(old_hbm as HGDIOBJ);
+            }
             layout_controls(hm);
             update_action_enabled_states();
         }
@@ -7671,14 +7852,14 @@ mod win_gui {
             let Some(st) = borrow.as_mut() else {
                 return (false, Vec::new());
             };
-            let list = st
-                .store
-                .lock()
-                .ok()
-                .and_then(|g| g.list_saved_views().ok())
-                .unwrap_or_default();
-            st.saved_views = list.clone();
-            (st.lang.is_en(), list)
+            if !st.optimizing && !st.resetting {
+                if let Ok(g) = st.store.try_lock() {
+                    if let Ok(list) = g.list_saved_views() {
+                        st.saved_views = list;
+                    }
+                }
+            }
+            (st.lang.is_en(), st.saved_views.clone())
         });
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -7726,52 +7907,104 @@ mod win_gui {
     }
 
     unsafe fn save_current_view() {
-        let msg = STATE.with(|cell| {
+        let snap = STATE.with(|cell| {
             let b = cell.borrow();
             let st = b.as_ref()?;
-            let q = get_window_text(st.hwnd_search).trim().to_string();
-            let ext = st.ext_filter.trim().to_string();
-            if q.is_empty() && ext.is_empty() {
-                return Some(if st.lang.is_en() {
-                    "Enter a query before saving a view.".to_string()
+            let en = st.lang.is_en();
+            if st.optimizing || st.resetting {
+                return Some(Err(if en {
+                    "Database maintenance in progress; try again shortly.".to_string()
                 } else {
-                    "请先输入搜索词再收藏视图。".to_string()
-                });
+                    "索引库正在后台维护中，请稍候再收藏视图。".to_string()
+                }));
             }
-            let grp = match st.active_tab {
-                1 => "docs",
-                2 => "text",
-                3 => "image",
-                4 => "archive",
-                _ => "",
+            Some(Ok((
+                st.hwnd_search,
+                st.ext_filter.trim().to_string(),
+                st.active_tab,
+                st.sort_idx,
+                st.opt_name_only,
+                st.opt_regex,
+                en,
+                st.db_path_str.clone(),
+                Arc::clone(&st.store),
+            )))
+        });
+        let Some(res) = snap else {
+            return;
+        };
+        let (h_search, ext, active_tab, sort_idx, name_only, regex_mode, en, db_path, store_arc) =
+            match res {
+                Ok(v) => v,
+                Err(msg) => {
+                    set_status_override(Some(msg));
+                    return;
+                }
             };
-            let sort = match st.sort_idx {
-                1 => "mtime",
-                2 => "size",
-                3 => "name",
-                _ => "relevance",
-            };
-            let label = if !q.is_empty() {
-                q.chars().take(24).collect::<String>()
+        let q = get_window_text(h_search).trim().to_string();
+        if q.is_empty() && ext.is_empty() {
+            set_status_override(Some(if en {
+                "Enter a query before saving a view.".to_string()
             } else {
-                format!("ext:{ext}")
-            };
-            if let Ok(g) = st.store.lock() {
-                if g.save_view(&label, &q, grp, &ext, sort, st.opt_name_only, st.opt_regex)
-                    .is_ok()
-                {
-                    return Some(if st.lang.is_en() {
-                        format!("Saved view: {label}")
-                    } else {
-                        format!("已收藏视图：{label}")
-                    });
+                "请先输入搜索词再收藏视图。".to_string()
+            }));
+            return;
+        }
+        let grp = match active_tab {
+            1 => "docs",
+            2 => "text",
+            3 => "image",
+            4 => "archive",
+            _ => "",
+        }
+        .to_string();
+        let sort = match sort_idx {
+            1 => "mtime",
+            2 => "size",
+            3 => "name",
+            _ => "relevance",
+        }
+        .to_string();
+        let label = if !q.is_empty() {
+            q.chars().take(24).collect::<String>()
+        } else {
+            format!("ext:{ext}")
+        };
+        let status_msg = if en {
+            format!("Saved view: {label}")
+        } else {
+            format!("已收藏视图：{label}")
+        };
+        // Optimistically update in-memory cache and persist asynchronously off the UI thread.
+        STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.saved_views.insert(
+                    0,
+                    SavedView {
+                        id: 0,
+                        name: label.clone(),
+                        query: q.clone(),
+                        ext_group: grp.clone(),
+                        ext: ext.clone(),
+                        sort_by: sort.clone(),
+                        name_only,
+                        regex_mode,
+                    },
+                );
+            }
+        });
+        set_status_override(Some(status_msg));
+        thread::spawn(move || {
+            if !db_path.is_empty() && db_path != ":memory:" {
+                if let Ok(bg) = Store::open(&db_path) {
+                    let _ = bg.save_view(&label, &q, &grp, &ext, &sort, name_only, regex_mode);
+                    return;
                 }
             }
-            Some("保存收藏失败".to_string())
+            if let Ok(g) = store_arc.lock() {
+                let _ = g.save_view(&label, &q, &grp, &ext, &sort, name_only, regex_mode);
+            }
         });
-        if msg.is_some() {
-            set_status_override(msg);
-        }
     }
 
     unsafe fn apply_saved_view(idx: usize) {
@@ -7823,22 +8056,59 @@ mod win_gui {
     }
 
     unsafe fn show_issue_files_report() {
-        let report = STATE.with(|cell| {
-            let mut b = cell.borrow_mut();
-            let st = b.as_mut()?;
-            let items = st
-                .store
-                .lock()
-                .ok()
-                .and_then(|g| g.list_issue_files(100).ok())
-                .unwrap_or_default();
+        let job = STATE.with(|cell| {
+            let b = cell.borrow();
+            let st = b.as_ref()?;
             let en = st.lang.is_en();
-            st.inspector_title = if en {
+            if st.optimizing || st.resetting {
+                return Some(Err(if en {
+                    "Database maintenance in progress; try again shortly.".to_string()
+                } else {
+                    "索引库正在后台维护中，请稍候再查看诊断报告。".to_string()
+                }));
+            }
+            Some(Ok((
+                st.hwnd_main as usize,
+                en,
+                st.db_path_str.clone(),
+                Arc::clone(&st.store),
+                Arc::clone(&st.issues_pending),
+            )))
+        });
+        let Some(res) = job else {
+            return;
+        };
+        let (hm_raw, en, db_path, store_arc, slot) = match res {
+            Ok(v) => v,
+            Err(msg) => {
+                set_status_override(Some(msg));
+                return;
+            }
+        };
+        set_status_override(Some(if en {
+            "Loading index diagnostics...".to_string()
+        } else {
+            "正在加载索引异常文件诊断...".to_string()
+        }));
+        thread::spawn(move || {
+            let items = if !db_path.is_empty() && db_path != ":memory:" {
+                Store::open_readonly(&db_path)
+                    .ok()
+                    .and_then(|s| s.list_issue_files(100).ok())
+                    .unwrap_or_default()
+            } else {
+                store_arc
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| g.list_issue_files(100).ok())
+                    .unwrap_or_default()
+            };
+            let title = if en {
                 "Index Diagnostics".to_string()
             } else {
                 "跳过与异常文件诊断".to_string()
             };
-            st.inspector_meta = if en {
+            let meta = if en {
                 format!("{} items", items.len())
             } else {
                 format!("共 {} 条", items.len())
@@ -7871,21 +8141,11 @@ mod win_gui {
                 }
                 out
             };
-            Some((
-                st.hwnd_preview,
-                st.hwnd_main,
-                palette(st.dark_mode),
-                st.rich_edit_loaded,
-                body,
-            ))
-        });
-        if let Some((hp, hm, pal, rich, txt)) = report {
-            set_window_text(hp, &txt);
-            if rich {
-                apply_richedit_reader_style(hp, pal, true);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((title, meta, body));
             }
-            InvalidateRect(hm, null(), 0);
-        }
+            PostMessageW(hm_raw as HWND, WM_ISSUES_READY, 0, 0);
+        });
     }
 
     unsafe fn get_window_text(hwnd: HWND) -> String {
@@ -8053,6 +8313,7 @@ mod win_gui {
                 query: String,
                 filter: Box<SearchFilter>,
                 db_path: String,
+                skip_history_write: bool,
                 pending_slot: Arc<Mutex<Option<SearchPendingPayload>>>,
                 store_fallback: Arc<Mutex<Store>>,
             },
@@ -8084,6 +8345,7 @@ mod win_gui {
                 query: q,
                 filter: Box::new(filter),
                 db_path: st.db_path_str.clone(),
+                skip_history_write: st.optimizing || st.resetting,
                 pending_slot: Arc::clone(&st.search_pending),
                 store_fallback: Arc::clone(&st.store),
             })
@@ -8103,6 +8365,7 @@ mod win_gui {
                 query,
                 filter: filter_box,
                 db_path,
+                skip_history_write,
                 pending_slot,
                 store_fallback,
             } => {
@@ -8117,8 +8380,9 @@ mod win_gui {
                     let t0 = Instant::now();
                     let mut should_async_vec = false;
 
+                    // Pure read-only WAL connection: ZERO DDL, ZERO writes, never blocks on background writes!
                     let outcome = if !db_path.is_empty() && db_path != ":memory:" {
-                        match Store::open(&db_path) {
+                        match Store::open_readonly(&db_path) {
                             Ok(mut reader) => {
                                 if let Some(w) = worker {
                                     reader.set_worker_exe(w);
@@ -8129,19 +8393,17 @@ mod win_gui {
                                     0,
                                     &filter,
                                 );
-                                if r.is_ok() {
-                                    if matches!(filter.sort_by, SortOrder::Relevance)
-                                        && !filter.name_only
-                                        && !filter.regex_mode
-                                        && reader.semantic_config().is_some()
-                                        && reader
-                                            .vector_stats(None)
-                                            .map(|(v, _)| v > 0)
-                                            .unwrap_or(false)
-                                    {
-                                        should_async_vec = true;
-                                    }
-                                    let _ = reader.record_query_history(&query);
+                                if r.is_ok()
+                                    && matches!(filter.sort_by, SortOrder::Relevance)
+                                    && !filter.name_only
+                                    && !filter.regex_mode
+                                    && reader.semantic_config().is_some()
+                                    && reader
+                                        .vector_stats(None)
+                                        .map(|(v, _)| v > 0)
+                                        .unwrap_or(false)
+                                {
+                                    should_async_vec = true;
                                 }
                                 r.map_err(|e| e.to_string())
                             }
@@ -8151,20 +8413,14 @@ mod win_gui {
                         store_fallback
                             .lock()
                             .map_err(|_| "store mutex poisoned".to_string())
-                            .and_then(|mut g| {
-                                let r = g.search_filtered(
-                                    &query,
-                                    PAGE_SIZE.min(MAX_GUI_HITS),
-                                    0,
-                                    &filter,
-                                );
-                                if r.is_ok() {
-                                    let _ = g.record_query_history(&query);
-                                }
-                                r.map_err(|e| e.to_string())
+                            .and_then(|g| {
+                                g.search_filtered(&query, PAGE_SIZE.min(MAX_GUI_HITS), 0, &filter)
+                                    .map_err(|e| e.to_string())
                             })
                     };
 
+                    let succeeded = outcome.is_ok();
+                    let query_for_hist = query.clone();
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     if let Ok(mut slot) = pending_slot.lock() {
                         *slot = Some(SearchPendingPayload {
@@ -8176,7 +8432,19 @@ mod win_gui {
                             result: outcome,
                         });
                     }
+                    // Deliver ranked hits to UI BEFORE recording query history so a SQLite write
+                    // lock during background indexing/VACUUM can NEVER delay search display!
                     PostMessageW(hm_raw as HWND, WM_SEARCH_READY, 0, 0);
+
+                    if succeeded && !skip_history_write {
+                        if !db_path.is_empty() && db_path != ":memory:" {
+                            if let Ok(mut writer) = Store::open(&db_path) {
+                                let _ = writer.record_query_history(&query_for_hist);
+                            }
+                        } else if let Ok(mut g) = store_fallback.try_lock() {
+                            let _ = g.record_query_history(&query_for_hist);
+                        }
+                    }
                 });
             }
         }
@@ -8650,7 +8918,7 @@ mod win_gui {
         let worker = worker_exe_for_gui();
         thread::spawn(move || {
             let hits = if !db_path.is_empty() && db_path != ":memory:" {
-                Store::open(&db_path)
+                Store::open_readonly(&db_path)
                     .ok()
                     .and_then(|mut r| {
                         if let Some(w) = worker {
@@ -10044,14 +10312,14 @@ mod win_gui {
             let Some(st) = borrow.as_mut() else {
                 return (false, Vec::new());
             };
-            let list = st
-                .store
-                .lock()
-                .ok()
-                .and_then(|g| g.recent_queries(15).ok())
-                .unwrap_or_default();
-            st.history_items = list.clone();
-            (st.lang.is_en(), list)
+            if !st.optimizing && !st.resetting {
+                if let Ok(g) = st.store.try_lock() {
+                    if let Ok(list) = g.recent_queries(15) {
+                        st.history_items = list;
+                    }
+                }
+            }
+            (st.lang.is_en(), st.history_items.clone())
         });
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -10082,22 +10350,16 @@ mod win_gui {
     }
 
     unsafe fn export_hits_to_csv(hwnd: HWND) {
-        let out_info = STATE.with(|cell| {
+        let job = STATE.with(|cell| {
             let b = cell.borrow();
             let st = b.as_ref()?;
             if st.hits.is_empty() {
                 return Some(Err("当前没有可导出的检索结果。".to_string()));
             }
-            let db_dir = st
-                .store
-                .lock()
-                .ok()
-                .map(|g| {
-                    Path::new(g.db_path())
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                })
+            let db_dir = Path::new(&st.db_path_str)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
             let out_path = db_dir.join("wispseek-results.csv");
             let mut csv = String::from("\u{FEFF}path,size_bytes,modified,score,snippet\r\n");
@@ -10113,24 +10375,37 @@ mod win_gui {
                     esc(&h.snippet)
                 ));
             }
-            match fs::write(&out_path, csv) {
-                Ok(()) => Some(Ok(format!(
-                    "已导出 {} 条结果至：\n{}",
-                    st.hits.len(),
-                    out_path.display()
-                ))),
-                Err(e) => Some(Err(format!("导出 CSV 失败：{e}"))),
-            }
+            Some(Ok((
+                out_path,
+                csv,
+                st.hits.len(),
+                st.hwnd_main as usize,
+                Arc::clone(&st.settings_msg_pending),
+            )))
         });
 
-        match out_info {
-            Some(Ok(msg)) => {
-                MessageBoxW(
-                    hwnd,
-                    to_wide(&msg).as_ptr(),
-                    to_wide("导出成功").as_ptr(),
-                    MB_OK | MB_ICONINFORMATION,
-                );
+        match job {
+            Some(Ok((out_path, csv, hit_cnt, hm_raw, msg_slot))) => {
+                thread::spawn(move || {
+                    let payload = match fs::write(&out_path, csv) {
+                        Ok(()) => (
+                            "导出成功".to_string(),
+                            format!("已导出 {hit_cnt} 条结果至：\n{}", out_path.display()),
+                            MB_OK | MB_ICONINFORMATION,
+                            false,
+                        ),
+                        Err(e) => (
+                            "导出提示".to_string(),
+                            format!("导出 CSV 失败：{e}"),
+                            MB_OK | MB_ICONWARNING,
+                            false,
+                        ),
+                    };
+                    if let Ok(mut g) = msg_slot.lock() {
+                        *g = Some(payload);
+                    }
+                    PostMessageW(hm_raw as HWND, WM_SETTINGS_MSG_READY, 0, 0);
+                });
             }
             Some(Err(msg)) => {
                 MessageBoxW(
@@ -10313,7 +10588,11 @@ mod win_gui {
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT_VAL, hmem);
+                if SetClipboardData(CF_UNICODETEXT_VAL, hmem).is_null() {
+                    windows_sys::Win32::Foundation::GlobalFree(hmem);
+                }
+            } else {
+                windows_sys::Win32::Foundation::GlobalFree(hmem);
             }
         }
         CloseClipboard();
@@ -10428,7 +10707,11 @@ mod win_gui {
                     wide_buf.len() * size_of::<u16>(),
                 );
                 GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_HDROP_VAL, hmem);
+                if SetClipboardData(CF_HDROP_VAL, hmem).is_null() {
+                    windows_sys::Win32::Foundation::GlobalFree(hmem);
+                }
+            } else {
+                windows_sys::Win32::Foundation::GlobalFree(hmem);
             }
         }
         CloseClipboard();
@@ -10574,69 +10857,79 @@ mod win_gui {
     }
 
     unsafe fn batch_archive_selected_files(hwnd: HWND) {
-        let paths: Vec<String> = STATE.with(|cell| {
+        let info = STATE.with(|cell| {
             let borrow = cell.borrow();
-            let Some(st) = borrow.as_ref() else {
-                return Vec::new();
-            };
-            selected_hit_indices(st.hwnd_list)
+            let st = borrow.as_ref()?;
+            let paths: Vec<String> = selected_hit_indices(st.hwnd_list)
                 .into_iter()
                 .filter_map(|i| st.hits.get(i).map(|h| h.path.clone()))
-                .collect()
+                .collect();
+            Some((
+                paths,
+                st.hwnd_main as usize,
+                Arc::clone(&st.archive_pending),
+            ))
         });
+        let Some((paths, hm_raw, slot)) = info else {
+            return;
+        };
         if paths.is_empty() {
             return;
         }
         let Some(dest_str) = browse_folder(hwnd) else {
             return;
         };
-        let dest_dir = PathBuf::from(&dest_str);
-        let mut copied = 0usize;
-        let mut skipped = 0usize;
-        for raw in &paths {
-            let real = raw.split_once("!/").map(|(a, _)| a).unwrap_or(raw);
-            let src = Path::new(real);
-            let Some(fname) = src.file_name().and_then(|n| n.to_str()) else {
-                skipped += 1;
-                continue;
-            };
-            let mut target = dest_dir.join(fname);
-            if target.exists() {
-                let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
-                for n in 2..1000 {
-                    let cand_name = if ext.is_empty() {
-                        format!("{stem} ({n})")
-                    } else {
-                        format!("{stem} ({n}).{ext}")
-                    };
-                    let cand = dest_dir.join(cand_name);
-                    if !cand.exists() {
-                        target = cand;
-                        break;
+        set_status_override(Some(format!(
+            "正在后台批量归档 {} 个文件到 {dest_str}...",
+            paths.len()
+        )));
+        thread::spawn(move || {
+            let dest_dir = PathBuf::from(&dest_str);
+            let mut copied = 0usize;
+            let mut skipped = 0usize;
+            for raw in &paths {
+                let real = raw.split_once("!/").map(|(a, _)| a).unwrap_or(raw);
+                let src = Path::new(real);
+                let Some(fname) = src.file_name().and_then(|n| n.to_str()) else {
+                    skipped += 1;
+                    continue;
+                };
+                let mut target = dest_dir.join(fname);
+                if target.exists() {
+                    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+                    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    for n in 2..1000 {
+                        let cand_name = if ext.is_empty() {
+                            format!("{stem} ({n})")
+                        } else {
+                            format!("{stem} ({n}).{ext}")
+                        };
+                        let cand = dest_dir.join(cand_name);
+                        if !cand.exists() {
+                            target = cand;
+                            break;
+                        }
                     }
                 }
+                if fs::copy(src, &target).is_ok() {
+                    copied += 1;
+                } else {
+                    skipped += 1;
+                }
             }
-            if fs::copy(src, &target).is_ok() {
-                copied += 1;
-            } else {
-                skipped += 1;
+            let msg = format!(
+                "已批量归档拷贝 {copied} 个文件到：\n{dest_str}{}",
+                if skipped > 0 {
+                    format!("\n（跳过 {skipped} 个不可读或虚拟路径项）")
+                } else {
+                    String::new()
+                }
+            );
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(msg);
             }
-        }
-        let msg = format!(
-            "已批量归档拷贝 {copied} 个文件到：\n{dest_str}{}",
-            if skipped > 0 {
-                format!("\n（跳过 {skipped} 个不可读或虚拟路径项）")
-            } else {
-                String::new()
-            }
-        );
-        MessageBoxW(
-            hwnd,
-            to_wide(&msg).as_ptr(),
-            to_wide("批量归档完成").as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        );
+            PostMessageW(hm_raw as HWND, WM_ARCHIVE_DONE, 0, 0);
+        });
     }
 
     unsafe fn copy_selected_snippet_to_clipboard(hwnd: HWND) {
@@ -11503,7 +11796,8 @@ mod win_gui {
         let (vec_done, vec_total) = STATE.with(|c| {
             c.borrow()
                 .as_ref()
-                .and_then(|s| s.store.lock().ok())
+                .filter(|s| !s.optimizing && !s.resetting)
+                .and_then(|s| s.store.try_lock().ok())
                 .and_then(|g| g.vector_stats(None).ok())
                 .unwrap_or((0, 0))
         });
@@ -11740,170 +12034,279 @@ mod win_gui {
     }
 
     unsafe fn refresh_settings_dialog() {
-        STATE.with(|cell| {
+        struct SettingsSnapshot {
+            roots_list: HWND,
+            root_paths: Vec<String>,
+            drive_checks: Vec<(HWND, bool)>,
+            chk_text: (HWND, bool),
+            chk_office: (HWND, bool),
+            chk_pdf: (HWND, bool),
+            chk_archive: (HWND, bool),
+            chk_ocr: (HWND, bool),
+            chk_batt_defer: (HWND, bool),
+            chk_all_names: (HWND, bool),
+            chk_cjk_seg: (HWND, bool),
+            chk_quick_launcher: (HWND, bool),
+            chk_auto_update: (HWND, bool),
+            btn_src: HWND,
+            src_label: &'static str,
+            edit_excl_dirs: HWND,
+            excl_dirs: Option<String>,
+            edit_excl_exts: HWND,
+            excl_exts: Option<String>,
+            edit_sem_endpoint: HWND,
+            sem_ep: String,
+            edit_sem_model: HWND,
+            sem_mdl: String,
+        }
+
+        // Snapshot all DB state and HWNDs without invoking any Win32 SendMessageW / SetWindowTextW
+        // while holding `STATE.borrow_mut()` (eliminates RefCell re-entrancy & VACUUM lock stalls).
+        let snap = STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
-            let Some(st) = borrow.as_mut() else {
-                return;
-            };
-            let Some(ref mut dlg) = st.settings_dlg else {
-                return;
-            };
-            let Ok(g) = st.store.lock() else {
-                return;
-            };
-            SendMessageW(dlg.roots_list, LB_RESETCONTENT, 0, 0);
-            dlg.root_paths = g
+            let st = borrow.as_mut()?;
+            if st.optimizing || st.resetting {
+                return None;
+            }
+            let g = st.store.try_lock().ok()?;
+            let en = st.lang.is_en();
+            let ql_mode = st.quick_launcher_mode;
+            let root_paths: Vec<String> = g
                 .roots()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
-            for p in &dlg.root_paths {
-                let w = to_wide(p);
-                SendMessageW(dlg.roots_list, LB_ADDSTRING, 0, w.as_ptr() as isize);
-            }
-            for (h_drv, drv) in &dlg.drive_items {
-                let is_on = dlg.root_paths.iter().any(|r| {
-                    let norm = r.trim().trim_end_matches(['\\', '/']);
-                    let target = drv.root_path.trim_end_matches(['\\', '/']);
-                    norm.eq_ignore_ascii_case(target)
-                });
-                SendMessageW(*h_drv, BM_SETCHECK, usize::from(is_on), 0);
-            }
-
-            let fmts = g.enabled_formats();
-            SendMessageW(dlg.chk_text, BM_SETCHECK, usize::from(fmts.text), 0);
-            SendMessageW(dlg.chk_office, BM_SETCHECK, usize::from(fmts.office), 0);
-            SendMessageW(dlg.chk_pdf, BM_SETCHECK, usize::from(fmts.pdf), 0);
-            SendMessageW(dlg.chk_archive, BM_SETCHECK, usize::from(fmts.archive), 0);
-            SendMessageW(dlg.chk_ocr, BM_SETCHECK, usize::from(fmts.image_ocr), 0);
-            SendMessageW(
-                dlg.chk_batt_defer,
-                BM_SETCHECK,
-                usize::from(g.defer_heavy_on_battery()),
-                0,
-            );
-            SendMessageW(
-                dlg.chk_all_names,
-                BM_SETCHECK,
-                usize::from(g.index_all_filenames()),
-                0,
-            );
-            SendMessageW(
-                dlg.chk_cjk_seg,
-                BM_SETCHECK,
-                usize::from(g.cjk_boundary_filter()),
-                0,
-            );
-            SendMessageW(
-                dlg.chk_quick_launcher,
-                BM_SETCHECK,
-                usize::from(st.quick_launcher_mode),
-                0,
-            );
+            let fmts = g.enabled_formats().clone();
+            let batt_defer = g.defer_heavy_on_battery();
+            let all_names = g.index_all_filenames();
+            let cjk_seg = g.cjk_boundary_filter();
             let auto_upd = g
                 .get_setting("update.auto_check")
                 .ok()
                 .flatten()
                 .is_some_and(|v| v == "true" || v == "1");
-            SendMessageW(dlg.chk_auto_update, BM_SETCHECK, usize::from(auto_upd), 0);
             let src_pref = wispseek::updater::UpdateSourcePref::parse(
                 g.get_setting("update.source").ok().flatten().as_deref(),
             );
-            let en = st.lang.is_en();
-            let btn_src = dlg.btn_update_source;
+            let excl = g.list_exclusions().ok();
+            let sem = g.semantic_config();
             drop(g);
-            if let Some(ref mut d_mut) = st.settings_dlg {
-                d_mut.update_source_pref = src_pref;
-            }
-            set_window_text(btn_src, src_pref.display_label(en));
-            InvalidateRect(btn_src, null(), 0);
-            let Ok(g) = st.store.lock() else {
-                return;
-            };
-            let Some(ref dlg) = st.settings_dlg else {
-                return;
-            };
 
-            if let Ok((dirs, exts)) = g.list_exclusions() {
-                set_window_text(dlg.edit_excl_dirs, &dirs.join(", "));
-                set_window_text(dlg.edit_excl_exts, &exts.join(", "));
-            }
-            if let Some(sem) = g.semantic_config() {
-                set_window_text(dlg.edit_sem_endpoint, &sem.endpoint);
-                set_window_text(dlg.edit_sem_model, &sem.model);
-            } else {
-                set_window_text(dlg.edit_sem_endpoint, "");
-                set_window_text(dlg.edit_sem_model, "bge-m3");
-            }
+            let dlg = st.settings_dlg.as_mut()?;
+            dlg.root_paths = root_paths.clone();
+            dlg.update_source_pref = src_pref;
+            let drive_checks: Vec<(HWND, bool)> = dlg
+                .drive_items
+                .iter()
+                .map(|(h_drv, drv)| {
+                    let is_on = root_paths.iter().any(|r| {
+                        let norm = r.trim().trim_end_matches(['\\', '/']);
+                        let target = drv.root_path.trim_end_matches(['\\', '/']);
+                        norm.eq_ignore_ascii_case(target)
+                    });
+                    (*h_drv, is_on)
+                })
+                .collect();
+
+            let (sem_ep, sem_mdl) = match sem {
+                Some(s) => (s.endpoint, s.model),
+                None => (String::new(), "bge-m3".to_string()),
+            };
+            Some(SettingsSnapshot {
+                roots_list: dlg.roots_list,
+                root_paths,
+                drive_checks,
+                chk_text: (dlg.chk_text, fmts.text),
+                chk_office: (dlg.chk_office, fmts.office),
+                chk_pdf: (dlg.chk_pdf, fmts.pdf),
+                chk_archive: (dlg.chk_archive, fmts.archive),
+                chk_ocr: (dlg.chk_ocr, fmts.image_ocr),
+                chk_batt_defer: (dlg.chk_batt_defer, batt_defer),
+                chk_all_names: (dlg.chk_all_names, all_names),
+                chk_cjk_seg: (dlg.chk_cjk_seg, cjk_seg),
+                chk_quick_launcher: (dlg.chk_quick_launcher, ql_mode),
+                chk_auto_update: (dlg.chk_auto_update, auto_upd),
+                btn_src: dlg.btn_update_source,
+                src_label: src_pref.display_label(en),
+                edit_excl_dirs: dlg.edit_excl_dirs,
+                excl_dirs: excl.as_ref().map(|(d, _)| d.join(", ")),
+                edit_excl_exts: dlg.edit_excl_exts,
+                excl_exts: excl.as_ref().map(|(_, e)| e.join(", ")),
+                edit_sem_endpoint: dlg.edit_sem_endpoint,
+                sem_ep,
+                edit_sem_model: dlg.edit_sem_model,
+                sem_mdl,
+            })
         });
+
+        let Some(s) = snap else {
+            return;
+        };
+
+        SendMessageW(s.roots_list, LB_RESETCONTENT, 0, 0);
+        for p in &s.root_paths {
+            let w = to_wide(p);
+            SendMessageW(s.roots_list, LB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+        for (h_drv, is_on) in s.drive_checks {
+            SendMessageW(h_drv, BM_SETCHECK, usize::from(is_on), 0);
+        }
+        for (hw, on) in [
+            s.chk_text,
+            s.chk_office,
+            s.chk_pdf,
+            s.chk_archive,
+            s.chk_ocr,
+            s.chk_batt_defer,
+            s.chk_all_names,
+            s.chk_cjk_seg,
+            s.chk_quick_launcher,
+            s.chk_auto_update,
+        ] {
+            SendMessageW(hw, BM_SETCHECK, usize::from(on), 0);
+        }
+        set_window_text(s.btn_src, s.src_label);
+        InvalidateRect(s.btn_src, null(), 0);
+        if let Some(d_str) = s.excl_dirs {
+            set_window_text(s.edit_excl_dirs, &d_str);
+        }
+        if let Some(e_str) = s.excl_exts {
+            set_window_text(s.edit_excl_exts, &e_str);
+        }
+        set_window_text(s.edit_sem_endpoint, &s.sem_ep);
+        set_window_text(s.edit_sem_model, &s.sem_mdl);
     }
 
     unsafe fn save_settings_from_dialog() {
-        let busy_warn = STATE.with(|cell| {
+        let handles = STATE.with(|cell| {
             let b = cell.borrow();
             let st = b.as_ref()?;
-            if st.optimizing || st.resetting {
-                let owner = st
-                    .settings_dlg
-                    .as_ref()
-                    .map(|d| d.hwnd)
-                    .unwrap_or(st.hwnd_main);
-                Some((
-                    owner,
-                    if st.lang.is_en() {
-                        "Index maintenance is running in the background. Please wait until it finishes before saving settings."
+            let en = st.lang.is_en();
+            let owner = st
+                .settings_dlg
+                .as_ref()
+                .map(|d| d.hwnd)
+                .unwrap_or(st.hwnd_main);
+            if st.optimizing || st.resetting || st.scanning {
+                let msg = if st.scanning {
+                    if en {
+                        "An index update is running. Click 'Stop' before saving settings."
                     } else {
-                        "索引库正在后台整理/清空中，请稍候完成后再保存设置。"
-                    },
-                ))
+                        "当前正在后台更新索引，请先停止更新或等待完成后再保存设置。"
+                    }
+                } else if en {
+                    "Index maintenance is running in the background. Please wait until it finishes before saving settings."
+                } else {
+                    "索引库正在后台整理/清空中，请稍候完成后再保存设置。"
+                };
+                return Some(Err((owner, msg)));
+            }
+            let dlg = st.settings_dlg.as_ref()?;
+            Some(Ok((
+                owner,
+                st.hwnd_main as usize,
+                st.db_path_str.clone(),
+                Arc::clone(&st.store),
+                Arc::clone(&st.settings_msg_pending),
+                dlg.chk_text,
+                dlg.chk_office,
+                dlg.chk_pdf,
+                dlg.chk_archive,
+                dlg.chk_ocr,
+                dlg.chk_batt_defer,
+                dlg.chk_all_names,
+                dlg.chk_cjk_seg,
+                dlg.chk_quick_launcher,
+                dlg.chk_auto_update,
+                dlg.update_source_pref.as_setting(),
+                dlg.edit_excl_dirs,
+                dlg.edit_excl_exts,
+                dlg.edit_sem_endpoint,
+                dlg.edit_sem_model,
+            )))
+        });
+
+        let Some(res) = handles else {
+            return;
+        };
+        let (
+            _owner,
+            hm_raw,
+            db_path,
+            store_arc,
+            msg_slot,
+            chk_text,
+            chk_office,
+            chk_pdf,
+            chk_archive,
+            chk_ocr,
+            chk_batt_defer,
+            chk_all_names,
+            chk_cjk_seg,
+            chk_quick_launcher,
+            chk_auto_update,
+            src_pref_str,
+            edit_excl_dirs,
+            edit_excl_exts,
+            edit_sem_endpoint,
+            edit_sem_model,
+        ) = match res {
+            Ok(v) => v,
+            Err((owner, msg)) => {
+                MessageBoxW(
+                    owner,
+                    to_wide(msg).as_ptr(),
+                    to_wide("WispSeek").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                return;
+            }
+        };
+
+        // Read all Win32 controls AFTER releasing `STATE` borrow (zero re-entrancy risk).
+        let chk = |hw: HWND| -> &'static str {
+            if SendMessageW(hw, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL {
+                "true"
             } else {
-                None
+                "false"
+            }
+        };
+        let val_text = chk(chk_text);
+        let val_office = chk(chk_office);
+        let val_pdf = chk(chk_pdf);
+        let val_archive = chk(chk_archive);
+        let val_ocr = chk(chk_ocr);
+        let val_batt = chk(chk_batt_defer);
+        let val_all_names = chk(chk_all_names);
+        let val_cjk = chk(chk_cjk_seg);
+        let val_auto_upd = chk(chk_auto_update);
+        let ql_on = SendMessageW(chk_quick_launcher, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL;
+        let dirs_raw = get_window_text(edit_excl_dirs);
+        let exts_raw = get_window_text(edit_excl_exts);
+        let sem_ep = get_window_text(edit_sem_endpoint);
+        let sem_mdl = get_window_text(edit_sem_model);
+
+        STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.quick_launcher_mode = ql_on;
             }
         });
-        if let Some((owner, msg)) = busy_warn {
-            MessageBoxW(
-                owner,
-                to_wide(msg).as_ptr(),
-                to_wide("WispSeek").as_ptr(),
-                MB_OK | MB_ICONINFORMATION,
-            );
-            return;
-        }
-        let saved = STATE.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let Some(st) = borrow.as_mut() else {
-                return false;
-            };
-            let Some(ref dlg) = st.settings_dlg else {
-                return false;
-            };
-            let chk = |hw: HWND| -> &'static str {
-                if SendMessageW(hw, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL {
-                    "true"
-                } else {
-                    "false"
-                }
-            };
-            let dirs_raw = get_window_text(dlg.edit_excl_dirs);
-            let exts_raw = get_window_text(dlg.edit_excl_exts);
-            let sem_ep = get_window_text(dlg.edit_sem_endpoint);
-            let sem_mdl = get_window_text(dlg.edit_sem_model);
-            let ql_on =
-                SendMessageW(dlg.chk_quick_launcher, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL;
-            st.quick_launcher_mode = ql_on;
-            if let Ok(mut g) = st.store.lock() {
-                let _ = g.set_setting("enable_text", chk(dlg.chk_text));
-                let _ = g.set_setting("enable_office", chk(dlg.chk_office));
-                let _ = g.set_setting("enable_pdf", chk(dlg.chk_pdf));
-                let _ = g.set_setting("enable_archive", chk(dlg.chk_archive));
-                let _ = g.set_setting("enable_image_ocr", chk(dlg.chk_ocr));
-                let _ = g.set_setting("power.defer_heavy_on_battery", chk(dlg.chk_batt_defer));
-                let _ = g.set_setting("index_all_filenames", chk(dlg.chk_all_names));
-                let _ = g.set_setting("cjk_boundary_filter", chk(dlg.chk_cjk_seg));
+
+        // Persist all settings & exclusions off the UI thread so SQLite I/O never stalls Win32.
+        thread::spawn(move || {
+            let apply_to = |g: &mut Store| {
+                let _ = g.set_setting("enable_text", val_text);
+                let _ = g.set_setting("enable_office", val_office);
+                let _ = g.set_setting("enable_pdf", val_pdf);
+                let _ = g.set_setting("enable_archive", val_archive);
+                let _ = g.set_setting("enable_image_ocr", val_ocr);
+                let _ = g.set_setting("power.defer_heavy_on_battery", val_batt);
+                let _ = g.set_setting("index_all_filenames", val_all_names);
+                let _ = g.set_setting("cjk_boundary_filter", val_cjk);
                 let _ = g.set_setting("ui.quick_launcher", if ql_on { "1" } else { "0" });
-                let _ = g.set_setting("update.auto_check", chk(dlg.chk_auto_update));
-                let _ = g.set_setting("update.source", dlg.update_source_pref.as_setting());
+                let _ = g.set_setting("update.auto_check", val_auto_upd);
+                let _ = g.set_setting("update.source", src_pref_str);
                 let _ = g.set_semantic_config(&sem_ep, &sem_mdl);
 
                 if let Ok((old_dirs, old_exts)) = g.list_exclusions() {
@@ -11928,14 +12331,27 @@ mod win_gui {
                 {
                     let _ = g.add_exclusion("ext", e);
                 }
+            };
+            if !db_path.is_empty() && db_path != ":memory:" {
+                if let Ok(mut bg) = Store::open(&db_path) {
+                    apply_to(&mut bg);
+                }
+                if let Ok(mut g) = store_arc.try_lock() {
+                    let _ = g.reload_persisted_config();
+                }
+            } else if let Ok(mut g) = store_arc.lock() {
+                apply_to(&mut g);
             }
-            true
+            if let Ok(mut m) = msg_slot.lock() {
+                *m = Some((
+                    "WispSeek 设置".to_string(),
+                    "设置已保存并在后台生效。".to_string(),
+                    MB_OK | MB_ICONINFORMATION,
+                    true,
+                ));
+            }
+            PostMessageW(hm_raw as HWND, WM_SETTINGS_MSG_READY, 0, 0);
         });
-
-        if saved {
-            refresh_index_counts();
-            trigger_background_scan();
-        }
     }
 
     unsafe extern "system" fn settings_wnd_proc(
@@ -12052,31 +12468,64 @@ mod win_gui {
                 let id = wparam & 0xFFFF;
                 if (ID_SET_DRIVE_BASE..ID_SET_DRIVE_BASE + 8).contains(&id) {
                     let idx = id - ID_SET_DRIVE_BASE;
-                    let toggled = STATE.with(|cell| {
-                        let mut borrow = cell.borrow_mut();
-                        let st = borrow.as_mut()?;
+                    let info = STATE.with(|cell| {
+                        let b = cell.borrow();
+                        let st = b.as_ref()?;
+                        if st.optimizing || st.resetting {
+                            return Some(Err(st.lang.is_en()));
+                        }
                         let dlg = st.settings_dlg.as_ref()?;
                         let (h_drv, drv) = dlg.drive_items.get(idx)?;
-                        let checked =
-                            SendMessageW(*h_drv, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL;
-                        if let Ok(mut g) = st.store.lock() {
-                            if checked {
-                                let _ = g.add_root(&drv.root_path);
-                            } else {
-                                let _ = g.remove_root(&drv.root_path);
-                            }
-                        }
-                        Some(checked)
+                        Some(Ok((
+                            *h_drv,
+                            drv.root_path.clone(),
+                            st.db_path_str.clone(),
+                            Arc::clone(&st.store),
+                            st.hwnd_main as usize,
+                        )))
                     });
-                    if let Some(added) = toggled {
-                        restart_watcher_async();
-                        refresh_settings_dialog();
-                        refresh_index_counts();
-                        if added {
-                            trigger_background_scan();
-                        } else {
-                            perform_search();
+                    match info {
+                        Some(Err(en)) => {
+                            MessageBoxW(
+                                hwnd,
+                                to_wide(if en {
+                                    "Database maintenance is running; please wait before modifying drives."
+                                } else {
+                                    "索引库正在后台整理/清空中，请稍候完成后再修改索引盘符。"
+                                })
+                                .as_ptr(),
+                                to_wide("WispSeek").as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
                         }
+                        Some(Ok((h_drv, root_path, db_path, store_arc, hm_raw))) => {
+                            let checked =
+                                SendMessageW(h_drv, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL;
+                            thread::spawn(move || {
+                                if !db_path.is_empty() && db_path != ":memory:" {
+                                    if let Ok(mut bg) = Store::open(&db_path) {
+                                        if checked {
+                                            let _ = bg.add_root(&root_path);
+                                        } else {
+                                            let _ = bg.remove_root(&root_path);
+                                        }
+                                    }
+                                } else if let Ok(mut g) = store_arc.lock() {
+                                    if checked {
+                                        let _ = g.add_root(&root_path);
+                                    } else {
+                                        let _ = g.remove_root(&root_path);
+                                    }
+                                }
+                                PostMessageW(
+                                    hm_raw as HWND,
+                                    WM_COUNTS_READY,
+                                    if checked { 1 } else { 2 },
+                                    0,
+                                );
+                            });
+                        }
+                        None => {}
                     }
                     return 0;
                 }
@@ -12086,6 +12535,9 @@ mod win_gui {
                             let borrow = cell.borrow();
                             let st = borrow.as_ref()?;
                             let en = st.lang.is_en();
+                            if st.optimizing || st.resetting {
+                                return Some(Err(en));
+                            }
                             let dlg = st.settings_dlg.as_ref()?;
                             let drive_roots: Vec<String> = dlg
                                 .drive_items
@@ -12095,251 +12547,408 @@ mod win_gui {
                             if drive_roots.is_empty() {
                                 return None;
                             }
-                            if let Ok(mut g) = st.store.lock() {
-                                for dr in &drive_roots {
-                                    let _ = g.add_root(dr);
-                                }
-                                let _ = g.set_setting("index_all_filenames", "true");
-                                let _ = g.set_setting("enable_image_ocr", "false");
-                            }
-                            Some((en, drive_roots.join("  ")))
+                            Some(Ok((
+                                en,
+                                drive_roots,
+                                st.db_path_str.clone(),
+                                Arc::clone(&st.store),
+                                st.hwnd_main as usize,
+                            )))
                         });
-                        if let Some((en, list_str)) = summary {
-                            restart_watcher_async();
-                            refresh_settings_dialog();
-                            refresh_index_counts();
-                            trigger_background_scan();
-                            let body = if en {
-                                format!(
-                                    "Enabled Smart Full-Disk indexing for: {list_str}\n\n\
-                                     • System drive (C:) automatically skips Windows / Program Files / AppData / junctions\n\
-                                     • Full-disk filename & pinyin fallback is ON for all file types\n\
-                                     • Global Image OCR was turned off to avoid scanning cache images (you can re-enable it anytime)\n\n\
-                                     Background scan has started — you can search immediately without waiting."
-                                )
-                            } else {
-                                format!(
-                                    "已一键开启智能全盘索引：{list_str}\n\n\
-                                     • C 盘自动跳过 Windows / Program Files / AppData 与系统联接点，无监控风暴\n\
-                                     • 已开启「全盘文件名兜底索引」，所有格式均可按文件名与拼音秒搜\n\
-                                     • 为避免全盘微信/缓存图片占用 CPU，已自动关闭全局图片 OCR（可随时重新勾选）\n\n\
-                                     后台索引已启动（SQLite WAL 无锁并发），现在即可边建库边搜索！"
-                                )
-                            };
-                            MessageBoxW(
-                                hwnd,
-                                to_wide(&body).as_ptr(),
-                                to_wide(if en {
-                                    "Smart Full-Disk Enabled"
+                        match summary {
+                            Some(Err(en)) => {
+                                MessageBoxW(
+                                    hwnd,
+                                    to_wide(if en {
+                                        "Database maintenance is running; please wait before enabling full-disk indexing."
+                                    } else {
+                                        "索引库正在后台整理/清空中，请稍候完成后再开启一键全盘。"
+                                    })
+                                    .as_ptr(),
+                                    to_wide("WispSeek").as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            Some(Ok((en, drive_roots, db_path, store_arc, hm_raw))) => {
+                                let list_str = drive_roots.join("  ");
+                                thread::spawn(move || {
+                                    if !db_path.is_empty() && db_path != ":memory:" {
+                                        if let Ok(mut bg) = Store::open(&db_path) {
+                                            for dr in &drive_roots {
+                                                let _ = bg.add_root(dr);
+                                            }
+                                            let _ = bg.set_setting("index_all_filenames", "true");
+                                            let _ = bg.set_setting("enable_image_ocr", "false");
+                                        }
+                                        if let Ok(mut g) = store_arc.try_lock() {
+                                            let _ = g.reload_persisted_config();
+                                        }
+                                    } else if let Ok(mut g) = store_arc.lock() {
+                                        for dr in &drive_roots {
+                                            let _ = g.add_root(dr);
+                                        }
+                                        let _ = g.set_setting("index_all_filenames", "true");
+                                        let _ = g.set_setting("enable_image_ocr", "false");
+                                    }
+                                    PostMessageW(hm_raw as HWND, WM_COUNTS_READY, 1, 0);
+                                });
+                                let body = if en {
+                                    format!(
+                                        "Enabled Smart Full-Disk indexing for: {list_str}\n\n\
+                                         • System drive (C:) automatically skips Windows / Program Files / AppData / junctions\n\
+                                         • Full-disk filename & pinyin fallback is ON for all file types\n\
+                                         • Global Image OCR was turned off to avoid scanning cache images (you can re-enable it anytime)\n\n\
+                                         Background scan has started — you can search immediately without waiting."
+                                    )
                                 } else {
-                                    "一键全盘已开启"
-                                })
-                                .as_ptr(),
-                                MB_OK | MB_ICONINFORMATION,
-                            );
+                                    format!(
+                                        "已一键开启智能全盘索引：{list_str}\n\n\
+                                         • C 盘自动跳过 Windows / Program Files / AppData 与系统联接点，无监控风暴\n\
+                                         • 已开启「全盘文件名兜底索引」，所有格式均可按文件名与拼音秒搜\n\
+                                         • 为避免全盘微信/缓存图片占用 CPU，已自动关闭全局图片 OCR（可随时重新勾选）\n\n\
+                                         后台索引已启动（SQLite WAL 无锁并发），现在即可边建库边搜索！"
+                                    )
+                                };
+                                MessageBoxW(
+                                    hwnd,
+                                    to_wide(&body).as_ptr(),
+                                    to_wide(if en {
+                                        "Smart Full-Disk Enabled"
+                                    } else {
+                                        "一键全盘已开启"
+                                    })
+                                    .as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            None => {}
                         }
                     }
                     ID_SET_BTN_ADD_ROOT => {
-                        if let Some(folder) = browse_folder(hwnd) {
-                            STATE.with(|cell| {
-                                if let Some(st) = cell.borrow().as_ref() {
-                                    if let Ok(mut g) = st.store.lock() {
+                        let busy = STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .map(|s| (s.optimizing || s.resetting, s.lang.is_en()))
+                                .unwrap_or((false, false))
+                        });
+                        if busy.0 {
+                            MessageBoxW(
+                                hwnd,
+                                to_wide(if busy.1 {
+                                    "Database maintenance is running; please wait before adding folders."
+                                } else {
+                                    "索引库正在后台整理/清空中，请稍候完成后再添加目录。"
+                                })
+                                .as_ptr(),
+                                to_wide("WispSeek").as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        } else if let Some(folder) = browse_folder(hwnd) {
+                            let info = STATE.with(|cell| {
+                                let b = cell.borrow();
+                                let st = b.as_ref()?;
+                                Some((
+                                    st.db_path_str.clone(),
+                                    Arc::clone(&st.store),
+                                    st.hwnd_main as usize,
+                                ))
+                            });
+                            if let Some((db_path, store_arc, hm_raw)) = info {
+                                thread::spawn(move || {
+                                    if !db_path.is_empty() && db_path != ":memory:" {
+                                        if let Ok(mut bg) = Store::open(&db_path) {
+                                            let _ = bg.add_root(&folder);
+                                        }
+                                    } else if let Ok(mut g) = store_arc.lock() {
                                         let _ = g.add_root(&folder);
                                     }
-                                }
-                            });
-                            restart_watcher_async();
-                            refresh_settings_dialog();
-                            refresh_index_counts();
-                            trigger_background_scan();
+                                    PostMessageW(hm_raw as HWND, WM_COUNTS_READY, 1, 0);
+                                });
+                            }
                         }
                     }
                     ID_SET_BTN_DEL_ROOT => {
-                        let removed_any = STATE.with(|cell| {
+                        let info = STATE.with(|cell| {
                             let borrow = cell.borrow();
-                            let Some(st) = borrow.as_ref() else {
-                                return false;
-                            };
-                            let Some(ref dlg) = st.settings_dlg else {
-                                return false;
-                            };
-                            let idx = SendMessageW(dlg.roots_list, LB_GETCURSEL, 0, 0);
-                            if idx < 0 {
-                                return false;
+                            let st = borrow.as_ref()?;
+                            if st.optimizing || st.resetting {
+                                return Some(Err(st.lang.is_en()));
                             }
-                            let Some(path) = dlg.root_paths.get(idx as usize).cloned() else {
-                                return false;
-                            };
-                            if let Ok(mut g) = st.store.lock() {
-                                let _ = g.remove_root(&path);
-                            }
-                            true
+                            let dlg = st.settings_dlg.as_ref()?;
+                            Some(Ok((
+                                dlg.roots_list,
+                                dlg.root_paths.clone(),
+                                st.db_path_str.clone(),
+                                Arc::clone(&st.store),
+                                st.hwnd_main as usize,
+                            )))
                         });
-                        if removed_any {
-                            restart_watcher_async();
-                            refresh_settings_dialog();
-                            refresh_index_counts();
-                            perform_search();
+                        match info {
+                            Some(Err(en)) => {
+                                MessageBoxW(
+                                    hwnd,
+                                    to_wide(if en {
+                                        "Database maintenance is running; please wait before removing folders."
+                                    } else {
+                                        "索引库正在后台整理/清空中，请稍候完成后再移除目录。"
+                                    })
+                                    .as_ptr(),
+                                    to_wide("WispSeek").as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            Some(Ok((roots_list, root_paths, db_path, store_arc, hm_raw))) => {
+                                let idx = SendMessageW(roots_list, LB_GETCURSEL, 0, 0);
+                                if idx >= 0 {
+                                    if let Some(path) = root_paths.get(idx as usize).cloned() {
+                                        thread::spawn(move || {
+                                            if !db_path.is_empty() && db_path != ":memory:" {
+                                                if let Ok(mut bg) = Store::open(&db_path) {
+                                                    let _ = bg.remove_root(&path);
+                                                }
+                                            } else if let Ok(mut g) = store_arc.lock() {
+                                                let _ = g.remove_root(&path);
+                                            }
+                                            PostMessageW(hm_raw as HWND, WM_COUNTS_READY, 2, 0);
+                                        });
+                                    }
+                                }
+                            }
+                            None => {}
                         }
                     }
                     ID_SET_BTN_TEST_SEM => {
-                        let ep = STATE.with(|c| {
-                            c.borrow()
-                                .as_ref()
-                                .and_then(|s| s.settings_dlg.as_ref())
-                                .map(|d| get_window_text(d.edit_sem_endpoint))
-                                .unwrap_or_default()
+                        let job = STATE.with(|c| {
+                            let b = c.borrow();
+                            let st = b.as_ref()?;
+                            let d = st.settings_dlg.as_ref()?;
+                            Some((
+                                d.edit_sem_endpoint,
+                                st.hwnd_main as usize,
+                                Arc::clone(&st.sem_probe_pending),
+                            ))
                         });
-                        let (title, body, icon) =
-                            match wispseek::rerank::probe_local_endpoint(&ep) {
-                                Ok(models) => {
-                                    let model_note = if models.is_empty() {
-                                        "未列出模型列表（如用 llama.cpp 可直接填入模型名）。"
-                                            .to_string()
-                                    } else {
-                                        format!(
-                                            "已发现本机模型：\n• {}",
-                                            models.iter().take(8).cloned().collect::<Vec<_>>().join("\n• ")
+                        if let Some((h_ep, hm_raw, slot)) = job {
+                            let ep = get_window_text(h_ep);
+                            set_status_override(Some("正在后台探测本机语义服务...".to_string()));
+                            thread::spawn(move || {
+                                let payload = match wispseek::rerank::probe_local_endpoint(&ep) {
+                                    Ok(models) => {
+                                        let model_note = if models.is_empty() {
+                                            "未列出模型列表（如用 llama.cpp 可直接填入模型名）。"
+                                                .to_string()
+                                        } else {
+                                            format!(
+                                                "已发现本机模型：\n• {}",
+                                                models
+                                                    .iter()
+                                                    .take(8)
+                                                    .cloned()
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n• ")
+                                            )
+                                        };
+                                        (
+                                            "本地语义服务连接成功".to_string(),
+                                            format!(
+                                                "已连接到回环服务：{}\n\n{}\n\n提示：点击「构建向量库」后即可实现真正的 BM25 + 本地向量混合检索。",
+                                                ep.trim(),
+                                                model_note
+                                            ),
+                                            MB_OK | MB_ICONINFORMATION,
                                         )
-                                    };
-                                    (
-                                        "本地语义服务连接成功",
+                                    }
+                                    Err(msg) => (
+                                        "地址校验或连接未通过".to_string(),
                                         format!(
-                                            "已连接到回环服务：{}\n\n{}\n\n提示：点击「构建向量库」后即可实现真正的 BM25 + 本地向量混合检索。",
-                                            ep.trim(),
-                                            model_note
+                                            "{msg}\n\n请先在本机启动 Ollama（如：ollama pull bge-m3），并填入：\nhttp://127.0.0.1:11434"
                                         ),
-                                        MB_OK | MB_ICONINFORMATION,
-                                    )
-                                }
-                                Err(msg) => (
-                                    "地址校验或连接未通过",
-                                    format!(
-                                        "{msg}\n\n请先在本机启动 Ollama（如：ollama pull bge-m3），并填入：\nhttp://127.0.0.1:11434"
+                                        MB_OK | MB_ICONWARNING,
                                     ),
-                                    MB_OK | MB_ICONWARNING,
-                                ),
-                            };
-                        MessageBoxW(hwnd, to_wide(&body).as_ptr(), to_wide(title).as_ptr(), icon);
+                                };
+                                if let Ok(mut g) = slot.lock() {
+                                    *g = Some(payload);
+                                }
+                                PostMessageW(hm_raw as HWND, WM_SEM_PROBE_DONE, 0, 0);
+                            });
+                        }
                     }
                     ID_SET_BTN_BUILD_VEC => {
                         let cfg_opt = STATE.with(|c| {
                             let b = c.borrow();
                             let st = b.as_ref()?;
+                            if st.optimizing || st.resetting {
+                                return Some(Err(st.lang.is_en()));
+                            }
                             let d = st.settings_dlg.as_ref()?;
-                            let ep = get_window_text(d.edit_sem_endpoint).trim().to_string();
-                            let mdl = get_window_text(d.edit_sem_model).trim().to_string();
-                            let eff_mdl = if mdl.is_empty() {
-                                "bge-m3".to_string()
-                            } else {
-                                mdl
-                            };
-                            Some((
-                                ep,
-                                eff_mdl,
+                            Some(Ok((
+                                d.edit_sem_endpoint,
+                                d.edit_sem_model,
+                                st.db_path_str.clone(),
                                 st.hwnd_main as usize,
                                 Arc::clone(&st.vec_build_msg),
-                            ))
+                            )))
                         });
-                        if let Some((ep, mdl, main_raw, msg_slot)) = cfg_opt {
-                            if let Err(err) = wispseek::rerank::parse_loopback_endpoint(&ep) {
+                        match cfg_opt {
+                            Some(Err(en)) => {
                                 MessageBoxW(
                                     hwnd,
-                                    to_wide(&format!(
-                                        "请先填入有效的本机回环地址（如 http://127.0.0.1:11434）：\n{err}"
-                                    ))
+                                    to_wide(if en {
+                                        "Database maintenance is running; please wait before building vectors."
+                                    } else {
+                                        "索引库正在后台整理/清空中，请稍候完成后再构建向量库。"
+                                    })
                                     .as_ptr(),
-                                    to_wide("构建本地向量库").as_ptr(),
-                                    MB_OK | MB_ICONWARNING,
-                                );
-                            } else {
-                                // Persist semantic config first
-                                STATE.with(|c| {
-                                    if let Some(st) = c.borrow().as_ref() {
-                                        if let Ok(mut g) = st.store.lock() {
-                                            let _ = g.set_semantic_config(&ep, &mdl);
-                                        }
-                                    }
-                                });
-                                set_status_override(Some(format!(
-                                    "正在后台构建本地向量库（模型：{mdl}）..."
-                                )));
-                                let db_path = default_db_path();
-                                let worker = worker_exe_for_gui();
-                                let sem_cfg = wispseek::rerank::SemanticConfig {
-                                    endpoint: ep,
-                                    model: mdl.clone(),
-                                };
-                                thread::spawn(move || {
-                                    let summary = match Store::open(&db_path) {
-                                        Ok(mut bg_store) => {
-                                            if let Some(w) = worker {
-                                                bg_store.set_worker_exe(w);
-                                            }
-                                            match bg_store.build_vectors(&sem_cfg, 2000, None, None)
-                                            {
-                                                Ok(st) => format!(
-                                                    "本地向量库更新完成（{}）：新增 {} 份 · 已有 {} 份{}",
-                                                    mdl,
-                                                    st.embedded,
-                                                    st.skipped_up_to_date,
-                                                    if st.failed > 0 {
-                                                        format!(" · 跳过/失败 {} 份", st.failed)
-                                                    } else {
-                                                        String::new()
-                                                    }
-                                                ),
-                                                Err(e) => format!("构建向量库失败：{e}"),
-                                            }
-                                        }
-                                        Err(e) => format!("打开索引库失败：{e}"),
-                                    };
-                                    if let Ok(mut g) = msg_slot.lock() {
-                                        *g = summary;
-                                    }
-                                    PostMessageW(main_raw as HWND, WM_VEC_BUILD_DONE, 0, 0);
-                                });
-                                MessageBoxW(
-                                    hwnd,
-                                    to_wide("已在后台开始构建本地持久化向量库（不阻塞搜索），完成后会在底部状态栏提示。").as_ptr(),
                                     to_wide("构建本地向量库").as_ptr(),
                                     MB_OK | MB_ICONINFORMATION,
                                 );
                             }
+                            Some(Ok((h_ep, h_mdl, db_path, main_raw, msg_slot))) => {
+                                let ep = get_window_text(h_ep).trim().to_string();
+                                let mdl = get_window_text(h_mdl).trim().to_string();
+                                let eff_mdl = if mdl.is_empty() {
+                                    "bge-m3".to_string()
+                                } else {
+                                    mdl
+                                };
+                                if let Err(err) = wispseek::rerank::parse_loopback_endpoint(&ep) {
+                                    MessageBoxW(
+                                        hwnd,
+                                        to_wide(&format!(
+                                            "请先填入有效的本机回环地址（如 http://127.0.0.1:11434）：\n{err}"
+                                        ))
+                                        .as_ptr(),
+                                        to_wide("构建本地向量库").as_ptr(),
+                                        MB_OK | MB_ICONWARNING,
+                                    );
+                                } else {
+                                    set_status_override(Some(format!(
+                                        "正在后台构建本地向量库（模型：{eff_mdl}）..."
+                                    )));
+                                    let worker = worker_exe_for_gui();
+                                    let sem_cfg = wispseek::rerank::SemanticConfig {
+                                        endpoint: ep.clone(),
+                                        model: eff_mdl.clone(),
+                                    };
+                                    thread::spawn(move || {
+                                        let summary = match Store::open(&db_path) {
+                                            Ok(mut bg_store) => {
+                                                let _ = bg_store.set_semantic_config(&ep, &eff_mdl);
+                                                if let Some(w) = worker {
+                                                    bg_store.set_worker_exe(w);
+                                                }
+                                                match bg_store.build_vectors(
+                                                    &sem_cfg, 2000, None, None,
+                                                ) {
+                                                    Ok(st) => format!(
+                                                        "本地向量库更新完成（{}）：新增 {} 份 · 已有 {} 份{}",
+                                                        eff_mdl,
+                                                        st.embedded,
+                                                        st.skipped_up_to_date,
+                                                        if st.failed > 0 {
+                                                            format!(" · 跳过/失败 {} 份", st.failed)
+                                                        } else {
+                                                            String::new()
+                                                        }
+                                                    ),
+                                                    Err(e) => format!("构建向量库失败：{e}"),
+                                                }
+                                            }
+                                            Err(e) => format!("打开索引库失败：{e}"),
+                                        };
+                                        if let Ok(mut g) = msg_slot.lock() {
+                                            *g = summary;
+                                        }
+                                        PostMessageW(main_raw as HWND, WM_VEC_BUILD_DONE, 0, 0);
+                                    });
+                                    MessageBoxW(
+                                        hwnd,
+                                        to_wide("已在后台开始构建本地持久化向量库（不阻塞搜索），完成后会在底部状态栏提示。").as_ptr(),
+                                        to_wide("构建本地向量库").as_ptr(),
+                                        MB_OK | MB_ICONINFORMATION,
+                                    );
+                                }
+                            }
+                            None => {}
                         }
                     }
                     ID_SET_BTN_SAVE => {
                         save_settings_from_dialog();
-                        MessageBoxW(
-                            hwnd,
-                            to_wide("设置已保存并在后台生效。").as_ptr(),
-                            to_wide("WispSeek 设置").as_ptr(),
-                            MB_OK | MB_ICONINFORMATION,
-                        );
                     }
                     ID_SET_BTN_EXPORT => {
-                        let out_msg = STATE.with(|cell| {
+                        let job = STATE.with(|cell| {
                             let b = cell.borrow();
                             let st = b.as_ref()?;
-                            let g = st.store.lock().ok()?;
-                            let json = g.export_config_json().ok()?;
-                            let out_path = Path::new(g.db_path()).with_extension("config.json");
-                            fs::write(&out_path, json).ok()?;
-                            Some(format!("配置已导出到：\n{}", out_path.display()))
+                            if st.optimizing || st.resetting {
+                                return Some(Err(st.lang.is_en()));
+                            }
+                            Some(Ok((
+                                st.db_path_str.clone(),
+                                Arc::clone(&st.store),
+                                st.hwnd_main as usize,
+                                Arc::clone(&st.settings_msg_pending),
+                            )))
                         });
-                        if let Some(m) = out_msg {
-                            MessageBoxW(
-                                hwnd,
-                                to_wide(&m).as_ptr(),
-                                to_wide("导出成功").as_ptr(),
-                                MB_OK | MB_ICONINFORMATION,
-                            );
+                        match job {
+                            Some(Err(en)) => {
+                                MessageBoxW(
+                                    hwnd,
+                                    to_wide(if en {
+                                        "Database maintenance is running; please wait before exporting."
+                                    } else {
+                                        "索引库正在后台整理/清空中，请稍候完成后再导出配置。"
+                                    })
+                                    .as_ptr(),
+                                    to_wide("WispSeek").as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            Some(Ok((db_path, store_arc, hm_raw, msg_slot))) => {
+                                thread::spawn(move || {
+                                    let res = if !db_path.is_empty() && db_path != ":memory:" {
+                                        Store::open_readonly(&db_path)
+                                            .ok()
+                                            .and_then(|s| s.export_config_json().ok())
+                                    } else {
+                                        store_arc
+                                            .try_lock()
+                                            .ok()
+                                            .and_then(|g| g.export_config_json().ok())
+                                    };
+                                    let out_path =
+                                        Path::new(&db_path).with_extension("config.json");
+                                    let payload = match res.and_then(|j| {
+                                        fs::write(&out_path, j).ok().map(|_| out_path.clone())
+                                    }) {
+                                        Some(p) => (
+                                            "导出成功".to_string(),
+                                            format!("配置已导出到：\n{}", p.display()),
+                                            MB_OK | MB_ICONINFORMATION,
+                                            false,
+                                        ),
+                                        None => (
+                                            "导出失败".to_string(),
+                                            "未能导出配置，请稍后重试。".to_string(),
+                                            MB_OK | MB_ICONWARNING,
+                                            false,
+                                        ),
+                                    };
+                                    if let Ok(mut m) = msg_slot.lock() {
+                                        *m = Some(payload);
+                                    }
+                                    PostMessageW(hm_raw as HWND, WM_SETTINGS_MSG_READY, 0, 0);
+                                });
+                            }
+                            None => {}
                         }
                     }
                     ID_SET_BTN_UPDATE_SOURCE => {
                         let next_lbl = STATE.with(|cell| {
                             let mut b = cell.borrow_mut();
                             let st = b.as_mut()?;
+                            if st.optimizing || st.resetting {
+                                return None;
+                            }
                             let en = st.lang.is_en();
                             let dlg = st.settings_dlg.as_mut()?;
                             let next = match dlg.update_source_pref {
@@ -12355,10 +12964,11 @@ mod win_gui {
                             };
                             dlg.update_source_pref = next;
                             let btn = dlg.btn_update_source;
-                            if let Ok(mut g) = st.store.lock() {
-                                let _ = g.set_setting("update.source", next.as_setting());
-                            }
                             st.available_update = None;
+                            persist_settings_async_from_state(
+                                st,
+                                vec![("update.source", next.as_setting().to_string())],
+                            );
                             Some((btn, next.display_label(en)))
                         });
                         if let Some((hb, lbl)) = next_lbl {
@@ -12390,22 +13000,17 @@ mod win_gui {
                             } else {
                                 "正在后台优化索引库（合并 FTS5 段并压缩空间，可正常关闭设置窗口）...".to_string()
                             });
-                            if let Some(ref dlg) = st.settings_dlg {
-                                set_window_text(
-                                    dlg.btn_optimize,
-                                    if en { "Optimizing..." } else { "整理中..." },
-                                );
-                                EnableWindow(dlg.btn_optimize, 0);
-                                EnableWindow(dlg.btn_reset, 0);
-                                InvalidateRect(dlg.btn_optimize, null(), 0);
-                                InvalidateRect(dlg.btn_reset, null(), 0);
-                            }
+                            let dlg_btns = st
+                                .settings_dlg
+                                .as_ref()
+                                .map(|dlg| (dlg.btn_optimize, dlg.btn_reset, en));
                             Some(Ok((
                                 st.db_path_str.clone(),
                                 Arc::clone(&st.store),
                                 Arc::clone(&st.watcher),
                                 st.hwnd_main as usize,
                                 Arc::clone(&st.optimize_result),
+                                dlg_btns,
                             )))
                         });
                         match launch {
@@ -12417,7 +13022,24 @@ mod win_gui {
                                     MB_OK | MB_ICONINFORMATION,
                                 );
                             }
-                            Some(Ok((db_path, store_arc, watcher_arc, main_raw, res_slot))) => {
+                            Some(Ok((
+                                db_path,
+                                store_arc,
+                                watcher_arc,
+                                main_raw,
+                                res_slot,
+                                dlg_btns,
+                            ))) => {
+                                if let Some((btn_opt, btn_reset, en)) = dlg_btns {
+                                    set_window_text(
+                                        btn_opt,
+                                        if en { "Optimizing..." } else { "整理中..." },
+                                    );
+                                    EnableWindow(btn_opt, 0);
+                                    EnableWindow(btn_reset, 0);
+                                    InvalidateRect(btn_opt, null(), 0);
+                                    InvalidateRect(btn_reset, null(), 0);
+                                }
                                 InvalidateRect(main_raw as HWND, null(), 0);
                                 thread::spawn(move || {
                                     let _ = SetThreadPriority(
@@ -12521,27 +13143,38 @@ mod win_gui {
                                 } else {
                                     "正在后台清空索引数据...".to_string()
                                 });
-                                if let Some(ref dlg) = st.settings_dlg {
-                                    set_window_text(
-                                        dlg.btn_reset,
-                                        if en { "Clearing..." } else { "清空中..." },
-                                    );
-                                    EnableWindow(dlg.btn_optimize, 0);
-                                    EnableWindow(dlg.btn_reset, 0);
-                                    InvalidateRect(dlg.btn_optimize, null(), 0);
-                                    InvalidateRect(dlg.btn_reset, null(), 0);
-                                }
+                                let dlg_btns = st
+                                    .settings_dlg
+                                    .as_ref()
+                                    .map(|dlg| (dlg.btn_optimize, dlg.btn_reset, en));
                                 Some((
                                     st.db_path_str.clone(),
                                     Arc::clone(&st.store),
                                     Arc::clone(&st.watcher),
                                     st.hwnd_main as usize,
                                     Arc::clone(&st.reset_result),
+                                    dlg_btns,
                                 ))
                             });
-                            if let Some((db_path, store_arc, watcher_arc, main_raw, res_slot)) =
-                                launch
+                            if let Some((
+                                db_path,
+                                store_arc,
+                                watcher_arc,
+                                main_raw,
+                                res_slot,
+                                dlg_btns,
+                            )) = launch
                             {
+                                if let Some((btn_opt, btn_reset, en)) = dlg_btns {
+                                    set_window_text(
+                                        btn_reset,
+                                        if en { "Clearing..." } else { "清空中..." },
+                                    );
+                                    EnableWindow(btn_opt, 0);
+                                    EnableWindow(btn_reset, 0);
+                                    InvalidateRect(btn_opt, null(), 0);
+                                    InvalidateRect(btn_reset, null(), 0);
+                                }
                                 InvalidateRect(main_raw as HWND, null(), 0);
                                 thread::spawn(move || {
                                     let was_paused = watcher_arc
@@ -12639,7 +13272,7 @@ mod win_gui {
     }
 
     unsafe fn trigger_background_scan() {
-        let params = STATE.with(|cell| {
+        let outcome = STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let st = borrow.as_mut()?;
             let en = st.lang.is_en();
@@ -12649,7 +13282,7 @@ mod win_gui {
                 } else {
                     "索引库正在整理/清空中，完成后再执行更新...".to_string()
                 });
-                return None;
+                return Some(Err(st.hwnd_main));
             }
             if st.scanning {
                 st.cancel_scan.store(true, Ordering::Relaxed);
@@ -12658,33 +13291,34 @@ mod win_gui {
                 } else {
                     "正在安全中止更新（已落盘进度将完整保留）...".to_string()
                 });
-                return None;
+                return Some(Err(st.hwnd_main));
             }
             st.scanning = true;
             st.cancel_scan.store(false, Ordering::Relaxed);
-            set_window_text(st.hwnd_btn_rescan, if en { "Stop" } else { "停止更新" });
-            InvalidateRect(st.hwnd_btn_rescan, null(), 0);
-            let db_path = st
-                .store
-                .lock()
-                .ok()
-                .map(|g| g.db_path().to_string())
-                .unwrap_or_default();
-            Some((
+            Some(Ok((
                 Arc::clone(&st.store),
-                db_path,
+                st.db_path_str.clone(),
                 st.hwnd_main as usize,
                 Arc::clone(&st.last_scan_msg),
                 Arc::clone(&st.scan_progress_msg),
                 Arc::clone(&st.cancel_scan),
                 st.hwnd_main,
-            ))
+                st.hwnd_btn_rescan,
+                en,
+            )))
         });
 
-        let Some((store, db_path, hwnd_raw, msg_slot, prog_slot, cancel_flag, hm)) = params else {
-            refresh_index_counts();
-            return;
-        };
+        let (store, db_path, hwnd_raw, msg_slot, prog_slot, cancel_flag, hm, btn_rescan, en) =
+            match outcome {
+                Some(Ok(v)) => v,
+                Some(Err(hm)) => {
+                    InvalidateRect(hm, null(), 0);
+                    return;
+                }
+                None => return,
+            };
+        set_window_text(btn_rescan, if en { "Stop" } else { "停止更新" });
+        InvalidateRect(btn_rescan, null(), 0);
         InvalidateRect(hm, null(), 0);
 
         thread::spawn(move || {
@@ -12793,8 +13427,7 @@ mod win_gui {
                 }
             }
         });
-        let k32 = LoadLibraryW(to_wide("kernel32.dll").as_ptr());
-        if !k32.is_null() {
+        with_system_dll("kernel32.dll", |k32| {
             if let (Some(p_cur), Some(p_trim)) = (
                 GetProcAddress(k32, c"GetCurrentProcess".as_ptr().cast()),
                 GetProcAddress(k32, c"SetProcessWorkingSetSize".as_ptr().cast()),
@@ -12805,7 +13438,7 @@ mod win_gui {
                 let set_ws: FnTrim = std::mem::transmute(p_trim);
                 let _ = set_ws(get_cur(), usize::MAX, usize::MAX);
             }
-        }
+        });
     }
 
     unsafe fn toggle_main_window(hwnd: HWND) {
@@ -12843,7 +13476,10 @@ mod win_gui {
         let should_run = STATE.with(|c| {
             let b = c.borrow();
             let st = b.as_ref()?;
-            let g = st.store.lock().ok()?;
+            if st.optimizing || st.resetting {
+                return None;
+            }
+            let g = st.store.try_lock().ok()?;
             let enabled = g
                 .get_setting("update.auto_check")
                 .ok()
@@ -12923,11 +13559,15 @@ mod win_gui {
             }
             st.update_checking = true;
             let source_pref = wispseek::updater::UpdateSourcePref::parse(
-                st.store
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get_setting("update.source").ok().flatten())
-                    .as_deref(),
+                if !st.optimizing && !st.resetting {
+                    st.store
+                        .try_lock()
+                        .ok()
+                        .and_then(|g| g.get_setting("update.source").ok().flatten())
+                } else {
+                    None
+                }
+                .as_deref(),
             );
             Some((
                 st.hwnd_main as usize,
@@ -12973,11 +13613,14 @@ mod win_gui {
                 st,
                 vec![("update.last_check_ts", now_unix_secs().to_string())],
             );
-            let skipped = st
-                .store
-                .lock()
-                .ok()
-                .and_then(|g| g.get_setting("update.skipped_version").ok().flatten());
+            let skipped = if !st.optimizing && !st.resetting {
+                st.store
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| g.get_setting("update.skipped_version").ok().flatten())
+            } else {
+                None
+            };
             Some((item, st.dark_mode, st.lang.is_en(), st.dpi, skipped))
         });
 
@@ -13580,13 +14223,14 @@ mod win_gui {
                         Some((
                             st.quick_launcher_mode,
                             Arc::clone(&st.store),
+                            st.db_path_str.clone(),
                             st.dark_mode,
                             st.lang.is_en(),
                             st.dpi,
                         ))
                     });
-                    if let Some((true, store, dark, en, dpi)) = ql_snap {
-                        crate::launcher::toggle(hwnd, store, dark, en, dpi);
+                    if let Some((true, store, db_path, dark, en, dpi)) = ql_snap {
+                        crate::launcher::toggle(hwnd, store, db_path, dark, en, dpi);
                     } else {
                         toggle_main_window(hwnd);
                     }
@@ -13644,22 +14288,30 @@ mod win_gui {
                     st.optimizing = false;
                     st.status_override = None;
                     let owner = st.settings_dlg.as_ref().map(|d| d.hwnd).unwrap_or(hwnd);
-                    if let Some(ref dlg) = st.settings_dlg {
-                        set_window_text(
-                            dlg.btn_optimize,
-                            if en { "Optimize DB" } else { "优化索引库" },
-                        );
-                        EnableWindow(dlg.btn_optimize, 1);
-                        EnableWindow(dlg.btn_reset, 1);
-                        InvalidateRect(dlg.btn_optimize, null(), 0);
-                        InvalidateRect(dlg.btn_reset, null(), 0);
-                    }
+                    let dlg_btns = st
+                        .settings_dlg
+                        .as_ref()
+                        .map(|dlg| (dlg.btn_optimize, dlg.btn_reset));
                     let outcome = st.optimize_result.lock().ok().and_then(|mut g| g.take())?;
-                    Some((owner, en, outcome))
+                    Some((owner, en, outcome, dlg_btns))
                 });
+                if let Some((_, en, _, Some((btn_opt, btn_reset)))) = &done_info {
+                    set_window_text(
+                        *btn_opt,
+                        if *en {
+                            "Optimize DB"
+                        } else {
+                            "优化索引库"
+                        },
+                    );
+                    EnableWindow(*btn_opt, 1);
+                    EnableWindow(*btn_reset, 1);
+                    InvalidateRect(*btn_opt, null(), 0);
+                    InvalidateRect(*btn_reset, null(), 0);
+                }
                 refresh_index_counts();
                 InvalidateRect(hwnd, null(), 0);
-                if let Some((owner, en, outcome)) = done_info {
+                if let Some((owner, en, outcome, _)) = done_info {
                     let (title, body, icon, short_status) = match outcome {
                         Ok(r) => {
                             let dur = if r.elapsed_ms >= 1000.0 {
@@ -13736,20 +14388,24 @@ mod win_gui {
                     st.resetting = false;
                     st.status_override = None;
                     let owner = st.settings_dlg.as_ref().map(|d| d.hwnd).unwrap_or(hwnd);
-                    if let Some(ref dlg) = st.settings_dlg {
-                        set_window_text(dlg.btn_reset, if en { "Clear index" } else { "清空索引" });
-                        EnableWindow(dlg.btn_optimize, 1);
-                        EnableWindow(dlg.btn_reset, 1);
-                        InvalidateRect(dlg.btn_optimize, null(), 0);
-                        InvalidateRect(dlg.btn_reset, null(), 0);
-                    }
+                    let dlg_btns = st
+                        .settings_dlg
+                        .as_ref()
+                        .map(|dlg| (dlg.btn_optimize, dlg.btn_reset));
                     let outcome = st.reset_result.lock().ok().and_then(|mut g| g.take())?;
-                    Some((owner, en, outcome))
+                    Some((owner, en, outcome, dlg_btns))
                 });
+                if let Some((_, en, _, Some((btn_opt, btn_reset)))) = &done_info {
+                    set_window_text(*btn_reset, if *en { "Clear index" } else { "清空索引" });
+                    EnableWindow(*btn_opt, 1);
+                    EnableWindow(*btn_reset, 1);
+                    InvalidateRect(*btn_opt, null(), 0);
+                    InvalidateRect(*btn_reset, null(), 0);
+                }
                 refresh_index_counts();
                 perform_search();
                 InvalidateRect(hwnd, null(), 0);
-                if let Some((owner, en, Err(e))) = done_info {
+                if let Some((owner, en, Err(e), _)) = done_info {
                     MessageBoxW(
                         owner,
                         to_wide(&if en {
@@ -13837,27 +14493,192 @@ mod win_gui {
                 } else if wparam == TIMER_WAKE_RECONCILE {
                     KillTimer(hwnd, TIMER_WAKE_RECONCILE);
                     restart_watcher_async();
-                    let should_scan = STATE.with(|cell| {
-                        cell.borrow().as_ref().is_some_and(|st| {
-                            if st.scanning || st.paused {
-                                return false;
-                            }
-                            let Ok(g) = st.store.lock() else {
-                                return false;
-                            };
-                            let Ok(roots) = g.roots() else {
-                                return false;
-                            };
-                            let tracked = g.status().map(|s| s.indexed + s.skipped).unwrap_or(0);
-                            !wispseek::watcher::should_skip_background_full_reconcile(
-                                &roots,
-                                tracked,
-                                &WatchConfig::default(),
-                            )
-                        })
+                    let wake_job = STATE.with(|cell| {
+                        let b = cell.borrow();
+                        let st = b.as_ref()?;
+                        if st.scanning || st.paused || st.optimizing || st.resetting {
+                            return None;
+                        }
+                        Some((
+                            st.hwnd_main as usize,
+                            st.db_path_str.clone(),
+                            Arc::clone(&st.store),
+                            Arc::clone(&st.wake_should_scan),
+                        ))
                     });
-                    if should_scan {
+                    if let Some((hm_raw, db_path, store_arc, flag)) = wake_job {
+                        thread::spawn(move || {
+                            let should = if !db_path.is_empty() && db_path != ":memory:" {
+                                Store::open_readonly(&db_path)
+                                    .ok()
+                                    .and_then(|g| {
+                                        let roots = g.roots().ok()?;
+                                        let tracked =
+                                            g.status().map(|s| s.indexed + s.skipped).unwrap_or(0);
+                                        Some(
+                                            !wispseek::watcher::should_skip_background_full_reconcile(
+                                                &roots,
+                                                tracked,
+                                                &WatchConfig::default(),
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                            } else {
+                                store_arc
+                                    .try_lock()
+                                    .ok()
+                                    .and_then(|g| {
+                                        let roots = g.roots().ok()?;
+                                        let tracked =
+                                            g.status().map(|s| s.indexed + s.skipped).unwrap_or(0);
+                                        Some(
+                                            !wispseek::watcher::should_skip_background_full_reconcile(
+                                                &roots,
+                                                tracked,
+                                                &WatchConfig::default(),
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                            };
+                            if should {
+                                flag.store(true, Ordering::SeqCst);
+                                PostMessageW(hm_raw as HWND, WM_WAKE_CHECK_DONE, 0, 0);
+                            }
+                        });
+                    }
+                }
+                0
+            }
+            WM_COUNTS_READY => {
+                let updated = STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    if let Some((indexed, docs, roots)) =
+                        st.counts_pending.lock().ok().and_then(|mut g| g.take())
+                    {
+                        st.indexed_count = indexed;
+                        st.docs_count = docs;
+                        st.roots_count = roots;
+                    }
+                    Some(st.settings_dlg.is_some())
+                });
+                if let Some(has_dlg) = updated {
+                    if has_dlg && wparam != 0 {
+                        refresh_settings_dialog();
+                    }
+                    if wparam == 1 {
+                        restart_watcher_async();
+                        layout_controls(hwnd);
                         trigger_background_scan();
+                    } else if wparam == 2 {
+                        restart_watcher_async();
+                        perform_search();
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_VISUAL_READY => {
+                handle_visual_ready();
+                0
+            }
+            WM_SEM_PROBE_DONE => {
+                let payload = STATE.with(|c| {
+                    let b = c.borrow();
+                    let st = b.as_ref()?;
+                    let owner = st.settings_dlg.as_ref().map(|d| d.hwnd).unwrap_or(hwnd);
+                    let item = st.sem_probe_pending.lock().ok()?.take()?;
+                    Some((owner, item))
+                });
+                set_status_override(None);
+                if let Some((owner, (title, body, icon))) = payload {
+                    if IsWindowVisible(owner) != 0 {
+                        MessageBoxW(
+                            owner,
+                            to_wide(&body).as_ptr(),
+                            to_wide(&title).as_ptr(),
+                            icon,
+                        );
+                    }
+                }
+                0
+            }
+            WM_ARCHIVE_DONE => {
+                let msg = STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .and_then(|s| s.archive_pending.lock().ok()?.take())
+                });
+                set_status_override(None);
+                if let Some(body) = msg {
+                    if IsWindowVisible(hwnd) != 0 {
+                        MessageBoxW(
+                            hwnd,
+                            to_wide(&body).as_ptr(),
+                            to_wide("批量归档完成").as_ptr(),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                }
+                0
+            }
+            WM_ISSUES_READY => {
+                let report = STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    let (title, meta, body) = st.issues_pending.lock().ok()?.take()?;
+                    st.inspector_title = title;
+                    st.inspector_meta = meta;
+                    st.status_override = None;
+                    Some((
+                        st.hwnd_preview,
+                        palette(st.dark_mode),
+                        st.rich_edit_loaded,
+                        body,
+                    ))
+                });
+                if let Some((hp, pal, rich, txt)) = report {
+                    set_window_text(hp, &txt);
+                    if rich {
+                        apply_richedit_reader_style(hp, pal, true);
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_WAKE_CHECK_DONE => {
+                let fire = STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.wake_should_scan.swap(false, Ordering::SeqCst))
+                });
+                if fire {
+                    trigger_background_scan();
+                }
+                0
+            }
+            WM_SETTINGS_MSG_READY => {
+                let payload = STATE.with(|c| {
+                    let b = c.borrow();
+                    let st = b.as_ref()?;
+                    let owner = st.settings_dlg.as_ref().map(|d| d.hwnd).unwrap_or(hwnd);
+                    let item = st.settings_msg_pending.lock().ok()?.take()?;
+                    Some((owner, item))
+                });
+                if let Some((owner, (title, body, icon, trigger_scan))) = payload {
+                    if trigger_scan {
+                        refresh_index_counts();
+                        trigger_background_scan();
+                    }
+                    if IsWindowVisible(owner) != 0 {
+                        MessageBoxW(
+                            owner,
+                            to_wide(&body).as_ptr(),
+                            to_wide(&title).as_ptr(),
+                            icon,
+                        );
                     }
                 }
                 0
@@ -13899,25 +14720,25 @@ mod win_gui {
                 0
             }
             WM_SCAN_DONE => {
-                let done_msg = STATE.with(|cell| {
+                let done_info = STATE.with(|cell| {
                     let mut b = cell.borrow_mut();
                     let st = b.as_mut()?;
                     st.scanning = false;
-                    set_window_text(
-                        st.hwnd_btn_rescan,
-                        if st.lang.is_en() {
-                            "Refresh"
-                        } else {
-                            "更新索引"
-                        },
-                    );
-                    InvalidateRect(st.hwnd_btn_rescan, null(), 0);
-                    st.last_scan_msg
+                    let msg = st
+                        .last_scan_msg
                         .lock()
                         .ok()
                         .map(|m| m.clone())
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty());
+                    Some((st.hwnd_btn_rescan, st.lang.is_en(), msg))
                 });
+                let done_msg = if let Some((btn_rescan, en, msg)) = done_info {
+                    set_window_text(btn_rescan, if en { "Refresh" } else { "更新索引" });
+                    InvalidateRect(btn_rescan, null(), 0);
+                    msg
+                } else {
+                    None
+                };
                 refresh_index_counts();
                 let had_active = STATE.with(|c| {
                     c.borrow()
@@ -14100,15 +14921,30 @@ mod win_gui {
                     ID_BTN_VIEWS => show_views_menu(hwnd),
                     ID_VIEW_ADD => save_current_view(),
                     ID_VIEW_DEL_LAST => {
-                        STATE.with(|c| {
-                            if let Some(st) = c.borrow().as_ref() {
-                                if let Some(first) = st.saved_views.first() {
-                                    if let Ok(g) = st.store.lock() {
-                                        let _ = g.delete_saved_view(first.id);
-                                    }
-                                }
+                        let job = STATE.with(|c| {
+                            let mut b = c.borrow_mut();
+                            let st = b.as_mut()?;
+                            if st.optimizing || st.resetting || st.saved_views.is_empty() {
+                                return None;
                             }
+                            let removed = st.saved_views.remove(0);
+                            Some((removed.id, st.db_path_str.clone(), Arc::clone(&st.store)))
                         });
+                        if let Some((view_id, db_path, store_arc)) = job {
+                            if view_id > 0 {
+                                thread::spawn(move || {
+                                    if !db_path.is_empty() && db_path != ":memory:" {
+                                        if let Ok(bg) = Store::open(&db_path) {
+                                            let _ = bg.delete_saved_view(view_id);
+                                            return;
+                                        }
+                                    }
+                                    if let Ok(g) = store_arc.lock() {
+                                        let _ = g.delete_saved_view(view_id);
+                                    }
+                                });
+                            }
+                        }
                     }
                     ID_BTN_THEME => {
                         let next_dark = STATE
@@ -14262,6 +15098,7 @@ mod win_gui {
             }
             WM_DESTROY => {
                 crate::launcher::destroy();
+                crate::diff_ui::shutdown_diff_resources();
                 save_window_layout(hwnd);
                 PostQuitMessage(0);
                 0

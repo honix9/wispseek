@@ -39,9 +39,6 @@ impl ApiServer {
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| {
             AppError::with_source(ErrorKind::Io, "bind loopback HTTP listener failed", err)
         })?;
-        listener.set_nonblocking(true).map_err(|err| {
-            AppError::with_source(ErrorKind::Io, "configure listener nonblocking failed", err)
-        })?;
         let addr = listener.local_addr().map_err(|err| {
             AppError::with_source(ErrorKind::Io, "read listener local address failed", err)
         })?;
@@ -101,7 +98,8 @@ impl ApiServer {
 
     /// Stops the HTTP server and waits for its accept thread to exit.
     pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -110,7 +108,8 @@ impl ApiServer {
 
 impl Drop for ApiServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -150,13 +149,18 @@ fn write_token_file(path: &PathBuf, token: &str) -> Result<(), AppError> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(user) = std::env::var("USERNAME") {
             let grant = format!("{user}:(R,W)");
-            let _ = std::process::Command::new("icacls")
-                .arg(path)
-                .args(["/inheritance:r", "/grant:r", &grant])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            let path_bg = path.clone();
+            let _ = thread::Builder::new()
+                .name("wispseek-token-acl".to_string())
+                .spawn(move || {
+                    let _ = std::process::Command::new("icacls")
+                        .arg(&path_bg)
+                        .args(["/inheritance:r", "/grant:r", &grant])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                });
         }
     }
     Ok(())
@@ -168,9 +172,12 @@ fn accept_loop(
     token: String,
     stop: Arc<AtomicBool>,
 ) {
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, peer)) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 if !peer.ip().is_loopback() {
                     continue;
                 }
@@ -180,11 +187,12 @@ fn accept_loop(
                     let _ = handle_connection(stream, store_c, &token_c);
                 });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
-                thread::sleep(Duration::from_millis(50));
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
             }
         }
     }

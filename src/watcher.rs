@@ -811,7 +811,6 @@ fn watch_loop(
     let mut last_reconcile = Instant::now();
     let mut storm_window_start = Instant::now();
     let mut storm_window_events = 0usize;
-    let poll_slice = Duration::from_millis(80);
     // Cap coalescing latency so continuous writes (e.g. an active log file) cannot starve flushing.
     let max_coalesce = config
         .debounce
@@ -830,6 +829,8 @@ fn watch_loop(
             if let Some(w) = worker_exe_for_watcher() {
                 s.set_worker_exe(w);
             }
+            s.set_cache_size_kb(1024);
+            s.shrink_memory();
             s
         })
     } else {
@@ -837,7 +838,27 @@ fn watch_loop(
     };
 
     while !stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(poll_slice) {
+        let is_paused = paused.load(Ordering::Relaxed);
+        let wait_timeout = if !pending.is_empty() && !is_paused {
+            let rem_debounce = last_event_at
+                .map(|t| config.debounce.saturating_sub(t.elapsed()))
+                .unwrap_or(Duration::ZERO);
+            let rem_max = first_event_at
+                .map(|t| max_coalesce.saturating_sub(t.elapsed()))
+                .unwrap_or(Duration::ZERO);
+            rem_debounce.min(rem_max).min(Duration::from_millis(200))
+        } else if !pending.is_empty() && is_paused {
+            Duration::from_millis(500)
+        } else if let Some(interval) = config.reconcile_interval {
+            interval
+                .saturating_sub(last_reconcile.elapsed())
+                .min(Duration::from_secs(30))
+        } else {
+            // Truly idle: park in kernel wait until an event arrives or the channel closes on stop().
+            Duration::from_secs(30)
+        };
+
+        match rx.recv_timeout(wait_timeout) {
             Ok(path) => {
                 if storm_window_start.elapsed() >= Duration::from_secs(1) {
                     storm_window_start = Instant::now();
@@ -881,6 +902,7 @@ fn watch_loop(
             last_event_at = None;
             if let Some(ref mut s) = bg_store {
                 let _ = apply_changed_paths(s, &batch);
+                s.shrink_memory();
             } else if let Ok(mut guard) = store.lock() {
                 let _ = apply_changed_paths(&mut guard, &batch);
             }
@@ -906,6 +928,7 @@ fn watch_loop(
                 if !should_skip_background_full_reconcile(&roots, tracked_files, &config) {
                     if let Some(ref mut s) = bg_store {
                         let _ = s.scan_with_control(true, Some(&stop), None);
+                        s.shrink_memory();
                     } else if let Ok(mut guard) = store.lock() {
                         let _ = guard.scan_with_control(true, Some(&stop), None);
                     }

@@ -9,9 +9,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -74,7 +74,13 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 /// Initializes OLE on the current UI thread (required for `SHDoDragDrop`).
 pub unsafe fn ole_initialize() {
-    let ole = LoadLibraryW(to_wide("ole32.dll").as_ptr());
+    let w = to_wide("ole32.dll");
+    let mut owned = false;
+    let mut ole = GetModuleHandleW(w.as_ptr());
+    if ole.is_null() {
+        ole = LoadLibraryW(w.as_ptr());
+        owned = !ole.is_null();
+    }
     if ole.is_null() {
         return;
     }
@@ -82,11 +88,15 @@ pub unsafe fn ole_initialize() {
         let f: FnOleInit = std::mem::transmute::<FarProc, FnOleInit>(p);
         let _ = f(null_mut());
     }
+    if owned {
+        FreeLibrary(ole);
+    }
 }
 
 /// Uninitializes OLE before UI thread exit.
 pub unsafe fn ole_uninitialize() {
-    let ole = LoadLibraryW(to_wide("ole32.dll").as_ptr());
+    let w = to_wide("ole32.dll");
+    let ole = GetModuleHandleW(w.as_ptr());
     if ole.is_null() {
         return;
     }
@@ -115,7 +125,13 @@ pub unsafe fn start_file_drag(hwnd: HWND, raw_paths: &[String]) {
         return;
     }
 
-    let shell = LoadLibraryW(to_wide("shell32.dll").as_ptr());
+    let w_shell = to_wide("shell32.dll");
+    let mut owned_shell = false;
+    let mut shell = GetModuleHandleW(w_shell.as_ptr());
+    if shell.is_null() {
+        shell = LoadLibraryW(w_shell.as_ptr());
+        owned_shell = !shell.is_null();
+    }
     if shell.is_null() {
         return;
     }
@@ -124,6 +140,9 @@ pub unsafe fn start_file_drag(hwnd: HWND, raw_paths: &[String]) {
         GetProcAddress(shell, c"SHCreateShellItemArrayFromIDLists".as_ptr().cast()),
         GetProcAddress(shell, c"SHDoDragDrop".as_ptr().cast()),
     ) else {
+        if owned_shell {
+            FreeLibrary(shell);
+        }
         return;
     };
     let parse_name: FnSHParseDisplayName =
@@ -173,6 +192,9 @@ pub unsafe fn start_file_drag(hwnd: HWND, raw_paths: &[String]) {
 
     for pidl in pidls {
         CoTaskMemFree(pidl);
+    }
+    if owned_shell {
+        FreeLibrary(shell);
     }
     let _ = null::<u16>();
 }
