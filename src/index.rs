@@ -288,6 +288,12 @@ pub struct IndexStatus {
     pub cloud_placeholders: usize,
     /// Count of files with `status = 2` (error).
     pub errors: usize,
+    /// Categorized count of failed files (`status = 2`) grouped by `error_kind`
+    /// (e.g. `parse`, `encrypted`, `io`, `timeout`, `internal`).
+    pub error_breakdown: BTreeMap<String, usize>,
+    /// Categorized count of skipped files (`status = 1`) grouped by `error_kind`
+    /// (e.g. `unsupported`, `ocr_disabled`, `no_text`, `empty_file`, `lock_file`).
+    pub skipped_breakdown: BTreeMap<String, usize>,
     /// Count of rows in the FTS5 `docs` table.
     pub docs: usize,
     /// Tokenizer version recorded in `meta`.
@@ -3475,27 +3481,69 @@ impl Store {
 
     /// Lists skipped (`status = 1`) and failed (`status = 2`) files with diagnostic reasons.
     pub fn list_issue_files(&self, limit: usize) -> Result<Vec<IssueFileInfo>, AppError> {
+        self.list_issue_files_filtered(limit, None)
+    }
+
+    /// Lists skipped (`status = 1`) and failed (`status = 2`) files, optionally filtered by `error_kind`.
+    pub fn list_issue_files_filtered(
+        &self,
+        limit: usize,
+        error_kind: Option<&str>,
+    ) -> Result<Vec<IssueFileInfo>, AppError> {
         let eff_limit = limit.clamp(1, 500) as i64;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT path, status, COALESCE(error_kind, ''), COALESCE(error_msg, '') \
-                 FROM files WHERE status IN (1, 2) ORDER BY status DESC, indexed_at DESC LIMIT ?1",
-            )
-            .map_err(|err| AppError::with_source(ErrorKind::Internal, "list issue files", err))?;
-        let rows = stmt
-            .query_map([eff_limit], |row| {
-                Ok(IssueFileInfo {
-                    path: row.get(0)?,
-                    status: row.get(1)?,
-                    error_kind: row.get(2)?,
-                    error_msg: row.get(3)?,
-                })
-            })
-            .map_err(|err| AppError::with_source(ErrorKind::Internal, "map issue files", err))?;
+        let kind_filter = error_kind.map(str::trim).filter(|s| !s.is_empty());
         let mut out = Vec::new();
-        for r in rows.flatten() {
-            out.push(r);
+        if let Some(kind) = kind_filter {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT path, status, COALESCE(error_kind, ''), COALESCE(error_msg, '') \
+                     FROM files WHERE status IN (1, 2) AND LOWER(COALESCE(error_kind, '')) = LOWER(?1) \
+                     ORDER BY status DESC, indexed_at DESC LIMIT ?2",
+                )
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "list filtered issue files", err)
+                })?;
+            let rows = stmt
+                .query_map(params![kind, eff_limit], |row| {
+                    Ok(IssueFileInfo {
+                        path: row.get(0)?,
+                        status: row.get(1)?,
+                        error_kind: row.get(2)?,
+                        error_msg: row.get(3)?,
+                    })
+                })
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "map filtered issue files", err)
+                })?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT path, status, COALESCE(error_kind, ''), COALESCE(error_msg, '') \
+                     FROM files WHERE status IN (1, 2) ORDER BY status DESC, indexed_at DESC LIMIT ?1",
+                )
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "list issue files", err)
+                })?;
+            let rows = stmt
+                .query_map([eff_limit], |row| {
+                    Ok(IssueFileInfo {
+                        path: row.get(0)?,
+                        status: row.get(1)?,
+                        error_kind: row.get(2)?,
+                        error_msg: row.get(3)?,
+                    })
+                })
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "map issue files", err)
+                })?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
         }
         Ok(out)
     }
@@ -3880,6 +3928,39 @@ impl Store {
 
         let (index_updated_at, stale_seconds) = self.index_freshness();
 
+        let mut error_breakdown = BTreeMap::new();
+        let mut skipped_breakdown = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT status, COALESCE(NULLIF(error_kind, ''), 'unknown'), COUNT(*) \
+                     FROM files WHERE status IN (1, 2) \
+                     GROUP BY status, COALESCE(NULLIF(error_kind, ''), 'unknown')",
+                )
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "query issue breakdown", err)
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?.max(0) as usize,
+                    ))
+                })
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "map issue breakdown", err)
+                })?;
+            for r in rows.flatten() {
+                if r.0 == STATUS_ERROR {
+                    error_breakdown.insert(r.1, r.2);
+                } else if r.0 == STATUS_SKIPPED {
+                    skipped_breakdown.insert(r.1, r.2);
+                }
+            }
+        }
+
         Ok(IndexStatus {
             db: self.db_label.clone(),
             roots,
@@ -3888,6 +3969,8 @@ impl Store {
             skipped,
             cloud_placeholders,
             errors,
+            error_breakdown,
+            skipped_breakdown,
             docs,
             tokenizer_version,
             on_battery: query_power_state().on_battery,
@@ -4843,12 +4926,20 @@ fn prepare_single(
                                 message: "unknown worker error".to_string(),
                             });
                             match err.kind.as_str() {
-                                "unsupported" | "no_text" | "ocr_disabled" => DocOutcome::Skipped {
+                                "unsupported" | "no_text" | "ocr_disabled" | "empty_file"
+                                | "lock_file" => DocOutcome::Skipped {
                                     error_kind: match err.kind.as_str() {
                                         "no_text" => "no_text",
                                         "ocr_disabled" => "ocr_disabled",
+                                        "empty_file" => "empty_file",
+                                        "lock_file" => "lock_file",
                                         _ => "unsupported",
                                     },
+                                    error_msg: err.message,
+                                    image_meta,
+                                },
+                                "encrypted" => DocOutcome::Failed {
+                                    error_kind: "encrypted",
                                     error_msg: err.message,
                                     image_meta,
                                 },

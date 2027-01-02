@@ -540,11 +540,21 @@ pub fn dispatch_extraction_with_ocr(
     max_bytes: usize,
     ocr_enabled: bool,
 ) -> ExtractResponse {
-    if !path.exists() {
-        return err_response("io", format!("file not found: {}", path.display()));
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => return err_response("io", format!("file not accessible: {err}")),
+    };
+
+    if is_office_lock_filename(path) {
+        return err_response("lock_file", "temporary Office/WPS lock file skipped");
     }
 
-    match route_extractor(path) {
+    let routed = route_extractor(path);
+    if meta.len() == 0 && !matches!(routed, Some(ExtractorKind::Text)) {
+        return err_response("empty_file", "empty 0-byte file");
+    }
+
+    match routed {
         Some(ExtractorKind::Office) => extract_office(path, max_bytes),
         Some(ExtractorKind::Pdf) => extract_pdf_with_ocr(path, max_bytes, ocr_enabled),
         Some(ExtractorKind::Archive) => extract_archive(path, max_bytes),
@@ -603,12 +613,136 @@ fn err_response(kind: &str, message: impl Into<String>) -> ExtractResponse {
     }
 }
 
+fn is_office_lock_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    low.starts_with("~$")
+        || low.starts_with(".~lock.")
+        || (low.starts_with("~wrl") && low.ends_with(".tmp"))
+}
+
 fn has_zip_magic(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic).is_ok() && &magic[..2] == b"PK"
+}
+
+fn has_ole2_magic(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && magic == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+}
+
+fn is_encrypted_ole2_office(path: &Path) -> bool {
+    if !has_ole2_magic(path) {
+        return false;
+    }
+    let Ok(comp) = cfb::open(path) else {
+        return false;
+    };
+    comp.exists("/EncryptedPackage")
+        || comp.exists("EncryptedPackage")
+        || comp.exists("/EncryptionInfo")
+        || comp.exists("EncryptionInfo")
+}
+
+/// Recovers readable text from real-world disguised Office files (e.g. OA/ERP HTML `<table>`
+/// exports saved as `.xls`, RTF documents saved as `.doc`, or multi-row CSV/TSV saved as `.xls`/`.et`).
+fn try_extract_disguised_office_text(
+    path: &Path,
+    ext: &str,
+    max_bytes: usize,
+) -> Option<ExtractResponse> {
+    let mut f = File::open(path).ok()?;
+    let mut head = [0u8; 4096];
+    let n = f.read(&mut head).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let sniff = &head[..n];
+    // Reject known binary container magics so genuinely corrupted binaries still report `parse`.
+    if sniff.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+        || sniff.starts_with(b"PK\x03\x04")
+        || sniff.starts_with(b"%PDF")
+        || sniff.starts_with(&[0x89, b'P', b'N', b'G'])
+        || sniff.starts_with(&[0xFF, 0xD8, 0xFF])
+        || sniff.starts_with(b"7z\xBC\xAF")
+        || sniff.starts_with(b"Rar!")
+        || sniff.starts_with(b"ITSF")
+    {
+        return None;
+    }
+
+    let trimmed_bytes = sniff.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(sniff);
+    let trimmed_start = trimmed_bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(trimmed_bytes.len());
+    if trimmed_bytes[trimmed_start..].starts_with(b"{\\rtf") {
+        let rtf = extract_rtf(path, max_bytes);
+        if rtf.ok && !rtf.text.trim().is_empty() {
+            return Some(rtf);
+        }
+        return None;
+    }
+
+    let head_text = decode_bytes(sniff)
+        .map(|(t, _)| t)
+        .unwrap_or_else(|_| String::from_utf8_lossy(sniff).into_owned());
+    let head_low = head_text.to_ascii_lowercase();
+    let looks_markup = head_low.contains("<html")
+        || head_low.contains("<!doctype")
+        || head_low.contains("<table")
+        || head_low.contains("<?xml")
+        || head_low.contains("mso-application")
+        || head_low.contains("mime-version:")
+        || head_low.contains("<workbook")
+        || head_low.contains("<w:document");
+
+    if looks_markup {
+        let file = File::open(path).ok()?;
+        let mut raw = Vec::new();
+        file.take(max_bytes.saturating_mul(2) as u64)
+            .read_to_end(&mut raw)
+            .ok()?;
+        let decoded = decode_bytes(&raw)
+            .map(|(t, _)| t)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&raw).into_owned());
+        let mut stripped = strip_html_tags(&decoded);
+        truncate_utf8(&mut stripped, max_bytes);
+        if !stripped.trim().is_empty() {
+            return Some(ok_response(stripped, "office-html-fallback", Some(1)));
+        }
+        return None;
+    }
+
+    // Strict tabular CSV/TSV fallback ONLY for legacy spreadsheet extensions (`.xls` / `.et`)
+    // so corrupted `.docx`/`.pptx` garbage text still surfaces cleanly as `parse` error.
+    if matches!(ext, "xls" | "et") && !sniff.contains(&0) {
+        let non_empty_lines: Vec<&str> = head_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(10)
+            .collect();
+        let looks_tabular = non_empty_lines.len() >= 2
+            && (non_empty_lines.iter().filter(|l| l.contains('\t')).count() >= 2
+                || non_empty_lines.iter().filter(|l| l.contains(',')).count() >= 2);
+        if looks_tabular {
+            if let Ok(res) = crate::extractor::extract_text_file(path, max_bytes) {
+                if !res.text.trim().is_empty() {
+                    return Some(ok_response(res.text, "office-csv-fallback", Some(1)));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Extracts plain text from Office, legacy Office/WPS, ODF, OFD, XMind, EPUB, RTF, EML, and MSG.
@@ -626,11 +760,35 @@ pub fn extract_office(path: &Path, max_bytes: usize) -> ExtractResponse {
         "sqlite" | "sqlite3" => return extract_sqlite(path, max_bytes),
         "mobi" | "azw3" | "prc" => return extract_mobi(path, max_bytes),
         "chm" => return extract_chm(path, max_bytes),
-        "xls" | "xlsb" => return extract_spreadsheet_calamine(path, max_bytes),
+        "xls" | "xlsb" => {
+            let cal = extract_spreadsheet_calamine(path, max_bytes);
+            if cal.ok && !cal.text.trim().is_empty() {
+                return cal;
+            }
+            if ext == "xls" && has_zip_magic(path) {
+                // `.xlsx` renamed to `.xls`: fall through to OOXML ZIP extractor.
+            } else {
+                if is_encrypted_ole2_office(path) {
+                    return err_response("encrypted", "password-protected Excel spreadsheet");
+                }
+                if let Some(fallback) = try_extract_disguised_office_text(path, &ext, max_bytes) {
+                    return fallback;
+                }
+                return cal;
+            }
+        }
         "xlsx" | "xlsm" | "ods" => {
             let cal = extract_spreadsheet_calamine(path, max_bytes);
             if cal.ok && !cal.text.trim().is_empty() {
                 return cal;
+            }
+            if !has_zip_magic(path) {
+                if is_encrypted_ole2_office(path) {
+                    return err_response("encrypted", "password-protected Excel spreadsheet");
+                }
+                if let Some(fallback) = try_extract_disguised_office_text(path, &ext, max_bytes) {
+                    return fallback;
+                }
             }
         }
         "et" => {
@@ -639,11 +797,41 @@ pub fn extract_office(path: &Path, max_bytes: usize) -> ExtractResponse {
                 return cal;
             }
             if !has_zip_magic(path) {
+                if is_encrypted_ole2_office(path) {
+                    return err_response("encrypted", "password-protected WPS spreadsheet");
+                }
+                if let Some(fallback) = try_extract_disguised_office_text(path, &ext, max_bytes) {
+                    return fallback;
+                }
                 return cal;
             }
         }
-        "doc" | "wps" if !has_zip_magic(path) => return extract_ole_doc(path, max_bytes),
-        "ppt" | "dps" if !has_zip_magic(path) => return extract_ole_ppt(path, max_bytes),
+        "doc" | "wps" if !has_zip_magic(path) => {
+            let ole = extract_ole_doc(path, max_bytes);
+            if ole.ok || ole.error.as_ref().is_some_and(|e| e.kind == "encrypted") {
+                return ole;
+            }
+            if is_encrypted_ole2_office(path) {
+                return err_response("encrypted", "password-protected Word/WPS document");
+            }
+            if let Some(fallback) = try_extract_disguised_office_text(path, &ext, max_bytes) {
+                return fallback;
+            }
+            return ole;
+        }
+        "ppt" | "dps" if !has_zip_magic(path) => {
+            let ole = extract_ole_ppt(path, max_bytes);
+            if ole.ok {
+                return ole;
+            }
+            if is_encrypted_ole2_office(path) {
+                return err_response("encrypted", "password-protected PowerPoint presentation");
+            }
+            if let Some(fallback) = try_extract_disguised_office_text(path, &ext, max_bytes) {
+                return fallback;
+            }
+            return ole;
+        }
         "msg" => return extract_ole_msg(path, max_bytes),
         _ => {}
     }
@@ -655,14 +843,26 @@ pub fn extract_office(path: &Path, max_bytes: usize) -> ExtractResponse {
     let mut archive = match ZipArchive::new(file) {
         Ok(a) => a,
         Err(err) => {
-            return err_response("parse", format!("corrupted document zip container: {err}"))
+            if is_encrypted_ole2_office(path) {
+                return err_response("encrypted", "password-protected Office document");
+            }
+            if has_ole2_magic(path) && matches!(ext.as_str(), "docx" | "docm" | "wps") {
+                let ole = extract_ole_doc(path, max_bytes);
+                if ole.ok || ole.error.as_ref().is_some_and(|e| e.kind == "encrypted") {
+                    return ole;
+                }
+            }
+            if let Some(fallback) = try_extract_disguised_office_text(path, &ext, max_bytes) {
+                return fallback;
+            }
+            return err_response("parse", format!("corrupted document zip container: {err}"));
         }
     };
 
     let eff_ext = match ext.as_str() {
-        "wps" => "docx",
-        "et" => "xlsx",
-        "dps" => "pptx",
+        "doc" | "wps" => "docx",
+        "xls" | "et" => "xlsx",
+        "ppt" | "dps" => "pptx",
         other => other,
     };
 
@@ -1467,6 +1667,17 @@ fn extract_ole_ppt(path: &Path, max_bytes: usize) -> ExtractResponse {
 }
 
 fn extract_ole_msg(path: &Path, max_bytes: usize) -> ExtractResponse {
+    if let Ok(mut f) = File::open(path) {
+        let mut head = [0u8; 32];
+        if let Ok(n) = f.read(&mut head) {
+            if head[..n].starts_with(b"Inno Setup Messages") {
+                return err_response(
+                    "unsupported",
+                    "Inno Setup installer message file (not an Outlook .msg email)",
+                );
+            }
+        }
+    }
     let mut comp = match cfb::open(path) {
         Ok(c) => c,
         Err(err) => return err_response("parse", format!("invalid Outlook MSG file: {err}")),
@@ -2420,7 +2631,14 @@ pub fn extract_pdf_with_ocr(path: &Path, max_bytes: usize, ocr_enabled: bool) ->
 
     let doc = match lopdf::Document::load(path) {
         Ok(d) => d,
-        Err(err) => return err_response("parse", format!("corrupted or unreadable PDF: {err}")),
+        Err(err) => {
+            let msg = err.to_string();
+            let low = msg.to_ascii_lowercase();
+            if low.contains("encrypt") || low.contains("password") || low.contains("decryption") {
+                return err_response("encrypted", format!("password-protected PDF: {msg}"));
+            }
+            return err_response("parse", format!("corrupted or unreadable PDF: {msg}"));
+        }
     };
 
     let pages = doc.get_pages();
@@ -2450,6 +2668,13 @@ pub fn extract_pdf_with_ocr(path: &Path, max_bytes: usize, ocr_enabled: bool) ->
     if !out.trim().is_empty() {
         truncate_utf8(&mut out, max_bytes);
         return ok_response(out, "lopdf", Some(page_count));
+    }
+
+    if doc.is_encrypted() {
+        return err_response(
+            "encrypted",
+            format!("password-protected PDF ({page_count} page(s))"),
+        );
     }
 
     if !ocr_enabled {
@@ -3073,10 +3298,18 @@ pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
     let mut entries = Vec::new();
     let mut combined = String::new();
     let mut total_uncompressed: u64 = 0;
+    let mut encrypted_entries: usize = 0;
 
     for i in 0..archive.len() {
-        let Ok(entry) = archive.by_index(i) else {
-            continue;
+        let entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(err) => {
+                let low = err.to_string().to_ascii_lowercase();
+                if low.contains("password") || low.contains("encrypt") || low.contains("decrypt") {
+                    encrypted_entries += 1;
+                }
+                continue;
+            }
         };
         if entry.is_dir() {
             continue;
@@ -3153,6 +3386,13 @@ pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
             combined.push_str(&text);
             entries.push(ArchiveEntry { virtual_path, text });
         }
+    }
+
+    if entries.is_empty() && encrypted_entries > 0 {
+        return err_response(
+            "encrypted",
+            format!("password-protected zip archive ({encrypted_entries} encrypted entries)"),
+        );
     }
 
     ExtractResponse {

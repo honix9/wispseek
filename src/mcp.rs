@@ -1157,11 +1157,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "wispseek_issue_files",
-            "description": "Lists skipped or failed files (e.g. encrypted PDFs, unreadable binaries) with diagnostic reasons.",
+            "description": "Lists skipped or failed files with categorized error_breakdown/skipped_breakdown counts and optional error_kind filter.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "description": "Maximum issue entries to return (1..500, default 50)." }
+                    "limit": { "type": "integer", "description": "Maximum issue entries to return (1..500, default 50)." },
+                    "error_kind": { "type": "string", "description": "Optional exact error_kind filter (e.g. parse, encrypted, io, ocr_disabled, empty_file, lock_file, unsupported)." }
                 }
             }
         }
@@ -1455,8 +1456,33 @@ fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
                 .and_then(Value::as_u64)
                 .map(|v| (v as usize).clamp(1, 500))
                 .unwrap_or(50);
-            match store.list_issue_files(limit) {
-                Ok(items) => tool_ok(json!({ "count": items.len(), "items": items })),
+            let error_kind = args.get("error_kind").and_then(Value::as_str);
+            let status_opt = store.status().ok();
+            match store.list_issue_files_filtered(limit, error_kind) {
+                Ok(items) => {
+                    let total_errors = status_opt.as_ref().map(|s| s.errors).unwrap_or(0);
+                    let total_skipped = status_opt.as_ref().map(|s| s.skipped).unwrap_or(0);
+                    let error_breakdown = status_opt
+                        .as_ref()
+                        .map(|s| json!(s.error_breakdown))
+                        .unwrap_or_else(|| json!({}));
+                    let skipped_breakdown = status_opt
+                        .as_ref()
+                        .map(|s| json!(s.skipped_breakdown))
+                        .unwrap_or_else(|| json!({}));
+                    let mut payload = json!({
+                        "count": items.len(),
+                        "total_errors": total_errors,
+                        "total_skipped": total_skipped,
+                        "error_breakdown": error_breakdown,
+                        "skipped_breakdown": skipped_breakdown,
+                        "items": items
+                    });
+                    if let Some(kind) = error_kind.filter(|s| !s.trim().is_empty()) {
+                        payload["filter_error_kind"] = json!(kind);
+                    }
+                    tool_ok(payload)
+                }
                 Err(err) => tool_err_structured(StructuredError::new(
                     "DB_ERROR",
                     format!("issue files failed: {err}"),
