@@ -2711,3 +2711,245 @@ fn redteam_40_typo_and_variant_tolerance_boundary() {
     drop(store);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Case 41: Full pinyin (`gongwen`) and initials (`gw`) recall both multi-word and 4-char compound
+/// Chinese filenames (`公文写作.txt`, `2026年公文处理规范.txt`) cleanly.
+#[test]
+fn redteam_41_pinyin_full_and_initials_gongwen_gw() {
+    let root = unique_temp_dir("rt41");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(corpus.join("公文写作.txt"), "机关文字材料规范").expect("w1");
+    fs::write(
+        corpus.join("2026年公文处理规范.txt"),
+        "党政机关行文格式要求",
+    )
+    .expect("w2");
+    fs::write(corpus.join("普通会议记录.txt"), "常规例会纪要").expect("w3");
+
+    let db = root.join("rt41.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    for q in ["gongwen", "gw"] {
+        let res = store.search(q, 10, 0).expect("pinyin search");
+        let names: Vec<String> = res.hits.iter().map(hit_name).collect();
+        println!("RT41 `{q}` -> {:?}", names);
+        assert!(
+            names.iter().any(|n| n == "公文写作.txt"),
+            "query `{q}` must recall 4-char compound `公文写作.txt`, got {:?}",
+            names
+        );
+        assert!(
+            names.iter().any(|n| n == "2026年公文处理规范.txt"),
+            "query `{q}` must recall `2026年公文处理规范.txt`, got {:?}",
+            names
+        );
+        assert!(
+            !names.iter().any(|n| n == "普通会议记录.txt"),
+            "unrelated doc must not be recalled by `{q}`"
+        );
+    }
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 42: High-frequency office polyphones (`银行`/`会计`/`重庆`/`差旅`/`出差`) recall under
+/// standard office pronunciation (`yinhang`/`yh`, `kuaiji`/`kj`, `chongqing`/`cq`, `chailv`/`cl`).
+#[test]
+fn redteam_42_pinyin_office_polyphones_recall() {
+    let root = unique_temp_dir("rt42");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(corpus.join("银行对账单.txt"), "余额调节表").expect("w1");
+    fs::write(corpus.join("会计凭证汇总.txt"), "总账科目明细").expect("w2");
+    fs::write(corpus.join("重庆分公司汇报.txt"), "西南片区经营情况").expect("w3");
+    fs::write(corpus.join("差旅费报销标准.txt"), "住宿交通补贴限额").expect("w4");
+
+    let db = root.join("rt42.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    for &(q, expected) in &[
+        ("yinhang", "银行对账单.txt"),
+        ("yh", "银行对账单.txt"),
+        ("kuaiji", "会计凭证汇总.txt"),
+        ("kj", "会计凭证汇总.txt"),
+        ("chongqing", "重庆分公司汇报.txt"),
+        ("cq", "重庆分公司汇报.txt"),
+        ("chailv", "差旅费报销标准.txt"),
+        ("cl", "差旅费报销标准.txt"),
+    ] {
+        let res = store.search(q, 10, 0).expect("polyphone query");
+        assert_eq!(
+            res.hits.first().map(hit_name).as_deref(),
+            Some(expected),
+            "polyphone query `{q}` must rank `{expected}` at #1, got {:?}",
+            res.hits.iter().map(hit_name).collect::<Vec<_>>()
+        );
+    }
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 43: Pinyin tokens coexist with Chinese/English segmentation without polluting ranking:
+/// literal code files (`app.rs`, `index.ts`, `notes.md`, `main.js`) stay #1 for their own queries.
+#[test]
+fn redteam_43_pinyin_coexists_without_polluting_ranking() {
+    let root = unique_temp_dir("rt43");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(corpus.join("app.rs"), "fn main() { println!(\"rs\"); }").expect("w1");
+    fs::write(corpus.join("index.ts"), "export const tsVersion = 1;").expect("w2");
+    fs::write(corpus.join("notes.md"), "# Markdown notes md").expect("w3");
+    fs::write(corpus.join("main.js"), "console.log('js');").expect("w4");
+    // Chinese files whose pinyin initials overlap with rs/ts/md/js
+    fs::write(corpus.join("人事管理制度.txt"), "招聘与薪酬规范").expect("w5");
+    fs::write(corpus.join("投诉处理办法.txt"), "客户信访反馈流程").expect("w6");
+    fs::write(corpus.join("名单汇总表.txt"), "参会人员登记").expect("w7");
+    fs::write(corpus.join("建设工程台账.txt"), "施工进度明细").expect("w8");
+
+    let db = root.join("rt43.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    for &(q, expected_code) in &[
+        ("app.rs", "app.rs"),
+        ("index.ts", "index.ts"),
+        ("notes.md", "notes.md"),
+        ("main.js", "main.js"),
+    ] {
+        let res = store.search(q, 10, 0).expect("code query");
+        assert_eq!(
+            res.hits.first().map(hit_name).as_deref(),
+            Some(expected_code),
+            "literal code query `{q}` must stay #1, got {:?}",
+            res.hits.iter().map(hit_name).collect::<Vec<_>>()
+        );
+    }
+
+    // Chinese exact query ranking remains unaffected
+    let cn = store.search("人事 管理", 10, 0).expect("cn query");
+    assert_eq!(
+        cn.hits.first().map(hit_name).as_deref(),
+        Some("人事管理制度.txt")
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 44: Mixed pinyin initial + Chinese keyword query (`gw 党政`, `ddg 预算`).
+#[test]
+fn redteam_44_pinyin_mixed_initials_and_chinese_body() {
+    let root = unique_temp_dir("rt44");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("公文格式范本.txt"),
+        "党政机关红头公文行文版式与印章位置说明",
+    )
+    .expect("w1");
+    fs::write(
+        corpus.join("丹东港财务汇总.txt"),
+        "2026年度预算执行与资本开支审批进度",
+    )
+    .expect("w2");
+    fs::write(corpus.join("其他文档.txt"), "党政机关日常通知与预算说明").expect("w3");
+
+    let db = root.join("rt44.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let r1 = store.search("gw 党政", 10, 0).expect("gw");
+    assert_eq!(
+        r1.hits.first().map(hit_name).as_deref(),
+        Some("公文格式范本.txt")
+    );
+    let r2 = store.search("ddg 预算", 10, 0).expect("ddg");
+    assert_eq!(
+        r2.hits.first().map(hit_name).as_deref(),
+        Some("丹东港财务汇总.txt")
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 45: False-recall audit on 2-letter English stopwords & code acronyms across a 20-doc
+/// Chinese office corpus — measures and enforces bounded false positives.
+#[test]
+fn redteam_45_pinyin_false_recall_audit() {
+    let root = unique_temp_dir("rt45");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    let office_docs = [
+        "关于加强安全生产隐患排查治理的通知.txt",
+        "年度财务预算执行分析报告.txt",
+        "党风廉政建设纪检监察通报.txt",
+        "集装箱码头泊位调度计划.txt",
+        "招标采购合同履约验收纪要.txt",
+        "信息系统架构运维故障手册.txt",
+        "人力资源薪酬绩效考核办法.txt",
+        "办公大楼搬迁后勤保障方案.txt",
+        "应急预案防汛抗台演练总结.txt",
+        "固定资产盘点清查明细台账.txt",
+        "公文写作与处理工作规范.txt",
+        "巡察整改销号闭环情况汇报.txt",
+        "员工入职转正培训考核记录.txt",
+        "税务发票红冲抵扣操作指引.txt",
+        "环保节能减排排污监测月报.txt",
+        "合规风控法务审查意见书.txt",
+        "档案归档保密借阅管理办法.txt",
+        "公务用车派车调度审批单.txt",
+        "食堂食品安全留样检查记录.txt",
+        "信息安全等保测评整改方案.txt",
+    ];
+    for name in office_docs {
+        fs::write(corpus.join(name), "正文不含任何英文两字母缩写").expect("write");
+    }
+
+    let db = root.join("rt45.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    // Common English 2-letter stopwords must NOT falsely hit unrelated Chinese office docs
+    let mut stopword_hits = 0usize;
+    for sw in ["in", "on", "to", "of", "is", "at", "by", "or", "if", "do"] {
+        let r = store.search(sw, 20, 0).expect("stopword query");
+        if r.total > 0 {
+            println!(
+                "RT45 stopword `{sw}` false hits={}: {:?}",
+                r.total,
+                r.hits.iter().map(hit_name).collect::<Vec<_>>()
+            );
+            stopword_hits += r.total;
+        }
+    }
+    println!("RT45_STOPWORD_FALSE_HITS={stopword_hits}");
+    assert_eq!(
+        stopword_hits, 0,
+        "2-letter English stopwords should have 0 false pinyin hits on standard office filenames"
+    );
+
+    // Measure transparent collision rate for 2-letter code acronyms (expected small non-zero when
+    // genuine Chinese words start with those initials, e.g. `js` -> 建设, `rs` -> 人事)
+    for ac in ["go", "ui", "db", "js", "ts", "rs", "md", "py"] {
+        let r = store.search(ac, 20, 0).expect("acronym audit");
+        println!(
+            "RT45_AUDIT `{ac}` -> hits={} {:?}",
+            r.total,
+            r.hits.iter().map(hit_name).collect::<Vec<_>>()
+        );
+    }
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}

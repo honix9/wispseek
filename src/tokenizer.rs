@@ -973,9 +973,139 @@ fn append_spaced_cjk_heading_tokens(norm_text: &str, out: &mut Vec<String>) {
     }
 }
 
+/// High-frequency Chinese office polyphone compounds whose default single-char `to_pinyin()`
+/// reading differs from standard office pronunciation (e.g. `银行` is `yinhang`, not `yinxing`).
+const OFFICE_POLYPHONES: &[(&str, &str, &str)] = &[
+    ("银行", "yinhang", "yh"),
+    ("行长", "hangzhang", "hz"),
+    ("行业", "hangye", "hy"),
+    ("会计", "kuaiji", "kj"),
+    ("财会", "caikuai", "ck"),
+    ("重庆", "chongqing", "cq"),
+    ("重申", "chongshen", "cs"),
+    ("重复", "chongfu", "cf"),
+    ("重新", "chongxin", "cx"),
+    ("长春", "changchun", "cc"),
+    ("长期", "changqi", "cq"),
+    ("长远", "changyuan", "cy"),
+    ("长度", "changdu", "cd"),
+    ("处长", "chuzhang", "cz"),
+    ("局长", "juzhang", "jz"),
+    ("部长", "buzhang", "bz"),
+    ("科长", "kezhang", "kz"),
+    ("调度", "diaodu", "dd"),
+    ("调研", "diaoyan", "dy"),
+    ("调查", "diaocha", "dc"),
+    ("调动", "diaodong", "dd"),
+    ("调休", "tiaoxiu", "tx"),
+    ("调薪", "tiaoxin", "tx"),
+    ("调整", "tiaozheng", "tz"),
+    ("出差", "chuchai", "cc"),
+    ("差旅", "chailv", "cl"),
+    ("公差", "gongchai", "gc"),
+    ("厦门", "xiamen", "xm"),
+    ("朝阳", "chaoyang", "cy"),
+    ("下载", "xiazai", "xz"),
+    ("转载", "zhuanzai", "zz"),
+    ("处理", "chuli", "cl"),
+    ("处分", "chufen", "cf"),
+    ("处置", "chuzhi", "cz"),
+    ("参与", "canyu", "cy"),
+    ("参加", "canjia", "cj"),
+    ("参考", "cankao", "ck"),
+    ("宿舍", "sushe", "ss"),
+    ("数量", "shuliang", "sl"),
+    ("数据", "shuju", "sj"),
+];
+
 /// Emits segmented CJK sub-phrase pinyin initials & full-spellings for a single CJK run
-/// (e.g. `"年财务报表"` -> segments `["年", "财务", "报表"]` -> emits `"cwbb"`, `"caiwubaobiao"`, `"cw"`, `"bb"`).
+/// (e.g. `"年财务报表"` -> segments `["年", "财务", "报表"]` -> emits `"cwbb"`, `"caiwubaobiao"`, `"cw"`, `"bb"`),
+/// plus 2-char/3-char sliding full-spellings & word-aligned initials (handling compound 4-char
+/// dictionary words like `"公文写作"` -> `"gongwen"`/`"gw"`/`"xiezuo"`/`"xz"`) and office polyphones.
 fn push_cjk_run_segmented_pinyin(run: &str, tokens: &mut Vec<String>) {
+    let push_uniq = |toks: &mut Vec<String>, s: String| {
+        if !s.is_empty() && !toks.contains(&s) {
+            toks.push(s);
+        }
+    };
+
+    // 1. Emit curated office polyphone readings whenever a compound appears in the run.
+    for &(compound, full, init) in OFFICE_POLYPHONES {
+        if run.contains(compound) {
+            push_uniq(tokens, full.to_string());
+            push_uniq(tokens, init.to_string());
+        }
+    }
+
+    // 2. Emit 2-char & 3-char sliding full-spellings and 2-char aligned-prefix/suffix initials
+    // so compound words segmented as a single 4-char unit (e.g. `"公文写作"`) still recall
+    // `"gongwen"` and `"gw"`, without emitting noisy interior 2-letter English stopwords.
+    let char_py: Vec<(String, char)> = run
+        .chars()
+        .filter_map(|ch| {
+            let plain = ch.to_pinyin()?.plain().to_ascii_lowercase();
+            let first = plain.chars().next()?;
+            Some((plain, first))
+        })
+        .collect();
+    let m = char_py.len();
+    if (2..=24).contains(&m) {
+        for i in 0..m {
+            // 2-char full spelling (e.g. "gongwen", "xiezuo") — virtually zero English collision.
+            if i + 2 <= m {
+                let full2 = format!("{}{}", char_py[i].0, char_py[i + 1].0);
+                push_uniq(tokens, full2);
+                // Emit 2-letter initials for start/end pairs or every even boundary on 4-char runs
+                // (e.g. "公文写作" -> "gw", "xz") while avoiding common 2-letter English stopwords
+                // on unaligned interior positions.
+                let aligned = i == 0 || i + 2 == m || (m == 4 && i == 2);
+                if aligned {
+                    let mut init2 = String::with_capacity(2);
+                    init2.push(char_py[i].1);
+                    init2.push(char_py[i + 1].1);
+                    if !matches!(
+                        init2.as_str(),
+                        "in" | "on"
+                            | "to"
+                            | "of"
+                            | "is"
+                            | "at"
+                            | "by"
+                            | "or"
+                            | "as"
+                            | "an"
+                            | "if"
+                            | "do"
+                            | "no"
+                            | "so"
+                            | "up"
+                            | "it"
+                            | "be"
+                            | "we"
+                            | "he"
+                            | "me"
+                            | "my"
+                            | "us"
+                            | "am"
+                    ) {
+                        push_uniq(tokens, init2);
+                    }
+                }
+            }
+            // 3-char full spelling & 3-letter initials (e.g. "dandonggang" / "ddg").
+            if i + 3 <= m {
+                let full3 = format!("{}{}{}", char_py[i].0, char_py[i + 1].0, char_py[i + 2].0);
+                push_uniq(tokens, full3);
+                let mut init3 = String::with_capacity(3);
+                init3.push(char_py[i].1);
+                init3.push(char_py[i + 1].1);
+                init3.push(char_py[i + 2].1);
+                push_uniq(tokens, init3);
+            }
+        }
+    }
+
+    // 3. Dictionary-segmented sub-phrase combinations (e.g. ["年", "财务", "报表"] -> "cwbb", "caiwubaobiao").
     let segs = crate::cjk_seg::segment_cjk_for_fts(run);
     if segs.len() < 2 {
         return;
