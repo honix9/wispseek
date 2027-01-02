@@ -59,6 +59,7 @@ pub const fn usage_text() -> &'static str {
         "  update   Check domestic mirror / GitHub Releases for updates (HTTPS + Ed25519)\n",
         "  sign     Sign or inspect Ed25519 release signature for SHA256SUMS.txt\n",
         "  doctor   Run self-diagnostics on runtime capabilities and SQLite index health\n",
+        "  diag     Export a sanitized .zip diagnostic bundle (version/stats/errors/log tail)\n",
         "  direct   Zero-write streaming text search over a directory (no index DB, supports --json)\n",
         "  bench    Generate synthetic corpus and benchmark write/query latency\n",
         "  serve    Start the loopback-only HTTP API service (127.0.0.1)\n",
@@ -106,6 +107,7 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
         "update" => run_update(&args[1..], stdout, stderr),
         "sign" => run_sign(&args[1..], stdout, stderr),
         "doctor" => run_doctor(&args[1..], stdout, stderr),
+        "diag" => run_diag(&args[1..], stdout, stderr),
         "direct" => run_direct(&args[1..], stdout, stderr),
         "bench" => run_bench(&args[1..], stdout, stderr),
         "serve" => run_serve(&args[1..], stdout, stderr),
@@ -2526,6 +2528,96 @@ fn run_restore<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut 
                 "RESTORE_FAILED",
                 err.to_string(),
                 "Verify archive integrity and close running WispSeek instances before restoring.",
+            );
+            2
+        }
+    }
+}
+
+fn run_diag<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut db_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_ref() {
+            "--db" => {
+                i += 1;
+                if i < args.len() {
+                    db_path = Some(PathBuf::from(args[i].as_ref()));
+                }
+            }
+            "--out" | "-o" => {
+                i += 1;
+                if i < args.len() {
+                    out_path = Some(PathBuf::from(args[i].as_ref()));
+                }
+            }
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek diag --db <index.db> --out <WispSeek-Diagnostics.zip> [--json]"
+                );
+                return 0;
+            }
+            other => {
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown flag for diag: {other}"),
+                    "Usage: wispseek diag --db <index.db> --out <WispSeek-Diagnostics.zip> [--json]",
+                );
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(db) = db_path else {
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "MISSING_DB",
+            "diag requires --db <path>",
+            "Pass --db \"%LOCALAPPDATA%\\WispSeek\\index.db\" --out WispSeek-Diagnostics.zip",
+        );
+        return 2;
+    };
+    let Some(out) = out_path else {
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "MISSING_OUT",
+            "diag requires --out <bundle.zip>",
+            "Pass --out WispSeek-Diagnostics.zip",
+        );
+        return 2;
+    };
+
+    match crate::diag::export_diagnostic_bundle(&db, &out) {
+        Ok(rep) => {
+            if json_mode {
+                if let Ok(s) = serde_json::to_string_pretty(&rep) {
+                    let _ = writeln!(stdout, "{s}");
+                }
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "Sanitized diagnostic bundle exported: {} ({} bytes, {} issue samples, {} log lines)",
+                    rep.bundle_path, rep.bundle_bytes, rep.issue_samples, rep.log_lines
+                );
+            }
+            0
+        }
+        Err(err) => {
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "DIAG_FAILED",
+                err.to_string(),
+                "Ensure the output directory is writable.",
             );
             2
         }

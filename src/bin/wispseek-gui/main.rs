@@ -379,6 +379,7 @@ mod win_gui {
     const ID_BTN_DEDUP_MANAGER: usize = 151;
     const ID_BTN_BACKUP_INDEX: usize = 152;
     const ID_BTN_RESTORE_INDEX: usize = 153;
+    const ID_BTN_EXPORT_DIAG: usize = 154;
 
     // Popup menu command IDs
     const ID_DATE_MENU_BASE: usize = 160;
@@ -10819,6 +10820,17 @@ mod win_gui {
             })
             .as_ptr(),
         );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_BTN_EXPORT_DIAG,
+            to_wide(if en {
+                "Export Sanitized Diagnostic Bundle..."
+            } else {
+                "一键导出脱敏诊断包..."
+            })
+            .as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             menu,
@@ -11426,6 +11438,85 @@ mod win_gui {
                 );
             }
         }
+    }
+
+    unsafe fn trigger_export_diagnostics(hwnd: HWND) {
+        let info = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            Some((
+                PathBuf::from(&st.db_path_str),
+                st.lang.is_en(),
+                st.hwnd_main as usize,
+                Arc::clone(&st.settings_msg_pending),
+            ))
+        });
+        let Some((db_path, en, hm_raw, msg_slot)) = info else {
+            return;
+        };
+        let title = if en {
+            "Save Sanitized Diagnostic Bundle"
+        } else {
+            "保存脱敏诊断包（可安全发给技术支持）"
+        };
+        let Some(out_zip) = pick_zip_dialog(hwnd, title, "WispSeek-Diagnostics.zip", true) else {
+            return;
+        };
+        set_status_override(Some(if en {
+            "Exporting sanitized diagnostic bundle...".to_string()
+        } else {
+            "正在生成脱敏诊断包...".to_string()
+        }));
+        thread::spawn(move || {
+            let payload = match wispseek::diag::export_diagnostic_bundle(&db_path, &out_zip) {
+                Ok(rep) => (
+                    if en {
+                        "Diagnostic Bundle Ready"
+                    } else {
+                        "诊断包导出完成"
+                    }
+                    .to_string(),
+                    if en {
+                        format!(
+                            "Sanitized diagnostic bundle saved:\n{}\n\nSize: {:.1} KiB · {} issue samples · {} log lines\n\nPrivacy verified: zero document contents, raw filenames hashed, OS usernames/hostnames/tokens redacted. Safe to share for troubleshooting.",
+                            rep.bundle_path,
+                            rep.bundle_bytes as f64 / 1024.0,
+                            rep.issue_samples,
+                            rep.log_lines
+                        )
+                    } else {
+                        format!(
+                            "脱敏诊断包已保存：\n{}\n\n大小：{:.1} KiB · {} 条脱敏异常样本 · {} 行日志尾部\n\n隐私保护已生效：不含任何文档正文与搜索记录，原始文件名已哈希脱敏，用户名/主机名/密钥已抹除，可直接发送用于定位问题。",
+                            rep.bundle_path,
+                            rep.bundle_bytes as f64 / 1024.0,
+                            rep.issue_samples,
+                            rep.log_lines
+                        )
+                    },
+                    MB_OK | MB_ICONINFORMATION,
+                    false,
+                ),
+                Err(e) => (
+                    if en {
+                        "Diagnostic Export Failed"
+                    } else {
+                        "导出诊断包失败"
+                    }
+                    .to_string(),
+                    if en {
+                        format!("Failed to export diagnostic bundle:\n{e}")
+                    } else {
+                        format!("导出诊断包失败：\n{e}")
+                    },
+                    MB_OK | MB_ICONWARNING,
+                    false,
+                ),
+            };
+            if let Ok(mut g) = msg_slot.lock() {
+                *g = Some(payload);
+            }
+            PostMessageW(hm_raw as HWND, WM_SETTINGS_MSG_READY, 0, 0);
+        });
     }
 
     unsafe fn export_hits_to_csv(hwnd: HWND) {
@@ -16566,6 +16657,7 @@ mod win_gui {
                     }
                     ID_BTN_BACKUP_INDEX => trigger_backup_index(hwnd),
                     ID_BTN_RESTORE_INDEX => trigger_restore_migration_wizard(hwnd),
+                    ID_BTN_EXPORT_DIAG => trigger_export_diagnostics(hwnd),
                     ID_BTN_CHECK_UPDATE | ID_TRAY_CHECK_UPDATE => {
                         ShowWindow(hwnd, SW_RESTORE);
                         trigger_update_check(true);
