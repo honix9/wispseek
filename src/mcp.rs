@@ -151,6 +151,9 @@ pub struct AgentSearchResponse {
     /// Actionable guidance when zero hits are returned (or index is stale/empty).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Optional edit-distance-1 spelling suggestion when strict FTS5 returns 0 hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_you_mean: Option<String>,
     /// Surviving (optionally deduplicated) hits fitting within budget.
     pub hits: Vec<AgentSearchHit>,
 }
@@ -523,13 +526,22 @@ pub fn execute_agent_search(
 
     if raw_res.total == 0 || raw_res.hits.is_empty() {
         let indexed_count = store.status().map(|s| s.indexed).unwrap_or(0);
-        let hint = Some(build_zero_hit_hint(
+        let did_you_mean = if raw_res.total == 0 {
+            store.suggest_typo_correction(query, filter)
+        } else {
+            None
+        };
+        let mut base_hint = build_zero_hit_hint(
             query,
             filter,
             indexed_count,
             index_updated_at,
             stale_seconds,
-        ));
+        );
+        if let Some(ref sug) = did_you_mean {
+            base_hint = format!("你是不是想搜「{sug}」？（零命中拼写建议）{base_hint}");
+        }
+        let hint = Some(base_hint);
         let est = 64 + hint.as_deref().map(estimate_tokens).unwrap_or(0);
         return Ok(AgentSearchResponse {
             total: raw_res.total,
@@ -542,6 +554,7 @@ pub fn execute_agent_search(
             index_updated_at,
             stale_seconds,
             hint,
+            did_you_mean,
             hits: Vec::new(),
         });
     }
@@ -671,6 +684,7 @@ pub fn execute_agent_search(
         index_updated_at,
         stale_seconds,
         hint: None,
+        did_you_mean: None,
         hits: out_hits,
     })
 }

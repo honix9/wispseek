@@ -780,7 +780,15 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
             match guard.search_filtered(q, limit, offset, &filter) {
                 Ok(res) => {
                     let _ = guard.record_query_history(q);
-                    (200, json!(res))
+                    let mut payload = json!(res);
+                    if res.total == 0 {
+                        if let Some(sug) = guard.suggest_typo_correction(q, &filter) {
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("did_you_mean".to_string(), json!(sug));
+                            }
+                        }
+                    }
+                    (200, payload)
                 }
                 Err(SearchError::BadQuery(err)) => (400, error_body("bad_query", &err.to_string())),
                 Err(SearchError::Storage(err)) => (500, error_body("internal", &err.to_string())),

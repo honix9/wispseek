@@ -19,8 +19,11 @@ pub struct InlineModifiers {
     pub min_size: Option<u64>,
     /// Maximum size in bytes from `size:<5mb` / `size:<=500kb`.
     pub max_size: Option<u64>,
-    /// Minimum mtime unix seconds from `mtime:7d` / `mtime:30d` / `mtime:YYYY-MM-DD`.
+    /// Minimum mtime unix seconds from `mtime:7d` / `mtime:30d` / `mtime:YYYY-MM-DD`
+    /// or unambiguous natural-language time phrases (`最近7天`, `上周`, `last week`).
     pub min_mtime: Option<i64>,
+    /// Maximum mtime unix seconds from `before:YYYY-MM-DD` / `before:7d`.
+    pub max_mtime: Option<i64>,
     /// Force filename-only search from `name:...`.
     pub name_only: bool,
     /// Regex pattern from `regex:...` or `/pattern/`.
@@ -220,6 +223,12 @@ pub fn extract_inline_modifiers(input: &str) -> InlineModifiers {
                         continue;
                     }
                 }
+                "before" | "until" if !val_clean.is_empty() => {
+                    if let Some(cutoff) = parse_mtime_cutoff(val_clean) {
+                        mods.max_mtime = Some(cutoff);
+                        continue;
+                    }
+                }
                 "regex" | "re" if !val_clean.is_empty() => {
                     mods.regex_pattern = Some(val_clean.to_string());
                     continue;
@@ -230,8 +239,165 @@ pub fn extract_inline_modifiers(input: &str) -> InlineModifiers {
         residual.push(token);
     }
 
+    if mods.min_mtime.is_none() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        residual = extract_natural_date_modifiers(residual, &mut mods, now);
+    }
+
     mods.residual_query = residual.join(" ");
     mods
+}
+
+fn parse_zh_or_ascii_days(s: &str) -> Option<i64> {
+    if let Ok(n) = s.parse::<i64>() {
+        return (1..=3650).contains(&n).then_some(n);
+    }
+    match s {
+        "一" => Some(1),
+        "二" | "两" => Some(2),
+        "三" => Some(3),
+        "四" => Some(4),
+        "五" => Some(5),
+        "六" => Some(6),
+        "七" => Some(7),
+        "八" => Some(8),
+        "九" => Some(9),
+        "十" => Some(10),
+        "十五" => Some(15),
+        "三十" => Some(30),
+        _ => None,
+    }
+}
+
+/// Parses an unambiguous standalone Chinese time token into a lookback duration in days.
+fn parse_zh_time_token_days(tok: &str, allow_day_words: bool) -> Option<i64> {
+    if let Some(rest) = tok
+        .strip_prefix("最近")
+        .or_else(|| tok.strip_prefix("近"))
+        .and_then(|s| s.strip_suffix('天'))
+    {
+        return parse_zh_or_ascii_days(rest);
+    }
+    match tok {
+        "最近一周" | "近一周" | "本周" => Some(7),
+        "上周" | "最近两周" | "近两周" | "最近2周" | "近2周" => Some(14),
+        "最近一个月" | "最近一月" | "近一个月" | "近一月" | "本月" => Some(30),
+        "上个月" | "上月" => Some(60),
+        "最近一年" | "近一年" | "今年" => Some(365),
+        "今天" | "今日" if allow_day_words => Some(1),
+        "昨天" | "昨日" if allow_day_words => Some(2),
+        _ => None,
+    }
+}
+
+fn extract_natural_date_modifiers(
+    tokens: Vec<String>,
+    mods: &mut InlineModifiers,
+    now: i64,
+) -> Vec<String> {
+    let has_other_filter = !mods.exts.is_empty()
+        || mods.path_contains.is_some()
+        || mods.min_size.is_some()
+        || mods.max_size.is_some();
+    let total_tokens = tokens.len();
+    let mut out = Vec::with_capacity(total_tokens);
+    let mut i = 0usize;
+
+    while i < total_tokens {
+        let tok = &tokens[i];
+        // Never rewrite quoted phrases or boolean operators.
+        if tok.starts_with('"') || tok.starts_with('-') || tok.starts_with('!') {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+
+        if mods.min_mtime.is_none() {
+            let low = tok.to_ascii_lowercase();
+            // English multi-word phrases: `[from] last|past (week|month|year|<N> days)` / `this week|month`
+            let mut consumed = 0usize;
+            let mut days_opt: Option<i64> = None;
+
+            let start_idx = if low == "from" && i + 2 < total_tokens {
+                i + 1
+            } else {
+                i
+            };
+            let head = tokens[start_idx].to_ascii_lowercase();
+            if (head == "last" || head == "past") && start_idx + 1 < total_tokens {
+                let next = tokens[start_idx + 1].to_ascii_lowercase();
+                if next == "week" {
+                    days_opt = Some(7);
+                    consumed = (start_idx + 2) - i;
+                } else if next == "month" {
+                    days_opt = Some(30);
+                    consumed = (start_idx + 2) - i;
+                } else if next == "year" {
+                    days_opt = Some(365);
+                    consumed = (start_idx + 2) - i;
+                } else if start_idx + 2 < total_tokens {
+                    let unit = tokens[start_idx + 2].to_ascii_lowercase();
+                    if (unit == "days" || unit == "day") && !tokens[start_idx + 1].starts_with('"')
+                    {
+                        if let Ok(n) = next.parse::<i64>() {
+                            if (1..=3650).contains(&n) {
+                                days_opt = Some(n);
+                                consumed = (start_idx + 3) - i;
+                            }
+                        }
+                    }
+                }
+            } else if head == "this" && start_idx + 1 < total_tokens {
+                let next = tokens[start_idx + 1].to_ascii_lowercase();
+                if next == "week" {
+                    days_opt = Some(7);
+                    consumed = (start_idx + 2) - i;
+                } else if next == "month" {
+                    days_opt = Some(30);
+                    consumed = (start_idx + 2) - i;
+                }
+            } else if (low == "today" || low == "yesterday")
+                && (total_tokens > 1 || has_other_filter)
+            {
+                days_opt = Some(if low == "today" { 1 } else { 2 });
+                consumed = 1;
+            }
+
+            if let Some(days) = days_opt {
+                mods.min_mtime = Some(now - days.saturating_mul(86_400));
+                i += consumed;
+                continue;
+            }
+
+            // Chinese standalone time token (e.g. `最近7天`, `上周`, `上个月`)
+            let allow_day_words = total_tokens > 1 || has_other_filter;
+            if let Some(days) = parse_zh_time_token_days(tok, allow_day_words) {
+                mods.min_mtime = Some(now - days.saturating_mul(86_400));
+                i += 1;
+                continue;
+            }
+
+            // Chinese explicit `的` prefix attached to a query term (e.g. `上周的会议纪要`, `最近7天的合同`)
+            if let Some((prefix, rest)) = tok.split_once('的') {
+                if !rest.is_empty() {
+                    if let Some(days) = parse_zh_time_token_days(prefix, true) {
+                        mods.min_mtime = Some(now - days.saturating_mul(86_400));
+                        out.push(rest.to_string());
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(tok.clone());
+        i += 1;
+    }
+
+    out
 }
 
 /// Error returned when a user query has invalid syntax or unsupported negation placement.
@@ -950,6 +1116,39 @@ mod tests {
         let m = extract_inline_modifiers("*.pdf *.docx 考核 -草稿");
         assert_eq!(m.exts, vec![".pdf".to_string(), ".docx".to_string()]);
         assert_eq!(m.residual_query, "考核 -草稿");
+    }
+
+    #[test]
+    fn extracts_natural_language_zh_and_en_dates_without_breaking_quoted_literals() {
+        let m1 = extract_inline_modifiers("上周的会议纪要");
+        assert!(m1.min_mtime.is_some());
+        assert_eq!(m1.residual_query, "会议纪要");
+
+        let m2 = extract_inline_modifiers("合同 最近7天");
+        assert!(m2.min_mtime.is_some());
+        assert_eq!(m2.residual_query, "合同");
+
+        let m3 = extract_inline_modifiers("invoice from last week");
+        assert!(m3.min_mtime.is_some());
+        assert_eq!(m3.residual_query, "invoice");
+
+        let m4 = extract_inline_modifiers("report last 14 days before:2026-12-31");
+        assert!(m4.min_mtime.is_some());
+        assert!(m4.max_mtime.is_some());
+        assert_eq!(m4.residual_query, "report");
+
+        // Quoted literals and standalone `今天` must NOT be stripped.
+        let m_quoted = extract_inline_modifiers("\"上周\" \"last week\"");
+        assert!(m_quoted.min_mtime.is_none());
+        assert_eq!(m_quoted.residual_query, "\"上周\" \"last week\"");
+
+        let m_alone = extract_inline_modifiers("今天");
+        assert!(m_alone.min_mtime.is_none());
+        assert_eq!(m_alone.residual_query, "今天");
+
+        let m_with_term = extract_inline_modifiers("今天 提醒函");
+        assert!(m_with_term.min_mtime.is_some());
+        assert_eq!(m_with_term.residual_query, "提醒函");
     }
 
     #[test]
