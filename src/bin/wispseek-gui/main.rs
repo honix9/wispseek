@@ -9118,7 +9118,14 @@ mod win_gui {
                         st.hwnd_list,
                         0,
                         0,
-                        Some((st.hwnd_preview, format!("查询语法提示：{err}"))),
+                        Some((
+                            st.hwnd_preview,
+                            if st.lang.is_en() {
+                                format!("Query syntax error: {err}")
+                            } else {
+                                format!("查询语法提示：{err}")
+                            },
+                        )),
                         !prev_empty,
                         false,
                         payload.gen,
@@ -10626,7 +10633,7 @@ mod win_gui {
         track_menu_under(hwnd, anchor, menu);
     }
 
-    const SYNTAX_TEMPLATES: &[(&str, &str)] = &[
+    const SYNTAX_TEMPLATES_ZH: &[(&str, &str)] = &[
         ("按后缀过滤 (*.pdf 或 ext:pdf,ofd)", "*.pdf "),
         ("排除指定词 (-草稿)", "-草稿 "),
         ("按目录路径过滤 (path:)", "path:"),
@@ -10635,6 +10642,19 @@ mod win_gui {
         ("仅搜文件名/拼音 (name:)", "name:"),
         ("通配符/布尔组合 (*预算* OR 协议)", "*预算* OR 协议 "),
         ("正则匹配模板 (/HT-\\d{4}/)", "/HT-\\d{4}/ "),
+    ];
+    const SYNTAX_TEMPLATES_EN: &[(&str, &str)] = &[
+        ("Filter by extension (*.pdf or ext:pdf,docx)", "*.pdf "),
+        ("Exclude term (-draft)", "-draft "),
+        ("Filter by folder path (path:)", "path:"),
+        ("Modified in past 7 days (mtime:7d)", "mtime:7d "),
+        ("Filter by file size (size:>1mb)", "size:>1mb "),
+        ("Filename / Pinyin only (name:)", "name:"),
+        (
+            "Wildcard / Boolean (*budget* OR contract)",
+            "*budget* OR contract ",
+        ),
+        ("Regex template (/INV-\\d{4}/)", "/INV-\\d{4}/ "),
     ];
 
     unsafe fn show_more_menu(hwnd: HWND) {
@@ -10829,11 +10849,17 @@ mod win_gui {
     }
 
     unsafe fn show_syntax_menu(hwnd: HWND) {
+        let en = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
+        let templates = if en {
+            SYNTAX_TEMPLATES_EN
+        } else {
+            SYNTAX_TEMPLATES_ZH
+        };
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-        for (i, (label, _)) in SYNTAX_TEMPLATES.iter().enumerate() {
+        for (i, (label, _)) in templates.iter().enumerate() {
             AppendMenuW(menu, MF_STRING, ID_SYNTAX_BASE + i, to_wide(label).as_ptr());
         }
         let mut pt: POINT = zeroed();
@@ -10844,10 +10870,20 @@ mod win_gui {
     }
 
     unsafe fn insert_syntax_template(idx: usize) {
-        let Some(&(_, snippet)) = SYNTAX_TEMPLATES.get(idx) else {
+        let (hs, en) = STATE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|st| (Some(st.hwnd_search), st.lang.is_en()))
+                .unwrap_or((None, false))
+        });
+        let templates = if en {
+            SYNTAX_TEMPLATES_EN
+        } else {
+            SYNTAX_TEMPLATES_ZH
+        };
+        let Some(&(_, snippet)) = templates.get(idx) else {
             return;
         };
-        let hs = STATE.with(|c| c.borrow().as_ref().map(|st| st.hwnd_search));
         if let Some(h) = hs {
             let mut cur = get_window_text(h);
             if !cur.is_empty() && !cur.ends_with(' ') {
@@ -10926,8 +10962,16 @@ mod win_gui {
         let job = STATE.with(|cell| {
             let b = cell.borrow();
             let st = b.as_ref()?;
+            let en = st.lang.is_en();
             if st.hits.is_empty() {
-                return Some(Err("当前没有可导出的检索结果。".to_string()));
+                return Some(Err((
+                    en,
+                    if en {
+                        "No search results to export.".to_string()
+                    } else {
+                        "当前没有可导出的检索结果。".to_string()
+                    },
+                )));
             }
             let db_dir = Path::new(&st.db_path_str)
                 .parent()
@@ -10954,22 +10998,36 @@ mod win_gui {
                 st.hits.len(),
                 st.hwnd_main as usize,
                 Arc::clone(&st.settings_msg_pending),
+                en,
             )))
         });
 
         match job {
-            Some(Ok((out_path, csv, hit_cnt, hm_raw, msg_slot))) => {
+            Some(Ok((out_path, csv, hit_cnt, hm_raw, msg_slot, en))) => {
                 thread::spawn(move || {
                     let payload = match fs::write(&out_path, csv) {
                         Ok(()) => (
-                            "导出成功".to_string(),
-                            format!("已导出 {hit_cnt} 条结果至：\n{}", out_path.display()),
+                            if en {
+                                "Export Complete"
+                            } else {
+                                "导出成功"
+                            }
+                            .to_string(),
+                            if en {
+                                format!("Exported {hit_cnt} results to:\n{}", out_path.display())
+                            } else {
+                                format!("已导出 {hit_cnt} 条结果至：\n{}", out_path.display())
+                            },
                             MB_OK | MB_ICONINFORMATION,
                             false,
                         ),
                         Err(e) => (
-                            "导出提示".to_string(),
-                            format!("导出 CSV 失败：{e}"),
+                            if en { "Export" } else { "导出提示" }.to_string(),
+                            if en {
+                                format!("Failed to export CSV: {e}")
+                            } else {
+                                format!("导出 CSV 失败：{e}")
+                            },
                             MB_OK | MB_ICONWARNING,
                             false,
                         ),
@@ -10980,11 +11038,11 @@ mod win_gui {
                     PostMessageW(hm_raw as HWND, WM_SETTINGS_MSG_READY, 0, 0);
                 });
             }
-            Some(Err(msg)) => {
+            Some(Err((en, msg))) => {
                 MessageBoxW(
                     hwnd,
                     to_wide(&msg).as_ptr(),
-                    to_wide("导出提示").as_ptr(),
+                    to_wide(if en { "Export" } else { "导出提示" }).as_ptr(),
                     MB_OK | MB_ICONWARNING,
                 );
             }
@@ -11482,13 +11540,15 @@ mod win_gui {
         if paths.is_empty() {
             return;
         }
+        let en = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
         let Some(dest_str) = browse_folder(hwnd) else {
             return;
         };
-        set_status_override(Some(format!(
-            "正在后台批量归档 {} 个文件到 {dest_str}...",
-            paths.len()
-        )));
+        set_status_override(Some(if en {
+            format!("Copying {} files to {dest_str}...", paths.len())
+        } else {
+            format!("正在后台批量归档 {} 个文件到 {dest_str}...", paths.len())
+        }));
         thread::spawn(move || {
             let dest_dir = PathBuf::from(&dest_str);
             let mut copied = 0usize;
@@ -11523,14 +11583,25 @@ mod win_gui {
                     skipped += 1;
                 }
             }
-            let msg = format!(
-                "已批量归档拷贝 {copied} 个文件到：\n{dest_str}{}",
-                if skipped > 0 {
-                    format!("\n（跳过 {skipped} 个不可读或虚拟路径项）")
-                } else {
-                    String::new()
-                }
-            );
+            let msg = if en {
+                format!(
+                    "Copied {copied} files to:\n{dest_str}{}",
+                    if skipped > 0 {
+                        format!("\n(Skipped {skipped} unreadable or virtual entries)")
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                format!(
+                    "已批量归档拷贝 {copied} 个文件到：\n{dest_str}{}",
+                    if skipped > 0 {
+                        format!("\n（跳过 {skipped} 个不可读或虚拟路径项）")
+                    } else {
+                        String::new()
+                    }
+                )
+            };
             if let Ok(mut g) = slot.lock() {
                 *g = Some(msg);
             }
@@ -11983,7 +12054,12 @@ mod win_gui {
     }
 
     unsafe fn browse_folder(owner: HWND) -> Option<String> {
-        let title = to_wide("选择要建立本地索引的资料目录（推荐仅选择文档/工作目录以护盘）");
+        let en = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
+        let title = to_wide(if en {
+            "Select a folder to index locally (choosing working/document folders is recommended)"
+        } else {
+            "选择要建立本地索引的资料目录（推荐仅选择文档/工作目录以护盘）"
+        });
         let mut bi: BROWSEINFOW = zeroed();
         bi.hwndOwner = owner;
         bi.lpszTitle = title.as_ptr();
@@ -12979,10 +13055,21 @@ mod win_gui {
             } else if let Ok(mut g) = store_arc.lock() {
                 apply_to(&mut g);
             }
+            let en = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
             if let Ok(mut m) = msg_slot.lock() {
                 *m = Some((
-                    "WispSeek 设置".to_string(),
-                    "设置已保存并在后台生效。".to_string(),
+                    if en {
+                        "WispSeek Settings"
+                    } else {
+                        "WispSeek 设置"
+                    }
+                    .to_string(),
+                    if en {
+                        "Settings saved and applied in the background."
+                    } else {
+                        "设置已保存并在后台生效。"
+                    }
+                    .to_string(),
                     MB_OK | MB_ICONINFORMATION,
                     true,
                 ));
@@ -13365,18 +13452,33 @@ mod win_gui {
                                 Arc::clone(&st.sem_probe_pending),
                             ))
                         });
+                        let en_probe =
+                            STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
                         if let Some((h_ep, hm_raw, slot)) = job {
                             let ep = get_window_text(h_ep);
-                            set_status_override(Some("正在后台探测本机语义服务...".to_string()));
+                            set_status_override(Some(if en_probe {
+                                "Probing local semantic endpoint...".to_string()
+                            } else {
+                                "正在后台探测本机语义服务...".to_string()
+                            }));
                             thread::spawn(move || {
                                 let payload = match wispseek::rerank::probe_local_endpoint(&ep) {
                                     Ok(models) => {
                                         let model_note = if models.is_empty() {
-                                            "未列出模型列表（如用 llama.cpp 可直接填入模型名）。"
-                                                .to_string()
+                                            if en_probe {
+                                                "No model list returned (enter model name manually for llama.cpp)."
+                                            } else {
+                                                "未列出模型列表（如用 llama.cpp 可直接填入模型名）。"
+                                            }
+                                            .to_string()
                                         } else {
+                                            let prefix = if en_probe {
+                                                "Available local models:\n• "
+                                            } else {
+                                                "已发现本机模型：\n• "
+                                            };
                                             format!(
-                                                "已发现本机模型：\n• {}",
+                                                "{prefix}{}",
                                                 models
                                                     .iter()
                                                     .take(8)
@@ -13386,20 +13488,44 @@ mod win_gui {
                                             )
                                         };
                                         (
-                                            "本地语义服务连接成功".to_string(),
-                                            format!(
-                                                "已连接到回环服务：{}\n\n{}\n\n提示：点击「构建向量库」后即可实现真正的 BM25 + 本地向量混合检索。",
-                                                ep.trim(),
-                                                model_note
-                                            ),
+                                            if en_probe {
+                                                "Local Semantic Ready"
+                                            } else {
+                                                "本地语义服务连接成功"
+                                            }
+                                            .to_string(),
+                                            if en_probe {
+                                                format!(
+                                                    "Connected to local endpoint: {}\n\n{}\n\nTip: click \"Build Vectors\" to enable persistent BM25 + semantic hybrid retrieval.",
+                                                    ep.trim(),
+                                                    model_note
+                                                )
+                                            } else {
+                                                format!(
+                                                    "已连接到回环服务：{}\n\n{}\n\n提示：点击「构建向量库」后即可实现真正的 BM25 + 本地向量混合检索。",
+                                                    ep.trim(),
+                                                    model_note
+                                                )
+                                            },
                                             MB_OK | MB_ICONINFORMATION,
                                         )
                                     }
                                     Err(msg) => (
-                                        "地址校验或连接未通过".to_string(),
-                                        format!(
-                                            "{msg}\n\n请先在本机启动 Ollama（如：ollama pull bge-m3），并填入：\nhttp://127.0.0.1:11434"
-                                        ),
+                                        if en_probe {
+                                            "Connection Failed"
+                                        } else {
+                                            "地址校验或连接未通过"
+                                        }
+                                        .to_string(),
+                                        if en_probe {
+                                            format!(
+                                                "{msg}\n\nStart Ollama locally (e.g. ollama pull bge-m3) and enter:\nhttp://127.0.0.1:11434"
+                                            )
+                                        } else {
+                                            format!(
+                                                "{msg}\n\n请先在本机启动 Ollama（如：ollama pull bge-m3），并填入：\nhttp://127.0.0.1:11434"
+                                            )
+                                        },
                                         MB_OK | MB_ICONWARNING,
                                     ),
                                 };
@@ -13436,11 +13562,18 @@ mod win_gui {
                                         "索引库正在后台整理/清空中，请稍候完成后再构建向量库。"
                                     })
                                     .as_ptr(),
-                                    to_wide("构建本地向量库").as_ptr(),
+                                    to_wide(if en {
+                                        "Build Local Vectors"
+                                    } else {
+                                        "构建本地向量库"
+                                    })
+                                    .as_ptr(),
                                     MB_OK | MB_ICONINFORMATION,
                                 );
                             }
                             Some(Ok((h_ep, h_mdl, db_path, main_raw, msg_slot))) => {
+                                let en_vec = STATE
+                                    .with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
                                 let raw_ep = get_window_text(h_ep).trim().to_string();
                                 let raw_mdl = get_window_text(h_mdl).trim().to_string();
                                 let use_builtin = raw_ep.is_empty()
@@ -13468,11 +13601,22 @@ mod win_gui {
                                         wispseek::rerank::parse_loopback_endpoint(&ep).unwrap_err();
                                     MessageBoxW(
                                         hwnd,
-                                        to_wide(&format!(
-                                            "请留空（使用内置中文模型）或填入有效的本机回环地址（如 http://127.0.0.1:11434）：\n{err}"
-                                        ))
+                                        to_wide(&if en_vec {
+                                            format!(
+                                                "Leave blank (use built-in model) or enter a valid loopback URL (e.g. http://127.0.0.1:11434):\n{err}"
+                                            )
+                                        } else {
+                                            format!(
+                                                "请留空（使用内置中文模型）或填入有效的本机回环地址（如 http://127.0.0.1:11434）：\n{err}"
+                                            )
+                                        })
                                         .as_ptr(),
-                                        to_wide("构建本地向量库").as_ptr(),
+                                        to_wide(if en_vec {
+                                            "Build Local Vectors"
+                                        } else {
+                                            "构建本地向量库"
+                                        })
+                                        .as_ptr(),
                                         MB_OK | MB_ICONWARNING,
                                     );
                                 } else {
@@ -13483,9 +13627,11 @@ mod win_gui {
                                     }) {
                                         SendMessageW(h_chk, BM_SETCHECK, BST_CHECKED_VAL, 0);
                                     }
-                                    set_status_override(Some(format!(
-                                        "正在后台构建本地向量库（模型：{eff_mdl}）..."
-                                    )));
+                                    set_status_override(Some(if en_vec {
+                                        format!("Building local vectors in background (model: {eff_mdl})...")
+                                    } else {
+                                        format!("正在后台构建本地向量库（模型：{eff_mdl}）...")
+                                    }));
                                     let worker = worker_exe_for_gui();
                                     let sem_cfg = wispseek::rerank::SemanticConfig {
                                         endpoint: ep.clone(),
@@ -13502,6 +13648,17 @@ mod win_gui {
                                                 match bg_store.build_vectors(
                                                     &sem_cfg, 2000, None, None,
                                                 ) {
+                                                    Ok(st) if en_vec => format!(
+                                                        "Local vectors updated ({}): +{} new · {} existing{}",
+                                                        eff_mdl,
+                                                        st.embedded,
+                                                        st.skipped_up_to_date,
+                                                        if st.failed > 0 {
+                                                            format!(" · {} skipped/failed", st.failed)
+                                                        } else {
+                                                            String::new()
+                                                        }
+                                                    ),
                                                     Ok(st) => format!(
                                                         "本地向量库更新完成（{}）：新增 {} 份 · 已有 {} 份{}",
                                                         eff_mdl,
@@ -13513,9 +13670,13 @@ mod win_gui {
                                                             String::new()
                                                         }
                                                     ),
+                                                    Err(e) if en_vec => {
+                                                        format!("Vector build failed: {e}")
+                                                    }
                                                     Err(e) => format!("构建向量库失败：{e}"),
                                                 }
                                             }
+                                            Err(e) if en_vec => format!("Open index failed: {e}"),
                                             Err(e) => format!("打开索引库失败：{e}"),
                                         };
                                         if let Ok(mut g) = msg_slot.lock() {
@@ -13525,8 +13686,18 @@ mod win_gui {
                                     });
                                     MessageBoxW(
                                         hwnd,
-                                        to_wide("已在后台开始构建本地持久化向量库（不阻塞搜索），完成后会在底部状态栏提示。").as_ptr(),
-                                        to_wide("构建本地向量库").as_ptr(),
+                                        to_wide(if en_vec {
+                                            "Started building persistent local vectors in the background (search remains responsive). Status bar will notify on completion."
+                                        } else {
+                                            "已在后台开始构建本地持久化向量库（不阻塞搜索），完成后会在底部状态栏提示。"
+                                        })
+                                        .as_ptr(),
+                                        to_wide(if en_vec {
+                                            "Build Local Vectors"
+                                        } else {
+                                            "构建本地向量库"
+                                        })
+                                        .as_ptr(),
                                         MB_OK | MB_ICONINFORMATION,
                                     );
                                 }
@@ -13566,6 +13737,8 @@ mod win_gui {
                                 );
                             }
                             Some(Ok((db_path, store_arc, hm_raw, msg_slot))) => {
+                                let en_exp = STATE
+                                    .with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
                                 thread::spawn(move || {
                                     let res = if !db_path.is_empty() && db_path != ":memory:" {
                                         Store::open_readonly(&db_path)
@@ -13583,14 +13756,36 @@ mod win_gui {
                                         fs::write(&out_path, j).ok().map(|_| out_path.clone())
                                     }) {
                                         Some(p) => (
-                                            "导出成功".to_string(),
-                                            format!("配置已导出到：\n{}", p.display()),
+                                            if en_exp {
+                                                "Export Complete"
+                                            } else {
+                                                "导出成功"
+                                            }
+                                            .to_string(),
+                                            if en_exp {
+                                                format!(
+                                                    "Configuration exported to:\n{}",
+                                                    p.display()
+                                                )
+                                            } else {
+                                                format!("配置已导出到：\n{}", p.display())
+                                            },
                                             MB_OK | MB_ICONINFORMATION,
                                             false,
                                         ),
                                         None => (
-                                            "导出失败".to_string(),
-                                            "未能导出配置，请稍后重试。".to_string(),
+                                            if en_exp {
+                                                "Export Failed"
+                                            } else {
+                                                "导出失败"
+                                            }
+                                            .to_string(),
+                                            if en_exp {
+                                                "Could not export configuration. Please try again."
+                                            } else {
+                                                "未能导出配置，请稍后重试。"
+                                            }
+                                            .to_string(),
                                             MB_OK | MB_ICONWARNING,
                                             false,
                                         ),
@@ -13785,10 +13980,22 @@ mod win_gui {
                             );
                             return 0;
                         }
+                        let en_reset =
+                            STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
                         let ans = MessageBoxW(
                             hwnd,
-                            to_wide("确定清空所有已索引数据吗？（将保留目录与排除设置）").as_ptr(),
-                            to_wide("清空索引确认").as_ptr(),
+                            to_wide(if en_reset {
+                                "Clear all indexed documents? (Your watched folders and exclusion rules are kept.)"
+                            } else {
+                                "确定清空所有已索引数据吗？（将保留目录与排除设置）"
+                            })
+                            .as_ptr(),
+                            to_wide(if en_reset {
+                                "Confirm Clear Index"
+                            } else {
+                                "清空索引确认"
+                            })
+                            .as_ptr(),
                             MB_YESNO | MB_ICONWARNING,
                         );
                         if ans == IDYES {
@@ -13986,13 +14193,34 @@ mod win_gui {
         thread::spawn(move || {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
             let prog_cb = |p: wispseek::index::ScanProgress| {
-                let msg = match p.phase {
-                    ScanPhase::Discovering => format!(
+                let msg = match (p.phase, en) {
+                    (ScanPhase::Discovering, true) => format!(
+                        "Scanning folders... {} files found ({:.0} files/s)",
+                        format_count(p.done),
+                        p.rate_fps
+                    ),
+                    (ScanPhase::FastLane, true) => format!(
+                        "Indexing [Fast]  {} / {} ({:.0}/s)  Full-text {}  Filenames {}",
+                        format_count(p.done),
+                        format_count(p.total),
+                        p.rate_fps,
+                        format_count(p.indexed + p.updated),
+                        format_count(p.skipped)
+                    ),
+                    (ScanPhase::SlowLane, true) => format!(
+                        "Indexing [OCR/Heavy]  {} / {} ({:.0}/s)  Full-text {}  Filenames {}",
+                        format_count(p.done),
+                        format_count(p.total),
+                        p.rate_fps,
+                        format_count(p.indexed + p.updated),
+                        format_count(p.skipped)
+                    ),
+                    (ScanPhase::Discovering, false) => format!(
                         "正在扫描磁盘目录... 已发现 {} 个文件 ({:.0} 文件/秒)",
                         format_count(p.done),
                         p.rate_fps
                     ),
-                    ScanPhase::FastLane => format!(
+                    (ScanPhase::FastLane, false) => format!(
                         "更新中 [快通道]  {} / {} ({:.0} 文件/秒)  全文 {}  文件名兜底 {}",
                         format_count(p.done),
                         format_count(p.total),
@@ -14000,7 +14228,7 @@ mod win_gui {
                         format_count(p.indexed + p.updated),
                         format_count(p.skipped)
                     ),
-                    ScanPhase::SlowLane => format!(
+                    (ScanPhase::SlowLane, false) => format!(
                         "更新中 [慢通道 OCR/大文件]  {} / {} ({:.0} 文件/秒)  全文 {}  文件名兜底 {}",
                         format_count(p.done),
                         format_count(p.total),
@@ -14035,18 +14263,29 @@ mod win_gui {
             };
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
 
-            let text = match result {
-                Some(Ok(s)) if s.cancelled => format!(
+            let text = match (result, en) {
+                (Some(Ok(s)), true) if s.cancelled => format!(
+                    "Update paused (progress kept)  Full-text {}  Filenames {}",
+                    s.indexed + s.updated,
+                    s.skipped
+                ),
+                (Some(Ok(s)), true) => format!(
+                    "Index synced  Added {}  Updated {}  Filenames {}  Removed {}",
+                    s.indexed, s.updated, s.skipped, s.removed
+                ),
+                (Some(Err(err)), true) => format!("Update failed: {err}"),
+                (None, true) => "Update cancelled".to_string(),
+                (Some(Ok(s)), false) if s.cancelled => format!(
                     "更新已中止（保留进度）  全文 {}  文件名兜底 {}",
                     s.indexed + s.updated,
                     s.skipped
                 ),
-                Some(Ok(s)) => format!(
+                (Some(Ok(s)), false) => format!(
                     "索引已同步  新增全文 {}  更新 {}  文件名兜底 {}  移除 {}",
                     s.indexed, s.updated, s.skipped, s.removed
                 ),
-                Some(Err(err)) => format!("更新失败：{err}"),
-                None => "更新已取消".to_string(),
+                (Some(Err(err)), false) => format!("更新失败：{err}"),
+                (None, false) => "更新已取消".to_string(),
             };
             if let Ok(mut slot) = msg_slot.lock() {
                 *slot = text;
@@ -15453,11 +15692,17 @@ mod win_gui {
                 });
                 set_status_override(None);
                 if let Some(body) = msg {
+                    let en = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.lang.is_en()));
                     if IsWindowVisible(hwnd) != 0 {
                         MessageBoxW(
                             hwnd,
                             to_wide(&body).as_ptr(),
-                            to_wide("批量归档完成").as_ptr(),
+                            to_wide(if en {
+                                "Batch Archive Complete"
+                            } else {
+                                "批量归档完成"
+                            })
+                            .as_ptr(),
                             MB_OK | MB_ICONINFORMATION,
                         );
                     }
@@ -15647,7 +15892,7 @@ mod win_gui {
                     }
                     return 0;
                 }
-                if (ID_SYNTAX_BASE..ID_SYNTAX_BASE + SYNTAX_TEMPLATES.len()).contains(&id) {
+                if (ID_SYNTAX_BASE..ID_SYNTAX_BASE + SYNTAX_TEMPLATES_ZH.len()).contains(&id) {
                     insert_syntax_template(id - ID_SYNTAX_BASE);
                     return 0;
                 }

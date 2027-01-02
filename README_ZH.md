@@ -5,8 +5,8 @@
 <h1 align="center">WispSeek</h1>
 
 <p align="center">
-  <strong>轻量、纯本地、护盘友好的 Windows 文档全文检索工具（实测约 9 MB 私有内存 · 原生 Rust + Win32）</strong><br/>
-  SQLite FTS5 · Office / WPS / OFD / PDF / OCR · 跨格式文档对比 · 内置 Secret Firewall 与离线 MCP · MIT OR Apache-2.0
+  <strong>轻量、纯本地、护盘友好的 Windows 文档全文检索工具（托盘约 3.5 MB / 活跃约 9 MB 私有内存 · 原生 Rust + Win32）</strong><br/>
+  SQLite FTS5 · Office / WPS / OFD / PDF / OCR · 离线 INT8 中文向量 · 跨格式文档对比 · 重复文件回收站治理 · 内置 Secret Firewall 与离线 MCP · MIT OR Apache-2.0
 </p>
 
 <p align="center">
@@ -33,19 +33,20 @@
 
 ## 核心特性
 
-- **轻巧体积与低内存（Windows 11 x64 实测约 9 MB 私有内存）**：纯 Rust 核心 + Windows 原生 Win32 界面（不依赖 Electron / WebView2）。安装包 **4.8 MB（Lite 版）** / **7.5 MB（Full PDFium 版）**。
+- **轻巧体积与低内存（Windows 11 x64 实测托盘约 3.5 MB / 活跃约 9 MB 私有内存，闲置 CPU 0%）**：纯 Rust 核心 + Windows 原生 Win32 界面，支持 **Per-Monitor DPI V2**（100% / 150% / 200% 缩放清晰不糊不截断）与全键盘无障碍操作（`Tab`/`Shift+Tab` 三栏焦点循环、`↑`/`↓`、`PageUp`/`PageDown`、`Enter`、`F3` 与清晰焦点框），不依赖 Electron / WebView2。安装包 **5.5 MB（Lite 版）** / **8.2 MB（Full PDFium 版；内置 INT8 `bge-small-zh-v1.5` 约 27.6 MB）**。
 - **四通道护盘建库与非阻塞检索**：
   - 默认采用白名单目录模式（亦支持一键勾选磁盘）并遵循目录级 `.wispseekignore` 规则；
   - 无冗余正文表 FTS5 设计（不把全量原文二次拷贝进数据库），列表秒出后按视口懒加载高亮片段；
   - 四通道调度（全盘文件名兜底 → 纯文本/代码 → 常驻隔离子进程池办公文档 → `>= 4 MiB` 大文件与 OCR），内置每 5,000 条非阻塞 WAL Checkpoint、笔记本电池延后、休眠唤醒自动恢复监听与 `wispseek optimize`。
-- **跨格式多版本文档一键对比**：
+- **跨格式多版本文档一键对比与重复文件治理**：
   - 支持任意两份本地文档跨格式离线对比（`.docx` vs `.pdf`、`.wps` vs `.docx`、`.ofd` vs `.pdf`、`.md` vs `.txt` 等），行内字符与完整数字高亮、疑似版本自动匹配与一键复制 Markdown 差异报告。
+  - 内置 **重复文件治理窗口**（右上角 `...` →「重复文件治理」）：按文件大小 + 流式 SHA-256 精确识别内容完全一致的重复组，支持实时切换「保留最新修改 / 保留路径最短」建议，一键将冗余副本**仅移至 Windows 回收站（绝不直接永久删除）**并强制二次确认。
 - **面向中文办公场景的格式覆盖**（二进制解析统一运行在带 30 秒超时与 1 GB Windows Job Object 内存上限的 `--extract-worker-batch` 常驻隔离子进程池中）：
   - 办公与国产格式：`.docx` / `.xlsx` / `.pptx` / `.doc` / `.xls` / `.xlsb` / `.ppt` / `.wps` / `.et` / `.dps` / `.odt` / `.ods` / `.odp` / `.rtf` / `.ofd` / `.xmind`
   - PDF 与离线 OCR：Full 版动态加载 Apache-2.0 `pdfium.dll`（支持复杂中文 PDF 与原页可视化预览），Lite 版使用纯 Rust `lopdf`；扫描版 PDF 与图片（`.png`/`.jpg`/`.bmp`/`.tif`/`.gif`/`.webp`）调用 Windows 系统自带离线 WinRT OCR
-  - 电子书、邮件与开发数据：`.epub` / `.mobi` / `.azw3` / `.prc` / `.chm` / `.eml` / `.msg` / `.ipynb` / `.sqlite`（含防自索引保护）及常见代码/文本（自动探测 UTF-8 / UTF-16 / GB18030）
+  - 电子书、邮件与开发数据：`.epub`（含 DRM 加密识别）、`.mobi` / `.azw3` / `.prc` / `.chm` / `.eml`（完整 MIME 多部分、RFC 2047 中文头、Base64/Quoted-Printable 与 GB18030 解码）、`.msg`（Outlook OLE2 Unicode/ANSI 与纯 HTML 正文）、`.ipynb` / `.sqlite`（含防自索引保护）及常见代码/文本（自动探测 UTF-8 / UTF-16 / GB18030）
   - 压缩包：`.zip`（含包内文档）、`.7z`、`.tar`、`.tar.gz`，可自动调用本机 `7z.exe`/`unrar.exe` 解析 `.rar`
-  - 中文检索体验：文件名全拼与拼音首字母召回（如 `cwbb` → `财务报表.xlsx`）、简繁双向互通、标点断句屏障与多词分色整词高亮
+  - 中文检索体验：文件名全拼与拼音首字母召回（如 `gongwen`/`gw` → `公文写作`、`cwbb` → `财务报表.xlsx`，并内置 `银行`/`会计`/`重庆`/`差旅` 等办公高频多音字）、简繁双向互通、标点断句屏障与多词分色整词高亮
 - **极速悬浮条（`Alt+Q`）与 Secret Firewall**：
   - 无边框悬浮搜索条（回车异步检索 → 再回车直开文件），自动联动 Windows 打开/保存文件对话框（保存框防误覆盖）。
   - 扫描与 MCP 读取默认拦截 `.env`、`*.pem`、`*.key`、`id_rsa`、`credentials.json` 等敏感凭证文件，并在入库、摘要与 MCP 输出前自动脱敏内联密钥。
@@ -54,12 +55,12 @@
 
 ---
 
-## 版本选择（Windows，`v0.4.0`）
+## 版本选择（Windows，`v0.4.0+`）
 
-| 版本 | 安装包 | 便携 zip | 说明 |
+| 版本 | 安装包 | 便携 zip | PDF 引擎、原页预览与离线语义 |
 |---|---:|---:|---|
-| **Full (PDFium 版)** | 7.5 MB | 10.0 MB | 内置动态 `pdfium.dll`（Apache-2.0），支持复杂中文/CID 字体 PDF 提取与原页可视化预览 |
-| **Lite 版** | 4.8 MB | 6.2 MB | 零外置 DLL，纯 Rust `lopdf` + 系统 WinRT 扫描 OCR（后续随时可将 `pdfium.dll` 放同目录升级） |
+| **Full (PDFium + INT8 BGE)** | 8.2 MB（含 INT8 BGE 约 27.6 MB） | 11.7 MB | 内置动态 `pdfium.dll`（Apache-2.0，复杂中文 PDF 提取与多页原版荧光高亮预览），并支持内置纯 Rust INT8 `bge-small-zh-v1.5` 离线向量模型（`22.93 MiB`，MIT，按需懒加载、藏至托盘自动卸载） |
+| **Lite 版** | 5.5 MB | 7.9 MB | 零外置 DLL，纯 Rust `lopdf` + 系统 WinRT 扫描 OCR + 64 组轻量概念语义（`builtin:zh-office-v1`，随时可按需放入 `pdfium.dll` 或 `bge-small-zh-v1.5-int8.wsem` 升级） |
 
 ---
 
@@ -102,13 +103,14 @@ wispseek bench --files 50000
 wispseek bench --files 100000
 ```
 
-开发机参考实测（Windows 11 x64，NVMe SSD，Release 构建）：
-- 合成文本（`wispseek bench --files 50000`）：首次写入 **5.55 s**（约 9,009 文件/秒），零变更复扫 **2.33 s**，千次查询 **P50 3.69 ms / P95 10.20 ms**。
-- 真实隔离 DOCX 批量建库（`v0.3.6` 常驻 Worker 池，100 份 `.docx`）：**0.07 s**（约 1,042 份/秒）。
-- **CI 集成黄金回归套件（[`tests/golden_baseline.rs`](tests/golden_baseline.rs)，7/7 项集成用例）**：覆盖中文词组精准/召回、增量更新生命周期、重命名/移动/删除收敛、GBK ZIP 中文名与旧库自愈、多版本时效排序、旧版格式与语法对齐、多词 `NEAR` 邻近度与备份降权。
-- **开源多格式 CLI 黄金基准（[`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1)，12/12 条端到端黄金查询）**：固定测试中文专名、拼音首字母、繁简等效、跨词界防噪音陷阱与 CamelCase/缩写代码标识符：
-  - `Scale=200`（1,208 份 DOCX/WPS/XLSX/OFD/MD/代码）：冷建库 **0.24 s**（约 4,998 份/秒）、零变更复扫 **0.02 s**、索引库 **0.7 MB**、**12/12 全过**；
-  - `Scale=100`（608 份）：冷建库 **0.22 s**（约 2,775 份/秒）、零变更复扫 **0.04 s**、索引库 **0.43 MB**、**12/12 全过**。
+本机实测数据（Windows 11 x64，i5-1135G7，NVMe SSD，Release 构建；完整含慢查询长尾的数据表见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md)）：
+- **80 万行真实结构合成库**（16 万全文 + 64 万文件名兜底，12 类查询 × 3 轮）：**P50 `76.11 ms` / P95 `137.24 ms` / Max `162.43 ms`**（优化前 `520.17 / 1,636.71 / 1,658.78 ms`），冷只读开库 **`1.68 ms`**，`optimize` 耗时 **`6.24 s`**。
+- **5 万份合成文本写入/复扫**（`wispseek bench --files 50000`）：首次写入 **`8.41 s`**（`5,943 文件/秒`），零变更复扫 **`0.43 s`**，千次查询 **P50 `7.14 ms` / P95 `45.94 ms`**。
+- **真实 2.69 GB 生产库瘦身（`wispseek optimize`）**：**`2.69 GB → 0.70 GB`（`-73.99%`）**，耗时 `46.39 s`，Top-5 检索 100% 一致。
+- **三轮崩溃与断电恢复实测**（`tests/v225_crash_recovery.rs`）：索引中途强杀（恢复 `3.48 ms`）、杀进程+删 WAL 断电模拟（恢复 `2.70 ms`）、WAL 尾字节撕裂模拟（恢复 `1.87 ms`）——已提交数据 0 丢失、0 全库重建、`PRAGMA integrity_check = ok`。
+- **排序红蓝对抗套件**（[`tests/v150_ranking_redteam.rs`](tests/v150_ranking_redteam.rs)）：**45/45 全过**（19 组核心 + 21 组中文办公场景 + 5 组拼音与误召回审计）。
+- **CI 集成黄金回归套件**（[`tests/golden_baseline.rs`](tests/golden_baseline.rs)）：**7/7 全过**。
+- **开源多格式 CLI 黄金基准**（[`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1)，**12/12 条端到端黄金查询**）：`Scale=100`（608 份 DOCX/WPS/XLSX/OFD/MD/代码）：冷建库 **`0.22 s`**（`2,775 份/秒`）、零变更复扫 **`0.04 s`**、索引库 **`0.43 MB`**、**12/12 全过**。
 
 *说明：真实盘中若含大量扫描 PDF、大体积 Office 与图片 OCR，吞吐会低于纯文本合成语料；四通道调度会优先让文件名与常规文档先可检索。*
 
@@ -137,6 +139,14 @@ wispseek optimize --db "%LOCALAPPDATA%\WispSeek\index.db"
 
 # 作为离线 MCP Server 启动
 wispseek mcp --db "%LOCALAPPDATA%\WispSeek\index.db"
+```
+
+### 从源码编译
+
+```powershell
+cargo build --release
+# Windows 构建出 target/release/wispseek.exe 与 target/release/wispseek-gui.exe
+# Linux/macOS 构建出 target/release/wispseek（CLI、HTTP API 与离线 MCP Server）
 ```
 
 ---

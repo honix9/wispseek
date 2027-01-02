@@ -810,10 +810,11 @@ unsafe fn trigger_diff_reload(hwnd: HWND) {
                 None
             },
             st.pending_result.clone(),
+            st.en,
         ))
     });
 
-    if let Some((gen, lp, rp, candidates, opts, cached_l, cached_r, slot)) = job {
+    if let Some((gen, lp, rp, candidates, opts, cached_l, cached_r, slot, en)) = job {
         let hwnd_raw = hwnd as isize;
         let worker = worker_exe_path();
         thread::spawn(move || {
@@ -857,12 +858,20 @@ unsafe fn trigger_diff_reload(hwnd: HWND) {
                     }
                     (None, None) => Ok(None),
                 });
-                let lr = lh
-                    .join()
-                    .unwrap_or_else(|_| Err("左侧文档提取线程异常终止".to_string()));
-                let rr = rh
-                    .join()
-                    .unwrap_or_else(|_| Err("右侧文档提取线程异常终止".to_string()));
+                let lr = lh.join().unwrap_or_else(|_| {
+                    Err(if en {
+                        "Left document extractor thread terminated unexpectedly".to_string()
+                    } else {
+                        "左侧文档提取线程异常终止".to_string()
+                    })
+                });
+                let rr = rh.join().unwrap_or_else(|_| {
+                    Err(if en {
+                        "Right document extractor thread terminated unexpectedly".to_string()
+                    } else {
+                        "右侧文档提取线程异常终止".to_string()
+                    })
+                });
                 (lr, rr)
             });
 

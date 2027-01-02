@@ -5,8 +5,8 @@
 <h1 align="center">WispSeek</h1>
 
 <p align="center">
-  <strong>Lightweight, local-only full-text document search for Windows (~9 MB private RAM, native Rust + Win32)</strong><br/>
-  SQLite FTS5 · Office / WPS / OFD / PDF / OCR · Cross-Format Document Diff · Built-in Secret Firewall &amp; Offline MCP · MIT OR Apache-2.0
+  <strong>Lightweight, local-only full-text document search for Windows (~3.5 MB tray / ~9 MB active private RAM, native Rust + Win32)</strong><br/>
+  SQLite FTS5 · Office / WPS / OFD / PDF / OCR · Offline INT8 Chinese Vectors · Cross-Format Diff · Duplicate Recycle Manager · Built-in Secret Firewall &amp; Offline MCP · MIT OR Apache-2.0
 </p>
 
 <p align="center">
@@ -33,19 +33,20 @@
 
 ## What WispSeek Does
 
-- **Small footprint (~9 MB private RAM measured on Windows 11 x64)**: Pure Rust core (`rusqlite` bundled SQLite FTS5) + native Win32 UI (no Electron or WebView2). Installers weigh **4.8 MB (Lite)** or **7.5 MB (Full with dynamic `pdfium.dll`)**.
+- **Small footprint (~3.5 MB tray / ~9 MB active private RAM measured on Windows 11 x64, 0% idle CPU)**: Pure Rust core (`rusqlite` bundled SQLite FTS5) + native Win32 UI with **Per-Monitor DPI V2** (crisp at 100% / 150% / 200% scaling) and full keyboard navigation (`Tab`/`Shift+Tab`, `↑`/`↓`, `PageUp`/`PageDown`, `Enter`, `F3`, visible focus rings). No Electron or WebView2. Installers weigh **5.5 MB (Lite)** or **8.2 MB (Full PDFium; ~27.6 MB when bundled with INT8 `bge-small-zh-v1.5`)**.
 - **Disk-friendly 4-lane indexing & non-blocking search**:
   - Whitelist root folders (plus optional one-click drive selection) and per-directory `.wispseekignore` rules;
   - Contentless FTS5 design — does not duplicate raw document bodies in a separate table; snippets hydrate lazily for visible rows;
   - 4-lane priority scheduling (filename-only fallback → pure text/code → Office/WPS/OFD/PDF via persistent isolated worker pool → heavy `>= 4 MiB` & OCR), periodic non-blocking WAL checkpoints, battery-aware deferral, sleep/wake watcher recovery, and `wispseek optimize`.
-- **Cross-Format Multi-Version Document Diff**:
+- **Cross-Format Multi-Version Document Diff & Duplicate File Governance**:
   - Compare any two local documents across formats (`.docx` vs `.pdf`, `.wps` vs `.docx`, `.ofd` vs `.pdf`, `.md` vs `.txt`, etc.) completely offline with inline character & complete-number highlights, sibling version auto-suggestion, and one-click Markdown report copy.
+  - Built-in **Duplicate Files Manager GUI** (`...` → *Duplicate Files Manager*): verifies byte-identical groups via streaming SHA-256, recommends retention (*Keep Newest* or *Keep Shortest Clean Path*), and moves redundant copies strictly to the **Windows Recycle Bin** (never permanent deletion) after secondary confirmation.
 - **Practical Chinese & Office format coverage** (binary parsers run inside isolated `--extract-worker-batch` subprocesses with 30s per-file timeout and 1 GB Windows Job Object memory cap):
   - Office & WPS/OFD: `.docx`, `.xlsx`, `.pptx`, `.doc`, `.xls`, `.xlsb`, `.ppt`, `.wps`, `.et`, `.dps`, `.odt`, `.ods`, `.odp`, `.rtf`, `.ofd`, `.xmind`
   - PDF & OCR: Dynamic Apache-2.0 `pdfium.dll` (Full edition) or pure-Rust `lopdf` (Lite) + Windows built-in WinRT OCR for scanned PDFs and images (`.png`, `.jpg`, `.bmp`, `.tif`, `.gif`, `.webp` with EXIF)
-  - Ebooks, Email & Dev Data: `.epub`, `.mobi`, `.azw3`, `.prc`, `.chm`, `.eml`, `.msg`, `.ipynb`, `.sqlite`/`.sqlite3` (with self-index guard), plus source code/Markdown/CSV/JSON/logs (UTF-8/UTF-16/GB18030 detection)
+  - Ebooks, Email & Dev Data: `.epub` (with DRM detection), `.mobi`, `.azw3`, `.prc`, `.chm`, `.eml` (full MIME multipart, RFC 2047 Chinese headers, Base64/Quoted-Printable, GB18030), `.msg` (Outlook OLE2 Unicode/ANSI + HTML body), `.ipynb`, `.sqlite`/`.sqlite3` (with self-index guard), plus source code/Markdown/CSV/JSON/logs (UTF-8/UTF-16/GB18030 detection)
   - Archives: `.zip` (including nested documents), `.7z`, `.tar`, `.tar.gz`, plus optional external `7z.exe`/`unrar.exe` lookup for `.rar`
-  - Chinese search helpers: Pinyin full-spelling & initials filename recall (`cwbb` → `财务报表.xlsx`), Traditional↔Simplified normalization, CJK clause-break barrier, and whole-phrase multi-color highlights
+  - Chinese search helpers: Pinyin full-spelling & initials filename recall (`gongwen`/`gw` → `公文写作`, `cwbb` → `财务报表.xlsx`, plus high-frequency office polyphones like `银行`/`会计`/`重庆`/`差旅`), Traditional↔Simplified normalization, CJK clause-break barrier, and whole-phrase multi-color highlights
 - **Spotlight Quick Launcher (`Alt+Q`) & Secret Firewall**:
   - Frameless floating bar with Enter-to-search async query, Enter-to-open, and overwrite-safe Windows Open/Save file dialog path fill.
   - Automatically skips credential files (`.env`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, etc.) and redacts inline secrets before indexing, snippet display, or MCP responses.
@@ -54,12 +55,12 @@
 
 ---
 
-## Lite vs Full Edition (Windows, `v0.4.0`)
+## Lite vs Full Edition (Windows, `v0.4.0+`)
 
-| Edition | Installer | Portable Zip | PDF Engine & Preview |
+| Edition | Installer | Portable Zip | PDF Engine, Visual Preview & Offline Semantics |
 |---|---:|---:|---|
-| **Full (PDFium)** | 7.5 MB | 10.0 MB | Bundles dynamic `pdfium.dll` (Apache-2.0) for CJK/CID PDF extraction + native PDF page visual preview |
-| **Lite** | 4.8 MB | 6.2 MB | Zero external DLLs; uses pure-Rust `lopdf` + WinRT OCR for scanned PDFs (drop `pdfium.dll` next to exe anytime to upgrade) |
+| **Full (PDFium + INT8 BGE)** | 8.2 MB (~27.6 MB with INT8 BGE) | 11.7 MB | Bundles dynamic `pdfium.dll` (Apache-2.0) for CJK/CID PDF extraction + multi-page native visual preview with in-page highlight boxes, plus pure-Rust INT8 `bge-small-zh-v1.5` (`22.93 MiB`, MIT, lazy-loaded & auto-unloaded on tray hide) |
+| **Lite** | 5.5 MB | 7.9 MB | Zero external DLLs; uses pure-Rust `lopdf` + WinRT OCR for scanned PDFs and 64-cluster lightweight concept semantics (`builtin:zh-office-v1`; drop `pdfium.dll` or `bge-small-zh-v1.5-int8.wsem` anytime to upgrade) |
 
 ---
 
@@ -102,13 +103,14 @@ wispseek bench --files 50000
 wispseek bench --files 100000
 ```
 
-Reference run on Windows 11 x64 (NVMe SSD, Release build):
-- Synthetic text (`wispseek bench --files 50000`): initial index **5.55 s** (~9,009 files/s), 0-change rescan **2.33 s**, 1,000 queries **P50 3.69 ms / P95 10.20 ms**.
-- Real isolated DOCX batch (`v0.3.6` persistent worker pool, 100 `.docx` files): **0.07 s** (~1,042 docs/s).
-- CI golden regression suite ([`tests/golden_baseline.rs`](tests/golden_baseline.rs), **7/7 integration test cases**): validates CJK phrase precision/recall, incremental update lifecycle, rename/move/delete convergence, GBK ZIP Chinese filenames & legacy auto-heal, time-aware multi-version ranking, legacy format/syntax parity, and multi-term `NEAR` proximity + backup demotion.
-- Open-source multi-format CLI golden benchmark ([`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1), **12/12 fixed golden queries** covering Chinese proper nouns, pinyin initials, Traditional↔Simplified, CJK cross-boundary anti-noise traps, and CamelCase/acronym identifiers):
-  - `Scale=200` (1,208 DOCX/WPS/XLSX/OFD/MD/Code files): cold index **0.24 s** (~4,998 docs/s), 0-change rescan **0.02 s**, DB **0.7 MB**, **12/12 PASS**;
-  - `Scale=100` (608 files): cold index **0.22 s** (~2,775 docs/s), 0-change rescan **0.04 s**, DB **0.43 MB**, **12/12 PASS**.
+Reference run on Windows 11 x64 (i5-1135G7, NVMe SSD, Release build; full honest tables including slow tails in [`docs/BENCHMARK.md`](docs/BENCHMARK.md)):
+- **800,000-row realistic corpus** (160k full-text + 640k filename-only, 12 query categories × 3 rounds): **P50 `76.11 ms` / P95 `137.24 ms` / Max `162.43 ms`** (down from `520.17 / 1,636.71 / 1,658.78 ms` before optimization), cold read-only open **`1.68 ms`**, `optimize` **`6.24 s`**.
+- **Synthetic 50,000-file write/rescan** (`wispseek bench --files 50000`): cold index **`8.41 s`** (`5,943 files/s`), 0-change rescan **`0.43 s`**, 1,000 queries **P50 `7.14 ms` / P95 `45.94 ms`**.
+- **Real 2.69 GB production DB slimming (`wispseek optimize`)**: **`2.69 GB → 0.70 GB` (`-73.99%`)** in `46.39 s` with 100% Top-5 search parity.
+- **3-round crash & power-loss recovery** (`tests/v225_crash_recovery.rs`): mid-index hard kill (`3.48 ms` recover), WAL-deleted sudden power-loss (`2.70 ms` recover), and torn-WAL tail (`1.87 ms` recover) — 0% committed data loss, 0 full rebuilds, `PRAGMA integrity_check = ok`.
+- **Adversarial ranking red-team suite** ([`tests/v150_ranking_redteam.rs`](tests/v150_ranking_redteam.rs)): **45/45 PASS** (19 core + 21 Chinese office scenarios + 5 Pinyin & false-recall audits).
+- **CI golden regression suite** ([`tests/golden_baseline.rs`](tests/golden_baseline.rs)): **7/7 PASS**.
+- **Open-source multi-format CLI golden benchmark** ([`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1), **12/12 fixed golden queries**): `Scale=100` (608 DOCX/WPS/XLSX/OFD/MD/Code files): cold index **`0.22 s`** (`2,775 files/s`), 0-change rescan **`0.04 s`**, DB **`0.43 MB`**, **12/12 PASS**.
 
 *Note: Real-world mixed corpora containing heavy PDFs and OCR images will index slower than plain text; 4-lane scheduling ensures filenames and standard documents become searchable before slow OCR/large files finish.*
 
