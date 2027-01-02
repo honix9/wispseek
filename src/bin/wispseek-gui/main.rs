@@ -377,6 +377,8 @@ mod win_gui {
     const ID_BTN_DOC_DIFF_TOOL: usize = 149;
     const ID_BTN_SEARCH: usize = 150;
     const ID_BTN_DEDUP_MANAGER: usize = 151;
+    const ID_BTN_BACKUP_INDEX: usize = 152;
+    const ID_BTN_RESTORE_INDEX: usize = 153;
 
     // Popup menu command IDs
     const ID_DATE_MENU_BASE: usize = 160;
@@ -10795,6 +10797,28 @@ mod win_gui {
             })
             .as_ptr(),
         );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_BTN_BACKUP_INDEX,
+            to_wide(if en {
+                "Backup Index Archive..."
+            } else {
+                "一键备份索引库..."
+            })
+            .as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_BTN_RESTORE_INDEX,
+            to_wide(if en {
+                "Restore / Migrate to New PC..."
+            } else {
+                "恢复索引 / 换机迁移向导..."
+            })
+            .as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             menu,
@@ -10970,6 +10994,438 @@ mod win_gui {
         SetForegroundWindow(hwnd);
         TrackPopupMenu(menu, TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, null());
         DestroyMenu(menu);
+    }
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: HWND,
+        h_instance: *mut core::ffi::c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: usize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    unsafe fn pick_zip_dialog(
+        owner: HWND,
+        title: &str,
+        default_name: &str,
+        save_mode: bool,
+    ) -> Option<PathBuf> {
+        let mut buf: Vec<u16> = vec![0u16; 4096];
+        let def_w = to_wide(default_name);
+        let copy_len = def_w.len().min(buf.len().saturating_sub(1));
+        buf[..copy_len].copy_from_slice(&def_w[..copy_len]);
+        let filter_w: Vec<u16> = "WispSeek Archive (*.zip)\0*.zip\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title_w = to_wide(title);
+        let ext_w = to_wide("zip");
+        // OFN_EXPLORER (0x80000) | OFN_NOCHANGEDIR (0x8) | OFN_OVERWRITEPROMPT (0x2) / OFN_FILEMUSTEXIST (0x1000)
+        let flags = if save_mode {
+            0x0008_0000 | 0x0000_0008 | 0x0000_0002
+        } else {
+            0x0008_0000 | 0x0000_0008 | 0x0000_1000 | 0x0000_0800
+        };
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner,
+            h_instance: null_mut(),
+            lpstr_filter: filter_w.as_ptr(),
+            lpstr_custom_filter: null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: buf.as_mut_ptr(),
+            n_max_file: buf.len() as u32,
+            lpstr_file_title: null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: null(),
+            lpstr_title: title_w.as_ptr(),
+            flags,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: ext_w.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: null(),
+            pv_reserved: null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let proc_name = if save_mode {
+            c"GetSaveFileNameW"
+        } else {
+            c"GetOpenFileNameW"
+        };
+        let ok = with_system_dll("comdlg32.dll", |dll| {
+            let p = GetProcAddress(dll, proc_name.as_ptr().cast())?;
+            type FnDlg = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
+            let f: FnDlg = std::mem::transmute(p);
+            Some(f(&mut ofn) != 0)
+        })
+        .flatten()
+        .unwrap_or(false);
+        if !ok {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+
+    unsafe fn trigger_backup_index(hwnd: HWND) {
+        let info = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            if st.optimizing || st.resetting {
+                return Some(Err(st.lang.is_en()));
+            }
+            Some(Ok((
+                PathBuf::from(&st.db_path_str),
+                st.lang.is_en(),
+                st.hwnd_main as usize,
+                Arc::clone(&st.settings_msg_pending),
+            )))
+        });
+        let Some(job) = info else {
+            return;
+        };
+        let (db_path, en, hm_raw, msg_slot) = match job {
+            Ok(v) => v,
+            Err(en) => {
+                MessageBoxW(
+                    hwnd,
+                    to_wide(if en {
+                        "Index maintenance is running; please wait before creating a backup."
+                    } else {
+                        "索引库正在后台维护中，请稍候完成后再执行备份。"
+                    })
+                    .as_ptr(),
+                    to_wide(if en {
+                        "Backup Index"
+                    } else {
+                        "备份索引库"
+                    })
+                    .as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                return;
+            }
+        };
+        let title = if en {
+            "Save WispSeek Index Backup"
+        } else {
+            "保存 WispSeek 索引备份包"
+        };
+        let Some(out_zip) = pick_zip_dialog(hwnd, title, "WispSeek-Backup.zip", true) else {
+            return;
+        };
+        set_status_override(Some(if en {
+            "Creating compacted index backup archive in background...".to_string()
+        } else {
+            "正在后台打包压缩一致的索引备份（不阻塞检索）...".to_string()
+        }));
+        thread::spawn(move || {
+            let payload = match wispseek::backup::export_backup_archive(&db_path, &out_zip) {
+                Ok(rep) => (
+                    if en {
+                        "Backup Complete"
+                    } else {
+                        "备份完成"
+                    }
+                    .to_string(),
+                    if en {
+                        format!(
+                            "Backup archive saved:\n{}\n\nSize: {:.2} MiB (snapshot {:.2} MiB)\nDocuments: {} full-text / {} total\nSHA-256: {}...\n\nCopy this .zip to a new PC and choose \"Restore / Migrate to New PC\" to search immediately without rebuilding.",
+                            rep.archive_path,
+                            rep.archive_bytes as f64 / (1024.0 * 1024.0),
+                            rep.db_snapshot_bytes as f64 / (1024.0 * 1024.0),
+                            rep.manifest.indexed_files,
+                            rep.manifest.docs,
+                            &rep.manifest.sha256_db[..16.min(rep.manifest.sha256_db.len())]
+                        )
+                    } else {
+                        format!(
+                            "索引备份包已保存：\n{}\n\n压缩包大小：{:.2} MiB（快照 {:.2} MiB）\n包含文档：{} 份全文 / {} 条总记录\nSHA-256：{}...\n\n换机时将该压缩包拷到新电脑，点击「恢复索引 / 换机迁移向导」即可直接搜索，无需重建索引。",
+                            rep.archive_path,
+                            rep.archive_bytes as f64 / (1024.0 * 1024.0),
+                            rep.db_snapshot_bytes as f64 / (1024.0 * 1024.0),
+                            rep.manifest.indexed_files,
+                            rep.manifest.docs,
+                            &rep.manifest.sha256_db[..16.min(rep.manifest.sha256_db.len())]
+                        )
+                    },
+                    MB_OK | MB_ICONINFORMATION,
+                    false,
+                ),
+                Err(e) => (
+                    if en { "Backup Failed" } else { "备份失败" }.to_string(),
+                    if en {
+                        format!("Failed to create index backup:\n{e}")
+                    } else {
+                        format!("索引备份失败：\n{e}")
+                    },
+                    MB_OK | MB_ICONWARNING,
+                    false,
+                ),
+            };
+            if let Ok(mut g) = msg_slot.lock() {
+                *g = Some(payload);
+            }
+            PostMessageW(hm_raw as HWND, WM_SETTINGS_MSG_READY, 0, 0);
+        });
+    }
+
+    unsafe fn trigger_restore_migration_wizard(hwnd: HWND) {
+        let info = STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            if st.scanning || st.optimizing || st.resetting {
+                return Some(Err(st.lang.is_en()));
+            }
+            Some(Ok((PathBuf::from(&st.db_path_str), st.lang.is_en())))
+        });
+        let Some(job) = info else {
+            return;
+        };
+        let (db_path, en) = match job {
+            Ok(v) => v,
+            Err(en) => {
+                MessageBoxW(
+                    hwnd,
+                    to_wide(if en {
+                        "Please wait for the active scan or maintenance job to finish before restoring."
+                    } else {
+                        "当前正在扫描或维护索引库，请等待完成后再执行恢复/迁移。"
+                    })
+                    .as_ptr(),
+                    to_wide(if en {
+                        "Restore / Migrate Index"
+                    } else {
+                        "恢复索引 / 换机迁移"
+                    })
+                    .as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                return;
+            }
+        };
+
+        let title = if en {
+            "Select WispSeek Backup Archive (.zip)"
+        } else {
+            "选择 WispSeek 索引备份包（.zip）"
+        };
+        let Some(zip_path) = pick_zip_dialog(hwnd, title, "", false) else {
+            return;
+        };
+
+        let manifest = match wispseek::backup::inspect_backup_archive(&zip_path) {
+            Ok(m) => m,
+            Err(e) => {
+                MessageBoxW(
+                    hwnd,
+                    to_wide(&if en {
+                        format!("Invalid backup archive:\n{e}")
+                    } else {
+                        format!("无法识别该备份包：\n{e}")
+                    })
+                    .as_ptr(),
+                    to_wide(if en { "Restore Failed" } else { "恢复失败" }).as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
+                return;
+            }
+        };
+
+        // Cross-PC migration step: detect missing roots on this PC and offer interactive remapping.
+        let mut remaps: Vec<(String, String)> = Vec::new();
+        for old_root in &manifest.roots {
+            if !Path::new(old_root).exists() {
+                let ask = if en {
+                    format!(
+                        "Migration Wizard: folder from the backup does not exist on this PC:\n\n  {old_root}\n\nDo you want to map it to a folder on this PC so all indexed files open & sync without rebuilding?"
+                    )
+                } else {
+                    format!(
+                        "换机迁移向导：备份中的原目录在本机不存在：\n\n  {old_root}\n\n是否将其映射到本机的新目录？（映射后无需重建索引即可直接检索与打开文件）"
+                    )
+                };
+                let ans = MessageBoxW(
+                    hwnd,
+                    to_wide(&ask).as_ptr(),
+                    to_wide(if en {
+                        "New-PC Path Mapping"
+                    } else {
+                        "换机目录路径映射"
+                    })
+                    .as_ptr(),
+                    MB_YESNO | 0x0000_0020,
+                );
+                if ans == IDYES {
+                    if let Some(new_dir) = browse_folder(hwnd) {
+                        remaps.push((old_root.clone(), new_dir));
+                    }
+                }
+            }
+        }
+
+        let remap_summary = if remaps.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = remaps
+                .iter()
+                .map(|(o, n)| format!("  {o}  →  {n}"))
+                .collect();
+            if en {
+                format!("\nPath mappings:\n{}", lines.join("\n"))
+            } else {
+                format!("\n目录映射：\n{}", lines.join("\n"))
+            }
+        };
+        let confirm = if en {
+            format!(
+                "Ready to restore WispSeek v{} backup:\n\n• Documents: {} full-text / {} total\n• Roots: {} folder(s){remap_summary}\n\nYour current index.db will be saved as index.db.pre-restore.bak. Proceed?",
+                manifest.wispseek_version,
+                manifest.indexed_files,
+                manifest.docs,
+                manifest.roots.len()
+            )
+        } else {
+            format!(
+                "即将恢复 WispSeek v{} 索引备份：\n\n• 包含文档：{} 份全文 / {} 条总记录\n• 索引目录：{} 个{remap_summary}\n\n当前旧索引库将自动留存为 index.db.pre-restore.bak。确认恢复？",
+                manifest.wispseek_version,
+                manifest.indexed_files,
+                manifest.docs,
+                manifest.roots.len()
+            )
+        };
+        if MessageBoxW(
+            hwnd,
+            to_wide(&confirm).as_ptr(),
+            to_wide(if en {
+                "Confirm Restore / Migration"
+            } else {
+                "确认恢复 / 换机迁移"
+            })
+            .as_ptr(),
+            MB_YESNO | MB_ICONWARNING | 0x0000_0100,
+        ) != IDYES
+        {
+            return;
+        }
+
+        // Release active watcher and SQLite file handle cleanly before atomic swap on Windows.
+        STATE.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                if let Ok(mut wg) = st.watcher.lock() {
+                    if let Some(w) = wg.take() {
+                        w.stop();
+                    }
+                }
+                if let Ok(mut sg) = st.store.lock() {
+                    if let Ok(mem) = Store::open_in_memory() {
+                        *sg = mem;
+                    }
+                }
+                st.preview_cache.clear();
+            }
+        });
+
+        let restore_res = wispseek::backup::restore_backup_archive(&zip_path, &db_path, &remaps);
+
+        // Reopen DB into live AppState regardless of success/failure so GUI always stays usable.
+        let mut new_counts: Option<(usize, usize, usize)> = None;
+        STATE.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                if let Ok(mut reopened) = Store::open(&db_path) {
+                    if let Some(w) = worker_exe_for_gui() {
+                        reopened.set_worker_exe(w);
+                    }
+                    if let Ok(s) = reopened.status() {
+                        new_counts = Some((s.indexed, s.docs, s.roots.len()));
+                    }
+                    if let Ok(mut sg) = st.store.lock() {
+                        *sg = reopened;
+                    }
+                }
+                if let Some((idx, docs, roots)) = new_counts {
+                    st.indexed_count = idx;
+                    st.docs_count = docs;
+                    st.roots_count = roots;
+                }
+            }
+        });
+        restart_watcher_async();
+        layout_controls(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+
+        match restore_res {
+            Ok(rep) => {
+                MessageBoxW(
+                    hwnd,
+                    to_wide(&if en {
+                        format!(
+                            "Restore complete!\n\n• Documents ready: {} full-text / {} total\n• Remapped: {} root(s), {} file path(s)\n• Integrity check: OK\n\nYou can search immediately without rebuilding the index.",
+                            rep.manifest.indexed_files,
+                            rep.manifest.docs,
+                            rep.remapped_roots,
+                            rep.remapped_files
+                        )
+                    } else {
+                        format!(
+                            "索引恢复与迁移完成！\n\n• 可用文档：{} 份全文 / {} 条总记录\n• 已自动映射：{} 个目录 / {} 条文件路径\n• 完整性校验：通过\n\n现在即可直接搜索，无需重建索引。",
+                            rep.manifest.indexed_files,
+                            rep.manifest.docs,
+                            rep.remapped_roots,
+                            rep.remapped_files
+                        )
+                    })
+                    .as_ptr(),
+                    to_wide(if en {
+                        "Restore Complete"
+                    } else {
+                        "恢复成功"
+                    })
+                    .as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            Err(e) => {
+                MessageBoxW(
+                    hwnd,
+                    to_wide(&if en {
+                        format!("Restore failed (existing database preserved):\n{e}")
+                    } else {
+                        format!("恢复失败（原索引库未被破坏）：\n{e}")
+                    })
+                    .as_ptr(),
+                    to_wide(if en { "Restore Failed" } else { "恢复失败" }).as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
     }
 
     unsafe fn export_hits_to_csv(hwnd: HWND) {
@@ -16108,6 +16564,8 @@ mod win_gui {
                             crate::dedup_ui::open_dedup_manager(hwnd, db_p, en, d.max(96) as u32);
                         }
                     }
+                    ID_BTN_BACKUP_INDEX => trigger_backup_index(hwnd),
+                    ID_BTN_RESTORE_INDEX => trigger_restore_migration_wizard(hwnd),
                     ID_BTN_CHECK_UPDATE | ID_TRAY_CHECK_UPDATE => {
                         ShowWindow(hwnd, SW_RESTORE);
                         trigger_update_check(true);

@@ -52,6 +52,8 @@ pub const fn usage_text() -> &'static str {
         "  config   Export or import readable JSON configuration (roots/exclusions/settings)\n",
         "  reset    One-click clear of all indexed entries while keeping settings\n",
         "  optimize Compact FTS5 inverted index segments and VACUUM SQLite database\n",
+        "  backup   Create a consistent, SHA-256-verified .zip backup of the index & config\n",
+        "  restore  Restore or migrate a backup archive with optional --remap old=new paths\n",
         "  embed    Build or refresh persistent local document vectors (loopback server)\n",
         "  diff     Cross-format document diff (e.g. .docx vs .pdf, .wps vs .md)\n",
         "  update   Check domestic mirror / GitHub Releases for updates (HTTPS + Ed25519)\n",
@@ -97,6 +99,8 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
         "config" => run_config(&args[1..], stdout, stderr),
         "reset" => run_reset(&args[1..], stdout, stderr),
         "optimize" => run_optimize(&args[1..], stdout, stderr),
+        "backup" => run_backup(&args[1..], stdout, stderr),
+        "restore" => run_restore(&args[1..], stdout, stderr),
         "embed" => run_embed(&args[1..], stdout, stderr),
         "diff" => run_diff(&args[1..], stdout, stderr),
         "update" => run_update(&args[1..], stdout, stderr),
@@ -2284,6 +2288,247 @@ fn run_serve<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
 
     loop {
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn run_backup<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut db_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_ref() {
+            "--db" => {
+                i += 1;
+                if i < args.len() {
+                    db_path = Some(PathBuf::from(args[i].as_ref()));
+                }
+            }
+            "--out" | "-o" => {
+                i += 1;
+                if i < args.len() {
+                    out_path = Some(PathBuf::from(args[i].as_ref()));
+                }
+            }
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek backup --db <index.db> --out <backup.zip> [--json]"
+                );
+                return 0;
+            }
+            other => {
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown flag for backup: {other}"),
+                    "Usage: wispseek backup --db <index.db> --out <backup.zip> [--json]",
+                );
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(db) = db_path else {
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "MISSING_DB",
+            "backup requires --db <path>",
+            "Pass --db \"%LOCALAPPDATA%\\WispSeek\\index.db\" --out backup.zip",
+        );
+        return 2;
+    };
+    let Some(out) = out_path else {
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "MISSING_OUT",
+            "backup requires --out <archive.zip>",
+            "Pass --out WispSeek-Backup.zip",
+        );
+        return 2;
+    };
+
+    match crate::backup::export_backup_archive(&db, &out) {
+        Ok(report) => {
+            if json_mode {
+                if let Ok(s) = serde_json::to_string_pretty(&report) {
+                    let _ = writeln!(stdout, "{s}");
+                }
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "Backup created: {} ({:.2} MiB, {} indexed / {} docs, sha256={})",
+                    report.archive_path,
+                    report.archive_bytes as f64 / (1024.0 * 1024.0),
+                    report.manifest.indexed_files,
+                    report.manifest.docs,
+                    report.manifest.sha256_db
+                );
+            }
+            0
+        }
+        Err(err) => {
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "BACKUP_FAILED",
+                err.to_string(),
+                "Verify the source index.db exists and the output directory is writable.",
+            );
+            2
+        }
+    }
+}
+
+fn run_restore<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut db_path: Option<PathBuf> = None;
+    let mut from_path: Option<PathBuf> = None;
+    let mut remaps: Vec<(String, String)> = Vec::new();
+    let mut inspect_only = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_ref() {
+            "--db" => {
+                i += 1;
+                if i < args.len() {
+                    db_path = Some(PathBuf::from(args[i].as_ref()));
+                }
+            }
+            "--from" | "-i" => {
+                i += 1;
+                if i < args.len() {
+                    from_path = Some(PathBuf::from(args[i].as_ref()));
+                }
+            }
+            "--remap" => {
+                i += 1;
+                if i < args.len() {
+                    let spec = args[i].as_ref();
+                    if let Some((old, new)) = spec.split_once('=') {
+                        remaps.push((old.to_string(), new.to_string()));
+                    } else {
+                        emit_cli_error(
+                            stderr,
+                            json_mode,
+                            "INVALID_REMAP",
+                            format!("invalid --remap value '{spec}' (expected old=new)"),
+                            "Example: --remap \"D:\\OldDocs=E:\\NewDocs\"",
+                        );
+                        return 2;
+                    }
+                }
+            }
+            "--inspect" => inspect_only = true,
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek restore --from <backup.zip> [--db <index.db>] [--remap <old>=<new> ...] [--inspect] [--json]"
+                );
+                return 0;
+            }
+            other => {
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INVALID_ARGUMENT",
+                    format!("unknown flag for restore: {other}"),
+                    "Usage: wispseek restore --from <backup.zip> --db <index.db> [--remap old=new] [--json]",
+                );
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(from) = from_path else {
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "MISSING_FROM",
+            "restore requires --from <backup.zip>",
+            "Pass --from WispSeek-Backup.zip --db \"%LOCALAPPDATA%\\WispSeek\\index.db\"",
+        );
+        return 2;
+    };
+
+    if inspect_only {
+        match crate::backup::inspect_backup_archive(&from) {
+            Ok(mf) => {
+                if json_mode {
+                    if let Ok(s) = serde_json::to_string_pretty(&mf) {
+                        let _ = writeln!(stdout, "{s}");
+                    }
+                } else {
+                    let _ = writeln!(
+                        stdout,
+                        "WispSeek v{} backup: {} indexed / {} docs, roots={:?}, sha256={}",
+                        mf.wispseek_version, mf.indexed_files, mf.docs, mf.roots, mf.sha256_db
+                    );
+                }
+                return 0;
+            }
+            Err(err) => {
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "INSPECT_FAILED",
+                    err.to_string(),
+                    "Ensure the archive is a valid WispSeek backup ZIP.",
+                );
+                return 2;
+            }
+        }
+    }
+
+    let Some(db) = db_path else {
+        emit_cli_error(
+            stderr,
+            json_mode,
+            "MISSING_DB",
+            "restore requires --db <target_index.db> (or pass --inspect)",
+            "Pass --db \"%LOCALAPPDATA%\\WispSeek\\index.db\"",
+        );
+        return 2;
+    };
+
+    match crate::backup::restore_backup_archive(&from, &db, &remaps) {
+        Ok(report) => {
+            if json_mode {
+                if let Ok(s) = serde_json::to_string_pretty(&report) {
+                    let _ = writeln!(stdout, "{s}");
+                }
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "Restored {} ({} indexed / {} docs, remapped {} roots / {} files, config_restored={}, integrity_ok={})",
+                    report.db_path,
+                    report.manifest.indexed_files,
+                    report.manifest.docs,
+                    report.remapped_roots,
+                    report.remapped_files,
+                    report.config_restored,
+                    report.integrity_ok
+                );
+            }
+            0
+        }
+        Err(err) => {
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "RESTORE_FAILED",
+                err.to_string(),
+                "Verify archive integrity and close running WispSeek instances before restoring.",
+            );
+            2
+        }
     }
 }
 
