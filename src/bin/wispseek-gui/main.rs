@@ -13659,8 +13659,39 @@ mod win_gui {
                                                 if let Some(w) = worker {
                                                     bg_store.set_worker_exe(w);
                                                 }
+                                                let prog_slot = Arc::clone(&msg_slot);
+                                                let prog_mdl = eff_mdl.clone();
+                                                let mut on_prog =
+                                                    move |p: wispseek::index::VectorBuildProgress| {
+                                                        let pct = (p.done * 100)
+                                                            .checked_div(p.total)
+                                                            .unwrap_or(100);
+                                                        let line = if en_vec {
+                                                            format!(
+                                                                "Embedding ({prog_mdl}): {}/{} ({pct}%) · keyword search ready",
+                                                                p.done, p.total
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "向量构建中（{prog_mdl}）：{}/{} ({pct}%) · 关键词搜索随时可用",
+                                                                p.done, p.total
+                                                            )
+                                                        };
+                                                        if let Ok(mut g) = prog_slot.lock() {
+                                                            *g = line;
+                                                        }
+                                                        PostMessageW(
+                                                            main_raw as HWND,
+                                                            WM_VEC_BUILD_DONE,
+                                                            1,
+                                                            0,
+                                                        );
+                                                    };
                                                 match bg_store.build_vectors(
-                                                    &sem_cfg, 2000, None, None,
+                                                    &sem_cfg,
+                                                    2000,
+                                                    None,
+                                                    Some(&mut on_prog),
                                                 ) {
                                                     Ok(st) if en_vec => format!(
                                                         "Local vectors updated ({}): +{} new · {} existing{}",
@@ -14333,6 +14364,7 @@ mod win_gui {
     unsafe fn trim_idle_memory() {
         clear_thumbnail();
         wispseek::bge_int8::unload_cached_bge_model();
+        wispseek::index::clear_vector_cache();
         STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.preview_cache.clear();

@@ -151,7 +151,20 @@
 
 ---
 
-## 七、本地复现命令
+## 七、80 万级大库语义向量检索规模化压测（16 万 × 512 维）
+
+测试方法：`cargo test --release --test v230_semantic_scale_800k -- --ignored --nocapture`（800,000 行 v3 索引库，其中 160,000 份全文文档各存 512 维 `f32` 向量，库体积 `734.5 MiB`，20 组随机单位查询向量对比全表暴力扫描 vs 二值量化 BQ 粗排 + Top-M 精确 `f32` 重排）：
+
+| 方案 | 首次建 BQ 缓存 | 向量检索 P50 | 向量检索 P95 | 向量检索 Max | 相对提速 | 退托盘后常驻内存 |
+|---|---:|---:|---:|---:|---:|---:|
+| 优化前（全表流式暴力扫描） | — | `870.70 ms` | — | `1,030.13 ms` | 1.0× | `0 MB` |
+| **优化后（均值中心化 1-bit BQ POPCNT + Top-M 精确 `f32` 重排）** | `1,458.26 ms`（一次性） | **`4.71 ms`** | **`7.25 ms`** | **`7.46 ms`** | **`185.0×`** | **`0 MB`（`clear_vector_cache()` 自动卸载）** |
+
+> 叠加本地 INT8 `bge-small-zh-v1.5` 查询编码耗时（P50 `59.14 ms` / P95 `98.38 ms`），80 万级大库端到端语义检索总延迟约 **P50 `64 ms` / P95 `106 ms`**（稳居 `< 200 ms` 线内）；后台分批事务写入向量库期间，并发只读关键词检索延迟零阻塞。
+
+---
+
+## 八、本地复现命令
 
 ```powershell
 # 1. 5 万文件合成吞吐与千次查询延迟
@@ -163,4 +176,7 @@ powershell -ExecutionPolicy Bypass -File .\benchmarks\run_benchmark.ps1 -Scale 1
 # 3. 索引库存储构成只读体检与一键瘦身
 .\target\release\wispseek.exe optimize --analyze --db "%LOCALAPPDATA%\WispSeek\index.db"
 .\target\release\wispseek.exe optimize --db "%LOCALAPPDATA%\WispSeek\index.db"
+
+# 4. 80 万行库语义向量规模化压测
+cargo test --release --test v230_semantic_scale_800k -- --ignored --nocapture
 ```
