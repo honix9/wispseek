@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WispSeek 轻觅 — 纯本地超轻 Windows 全文文档搜索引擎</title>
+  <meta name="description" content="WispSeek: Pure-local, 3.4 MB tray RAM, Rust + Win32 full-text document search for Windows with PDFium highlight preview, offline INT8 Chinese semantics, OCR, and read-only MCP." />
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-alt: #f5f6f8;
+      --card: #ffffff;
+      --ink: #111827;
+      --muted: #4b5563;
+      --line: #e5e7eb;
+      --accent: #0066cc;
+      --accent-hover: #0052a3;
+      --accent-soft: #eef5ff;
+      --ok: #047857;
+      --warn: #b45309;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1115;
+        --bg-alt: #161920;
+        --card: #1b1f28;
+        --ink: #f3f4f6;
+        --muted: #9ca3af;
+        --line: #2a303c;
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --accent-soft: #172554;
+        --ok: #34d399;
+        --warn: #fbbf24;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.65;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+    header {
+      position: sticky; top: 0; z-index: 10;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--line);
+    }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 60px; gap: 16px;
+    }
+    .brand { font-weight: 700; font-size: 18px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
+    .badge {
+      font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .nav-links { display: flex; align-items: center; gap: 18px; font-size: 14px; }
+    .lang-btn {
+      border: 1px solid var(--line); background: var(--card); color: var(--ink);
+      padding: 5px 12px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+    }
+    .hero { padding: 64px 0 48px; text-align: center; }
+    .hero h1 { font-size: clamp(30px, 4.5vw, 48px); line-height: 1.18; margin: 0 0 16px; letter-spacing: -0.02em; }
+    .hero p.sub { max-width: 720px; margin: 0 auto 28px; color: var(--muted); font-size: 17px; }
+    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 18px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 12px 22px; border-radius: 10px; font-weight: 600; font-size: 15px;
+      border: 1px solid var(--line); background: var(--card); color: var(--ink);
+    }
+    .btn:hover { text-decoration: none; border-color: var(--accent); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
+    .sub-downloads { font-size: 13px; color: var(--muted); }
+    .metrics {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px; margin: 36px 0 12px;
+    }
+    .metric {
+      background: var(--bg-alt); border: 1px solid var(--line); border-radius: 12px;
+      padding: 18px 16px; text-align: center;
+    }
+    .metric .num { font-size: 26px; font-weight: 800; color: var(--accent); }
+    .metric .lbl { font-size: 13px; color: var(--muted); margin-top: 4px; }
+    section { padding: 48px 0; border-top: 1px solid var(--line); }
+    section h2 { font-size: 26px; margin: 0 0 10px; letter-spacing: -0.01em; }
+    section p.lead { color: var(--muted); margin: 0 0 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 17px; }
+    .card p { margin: 0; font-size: 14px; color: var(--muted); }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 12px 14px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { background: var(--bg-alt); font-weight: 700; }
+    tr:last-child td { border-bottom: none; }
+    .note-box {
+      margin-top: 18px; padding: 14px 16px; border-radius: 10px;
+      background: var(--bg-alt); border: 1px solid var(--line); font-size: 13px; color: var(--muted);
+    }
+    code {
+      font-family: Consolas, ui-monospace, monospace; font-size: 13px;
+      background: var(--bg-alt); padding: 2px 6px; border-radius: 5px;
+    }
+    footer {
+      border-top: 1px solid var(--line); padding: 28px 0; font-size: 13px; color: var(--muted);
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;
+    }
+    [data-lang="en"] { display: none; }
+    body.en [data-lang="zh"] { display: none; }
+    body.en [data-lang="en"] { display: revert; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <div class="brand">
+        <span>WispSeek <span data-lang="zh">轻觅</span></span>
+        <span class="badge">v0.4.1</span>
+      </div>
+      <div class="nav-links">
+        <a href="#features"><span data-lang="zh">核心特性</span><span data-lang="en">Features</span></a>
+        <a href="#compare"><span data-lang="zh">如实对比</span><span data-lang="en">Comparison</span></a>
+        <a href="#download"><span data-lang="zh">下载与校验</span><span data-lang="en">Download</span></a>
+        <a href="https://github.com/honix9/wispseek" target="_blank" rel="noopener">GitHub</a>
+        <button class="lang-btn" id="langToggle" type="button">English</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero" style="border-top:none;">
+      <h1>
+        <span data-lang="zh">纯本地、3.4 MB 托盘内存的<br/>Windows 全文文档搜索引擎</span>
+        <span data-lang="en">100% Local Windows Full-Text Search<br/>with 3.4 MB Tray RAM</span>
+      </h1>
+      <p class="sub">
+        <span data-lang="zh">Rust + 原生 Win32/GDI+ 构建，无 Electron / WebView2。专为高频中文办公文档、PDF 原版高亮、跨格式对比、离线中文语义与本地 AI Agent（只读 MCP）打造。零遥测、零云端上传。</span>
+        <span data-lang="en">Built with Rust and native Win32/GDI+ (no Electron or WebView2). Engineered for Office/WPS/OFD/PDF highlight preview, cross-format diff, bundled offline Chinese INT8 semantics, and read-only local AI MCP — with zero telemetry.</span>
+      </p>
+      <div class="cta-row" id="download">
+        <a class="btn btn-primary" href="https://gitcode.com/honix/wispseek/releases/download/v0.4.1/WispSeek-Setup-0.4.1-x64-Full.exe">
+          <span data-lang="zh">国内高速下载 Full 版（GitCode · 27.7 MB）</span>
+          <span data-lang="en">Download Full Edition (China Mirror · 27.7 MB)</span>
+        </a>
+        <a class="btn" href="https://github.com/honix9/wispseek/releases/download/v0.4.1/WispSeek-Setup-0.4.1-x64-Full.exe">
+          <span data-lang="zh">GitHub 官方下载 Full 版</span>
+          <span data-lang="en">Download Full Edition (GitHub)</span>
+        </a>
+        <a class="btn" href="https://github.com/honix9/wispseek/releases/download/v0.4.1/WispSeek-Setup-0.4.1-x64-Lite.exe">
+          <span data-lang="zh">极致轻量 Lite 版（5.6 MB）</span>
+          <span data-lang="en">Lite Edition (5.6 MB)</span>
+        </a>
+      </div>
+      <div class="sub-downloads">
+        <span data-lang="zh">
+          也支持免安装便携 ZIP · Ed25519 离线验签 <code>SHA256SUMS.txt.sig</code> ·
+          <a href="https://github.com/honix9/wispseek/releases/tag/v0.4.1" target="_blank" rel="noopener">查看全部资产与校验值</a>
+        </span>
+        <span data-lang="en">
+          Portable ZIPs available · Offline Ed25519 signed <code>SHA256SUMS.txt.sig</code> ·
+          <a href="https://github.com/honix9/wispseek/releases/tag/v0.4.1" target="_blank" rel="noopener">All release assets &amp; checksums</a>
+        </span>
+      </div>
+
+      <div class="metrics">
+        <div class="metric">
+          <div class="num">3.4 MiB</div>
+          <div class="lbl"><span data-lang="zh">托盘待机私有内存 · 0% 闲置 CPU</span><span data-lang="en">Tray Idle Private RAM · 0% CPU</span></div>
+        </div>
+        <div class="metric">
+          <div class="num">137 ms</div>
+          <div class="lbl"><span data-lang="zh">80 万文档库查询 P95</span><span data-lang="en">800k-Row Search Latency P95</span></div>
+        </div>
+        <div class="metric">
+          <div class="num">7.25 ms</div>
+          <div class="lbl"><span data-lang="zh">16 万×512维向量检索 P95</span><span data-lang="en">160k × 512d Vector Search P95</span></div>
+        </div>
+        <div class="metric">
+          <div class="num">45 / 45</div>
+          <div class="lbl"><span data-lang="zh">中文办公排序红蓝对抗全通</span><span data-lang="en">Ranking Red-Team Suite Pass</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <h2><span data-lang="zh">为真实中文办公与本地 AI 打造的差异化能力</span><span data-lang="en">Built for Real Document Workflows &amp; Local AI</span></h2>
+      <p class="lead">
+        <span data-lang="zh">不堆虚词，每一项特性都附带实测边界与自动化回归测试。</span>
+        <span data-lang="en">Every capability ships with empirical benchmarks, honest limits, and automated regression tests.</span>
+      </p>
+      <div class="grid">
+        <div class="card">
+          <h3><span data-lang="zh">PDFium 多页原版荧光高亮</span><span data-lang="en">PDFium Multi-Page Highlight Preview</span></h3>
+          <p><span data-lang="zh">Full 版内置 Apache-2.0 PDFium，自动跳过封面直达首个命中页，跨行折断词、公文插空格、繁简混排均可精准荧光高亮。</span><span data-lang="en">Full edition bundles Apache-2.0 PDFium, auto-jumps past cover pages to the first hit, and highlights wrapped or spaced CJK terms cleanly.</span></p>
+        </div>
+        <div class="card">
+          <h3><span data-lang="zh">内置纯 Rust INT8 中文语义模型</span><span data-lang="en">Bundled Pure-Rust INT8 Chinese Semantics</span></h3>
+          <p><span data-lang="zh">Full 版自带量化 <code>bge-small-zh-v1.5</code>（22.9 MiB，MIT），零外部 DLL。零字面重合查询 19/20 Top-1，藏至托盘自动卸载不占常驻内存。</span><span data-lang="en">Full edition ships quantized <code>bge-small-zh-v1.5</code> (22.9 MiB, MIT, zero DLLs) scoring 19/20 Top-1 on zero-overlap queries and auto-unloading in tray.</span></p>
+        </div>
+        <div class="card">
+          <h3><span data-lang="zh">跨格式多版本对比 + 重复清理</span><span data-lang="en">Cross-Format Diff &amp; Safe Dedup</span></h3>
+          <p><span data-lang="zh">自动识别同名多版本（草稿/修订/终版），支持 <code>.docx</code> vs <code>.pdf</code> / <code>.wps</code> 离线对比；SHA-256 重复清理强制二次确认且仅移入回收站。</span><span data-lang="en">Folds older document revisions, compares .docx vs .pdf/.wps offline, and cleans byte-identical duplicates strictly to Windows Recycle Bin.</span></p>
+        </div>
+        <div class="card">
+          <h3><span data-lang="zh">全链路云盘防误下载 + Secret Firewall</span><span data-lang="en">Cloud Placeholder Guard &amp; Secret Firewall</span></h3>
+          <p><span data-lang="zh">自动跳过 OneDrive / 坚果云 / WPS 云盘未落盘文件，防止拉爆硬盘；默认拦截 <code>.env</code> / <code>*.key</code> 并对内联密钥自动打码。</span><span data-lang="en">Prevents silent downloads of OneDrive/Nutstore/WPS cloud placeholders, blocks credential files, and redacts inline secrets before indexing or MCP output.</span></p>
+        </div>
+        <div class="card">
+          <h3><span data-lang="zh">OCR 截图搜字 + 拼音全拼/首字母</span><span data-lang="en">Offline WinRT OCR &amp; Pinyin Search</span></h3>
+          <p><span data-lang="zh">支持图片与纯扫描件 PDF 调用 Windows 系统离线 OCR（默认关、按需增量补齐）；支持 <code>gongwen</code> / <code>gw</code> 及 40 组办公多音词检索。</span><span data-lang="en">Opt-in Windows WinRT OCR for screenshots and scanned PDFs plus full-spelling &amp; initials Pinyin search with 40 office polyphones.</span></p>
+        </div>
+        <div class="card">
+          <h3><span data-lang="zh">只读 MCP + 多库隔离 + 一键换机迁移</span><span data-lang="en">Read-Only MCP, Multi-DB &amp; Migration</span></h3>
+          <p><span data-lang="zh">7 个只读 MCP 工具（含 Token 预算、副本折叠、并行批量、断线续传变更订阅）；支持工作库/个人库隔离与换机路径映射零重建恢复。</span><span data-lang="en">7 read-only MCP tools (token budget, dedup, batch, resumable change watch), Work/Personal isolated profiles, and zero-rebuild PC migration backups.</span></p>
+        </div>
+      </div>
+    </section>
+
+    <section id="compare">
+      <h2><span data-lang="zh">与 Everything / AnyTXT / Kensaku 如实对比</span><span data-lang="en">Honest Comparison: Everything vs AnyTXT vs Kensaku</span></h2>
+      <p class="lead">
+        <span data-lang="zh">不吹不黑：每个工具都有最强主场，下表同时标注 WispSeek 的优势与当前短板。</span>
+        <span data-lang="en">No hype — each tool shines in its own niche. Both WispSeek's strengths and current gaps are stated openly.</span>
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th><span data-lang="zh">维度</span><span data-lang="en">Dimension</span></th>
+              <th>WispSeek (v0.4.1)</th>
+              <th>Everything (1.4 / 1.5a)</th>
+              <th>AnyTXT Searcher</th>
+              <th>Kensaku</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong><span data-lang="zh">定位</span><span data-lang="en">Primary Focus</span></strong></td>
+              <td><span data-lang="zh">本地全文 + 办公多版本/语义/MCP</span><span data-lang="en">Local full-text + office diff/semantics/MCP</span></td>
+              <td><span data-lang="zh">NTFS 极速文件名检索（业界标杆）</span><span data-lang="en">Instant NTFS filename search (gold standard)</span></td>
+              <td><span data-lang="zh">成熟 Windows 本地全文文档搜索</span><span data-lang="en">Mature Windows full-text document search</span></td>
+              <td><span data-lang="zh">语义优先 / AI 检索桌面工具</span><span data-lang="en">Semantic-first AI desktop search</span></td>
+            </tr>
+            <tr>
+              <td><strong><span data-lang="zh">托盘常驻内存</span><span data-lang="en">Tray Idle RAM</span></strong></td>
+              <td><strong>~3.4 MiB</strong> (0% CPU)</td>
+              <td>~15–40 MiB (全盘 MFT)</td>
+              <td>~80–250 MiB (常驻服务)</td>
+              <td>~200–600+ MiB (常驻推理/运行时)</td>
+            </tr>
+            <tr>
+              <td><strong><span data-lang="zh">开源与隐私</span><span data-lang="en">License &amp; Privacy</span></strong></td>
+              <td><strong>MIT OR Apache-2.0</strong>，零遥测 + Secret Firewall</td>
+              <td><span data-lang="zh">免费闭源</span><span data-lang="en">Freeware (closed)</span></td>
+              <td><span data-lang="zh">免费/专业版闭源</span><span data-lang="en">Freemium (closed)</span></td>
+              <td><span data-lang="zh">闭源 / 视配置联网或本地模型</span><span data-lang="en">Closed / local or cloud model</span></td>
+            </tr>
+            <tr>
+              <td><strong><span data-lang="zh">中文办公与多版本</span><span data-lang="en">CJK Office &amp; Diff</span></strong></td>
+              <td><strong>OFD/WPS/PDFium 原页高亮 + 跨格式 Diff + 重复清理</strong></td>
+              <td><span data-lang="zh">仅文件名（1.5a 可选有限正文）</span><span data-lang="en">Filename-first (limited content)</span></td>
+              <td><span data-lang="zh">Office/PDF 覆盖成熟，无跨格式 Diff</span><span data-lang="en">Strong Office/PDF; no cross-format diff</span></td>
+              <td><span data-lang="zh">偏重语义问答，国产格式较弱</span><span data-lang="en">Semantic focus; weaker WPS/OFD</span></td>
+            </tr>
+            <tr>
+              <td><strong><span data-lang="zh">离线语义与 OCR</span><span data-lang="en">Offline Semantics &amp; OCR</span></strong></td>
+              <td><span data-lang="zh">Full 版内置 INT8 BGE（纯 CPU，全量 16 万全文约 6 小时）+ WinRT OCR</span><span data-lang="en">Bundled CPU INT8 BGE (~6h for 160k docs) + WinRT OCR</span></td>
+              <td><span data-lang="zh">无内置语义 / OCR</span><span data-lang="en">No built-in semantics / OCR</span></td>
+              <td><span data-lang="zh">内置 OCR，无本地向量语义</span><span data-lang="en">Built-in OCR; no local vector semantics</span></td>
+              <td><strong><span data-lang="zh">强项：更大向量模型与 GPU 加速嵌入</span><span data-lang="en">Stronger: larger models &amp; GPU embed</span></strong></td>
+            </tr>
+            <tr>
+              <td><strong><span data-lang="zh">代码签名 / SmartScreen</span><span data-lang="en">Authenticode Signing</span></strong></td>
+              <td><span data-lang="zh" style="color:var(--warn);">当前未签 Authenticode（SignPath 申请材料就绪；提供 Ed25519 验签）</span><span data-lang="en" style="color:var(--warn);">Unsigned Authenticode (SignPath kit ready; Ed25519 signed)</span></td>
+              <td><strong><span data-lang="zh">已签名、极高信誉</span><span data-lang="en">Signed, high reputation</span></strong></td>
+              <td><strong><span data-lang="zh">已签名、免 SmartScreen</span><span data-lang="en">Signed, no SmartScreen</span></strong></td>
+              <td><span data-lang="zh">视发行渠道签名</span><span data-lang="en">Signed via distributor</span></td>
+            </tr>
+            <tr>
+              <td><strong><span data-lang="zh">AI Agent / MCP</span><span data-lang="en">AI Agent / MCP</span></strong></td>
+              <td><strong><span data-lang="zh">内置 7 工具只读 MCP（预算/去重/批量/变更订阅）</span><span data-lang="en">Built-in 7-tool read-only MCP</span></strong></td>
+              <td><span data-lang="zh">需第三方封装</span><span data-lang="en">Third-party wrappers</span></td>
+              <td><span data-lang="zh">无原生 MCP</span><span data-lang="en">No native MCP</span></td>
+              <td><span data-lang="zh">部分内置 AI 对话</span><span data-lang="en">Built-in AI chat</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="note-box">
+        <span data-lang="zh"><strong>安装提示：</strong>WispSeek 安装包目前尚未签署商业 Authenticode 证书（正准备申请免费开源 SignPath 签名）。首次运行如遇 Windows SmartScreen 提示，可先核对 <code>SHA256SUMS.txt</code>，再点击「更多信息 → 仍要运行」。</span>
+        <span data-lang="en"><strong>Install Note:</strong> WispSeek installers are not yet Authenticode-signed (SignPath OSS application prepared). Verify <code>SHA256SUMS.txt</code> / <code>.sig</code> first, then click <em>More info → Run anyway</em> in SmartScreen, or compile from source with <code>cargo build --release</code>.</span>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <div>WispSeek © 2026–2027 · Dual-licensed under MIT OR Apache-2.0</div>
+    <div>
+      <a href="https://github.com/honix9/wispseek/blob/main/docs/BENCHMARK.md" target="_blank" rel="noopener">Benchmarks</a> ·
+      <a href="https://github.com/honix9/wispseek/blob/main/docs/MCP_EXAMPLES.md" target="_blank" rel="noopener">MCP Examples</a> ·
+      <a href="https://github.com/honix9/wispseek/blob/main/CODE_SIGNING.md" target="_blank" rel="noopener">Code Signing &amp; Privacy</a>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const btn = document.getElementById('langToggle');
+      function apply(en) {
+        document.body.classList.toggle('en', en);
+        document.documentElement.lang = en ? 'en' : 'zh-CN';
+        btn.textContent = en ? '中文' : 'English';
+      }
+      const preferEn = !(navigator.language || '').toLowerCase().startsWith('zh');
+      apply(preferEn);
+      btn.addEventListener('click', function () {
+        apply(!document.body.classList.contains('en'));
+      });
+    })();
+  </script>
+</body>
+</html>
