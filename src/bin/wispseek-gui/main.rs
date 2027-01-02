@@ -382,6 +382,9 @@ mod win_gui {
     const ID_BTN_RESTORE_INDEX: usize = 153;
     const ID_BTN_EXPORT_DIAG: usize = 154;
     const ID_BTN_GROUP_TYPE: usize = 155;
+    const ID_PROFILE_DEFAULT: usize = 157;
+    const ID_PROFILE_WORK: usize = 158;
+    const ID_PROFILE_PERSONAL: usize = 159;
     const ID_DIR_MENU_BASE: usize = 6300;
     const ID_DIR_MENU_BROWSE: usize = 6399;
 
@@ -11021,6 +11024,42 @@ mod win_gui {
             .as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let active_prof =
+            wispseek::profiles::load_active_profile_name(&wispseek::profiles::default_data_root());
+        for (cmd_id, key, zh, en_lbl) in [
+            (
+                ID_PROFILE_DEFAULT,
+                "default",
+                "索引库：默认库",
+                "Profile: Default",
+            ),
+            (
+                ID_PROFILE_WORK,
+                "work",
+                "索引库：工作库（独立隔离）",
+                "Profile: Work (Isolated)",
+            ),
+            (
+                ID_PROFILE_PERSONAL,
+                "personal",
+                "索引库：个人库（独立隔离）",
+                "Profile: Personal (Isolated)",
+            ),
+        ] {
+            let flags = MF_STRING
+                | if active_prof == key {
+                    MF_CHECKED_VAL
+                } else {
+                    0
+                };
+            AppendMenuW(
+                menu,
+                flags,
+                cmd_id,
+                to_wide(if en { en_lbl } else { zh }).as_ptr(),
+            );
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             menu,
             MF_STRING | if regex_on { MF_CHECKED_VAL } else { 0 },
@@ -11627,6 +11666,103 @@ mod win_gui {
                 );
             }
         }
+    }
+
+    unsafe fn switch_active_profile(hwnd: HWND, profile_name: &str) {
+        let busy = STATE.with(|c| {
+            c.borrow().as_ref().map(|st| {
+                (
+                    st.scanning || st.optimizing || st.resetting,
+                    st.lang.is_en(),
+                )
+            })
+        });
+        let Some((is_busy, en)) = busy else {
+            return;
+        };
+        if is_busy {
+            MessageBoxW(
+                hwnd,
+                to_wide(if en {
+                    "Please wait for the active scan or maintenance job to finish before switching profiles."
+                } else {
+                    "当前正在扫描或维护索引库，请等待完成后再切换索引库。"
+                })
+                .as_ptr(),
+                to_wide(if en { "Switch Profile" } else { "切换索引库" }).as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+            return;
+        }
+        let base = wispseek::profiles::default_data_root();
+        let Ok(target_db) = wispseek::profiles::resolve_profile_db_path(&base, profile_name) else {
+            return;
+        };
+        if let Some(parent) = target_db.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = wispseek::profiles::save_active_profile_name(&base, profile_name);
+        let new_db_str = target_db.to_string_lossy().into_owned();
+        let mut switched_counts: Option<(usize, usize, usize)> = None;
+        STATE.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                if let Ok(mut wg) = st.watcher.lock() {
+                    if let Some(w) = wg.take() {
+                        w.stop();
+                    }
+                }
+                if let Ok(mut reopened) = Store::open(&target_db) {
+                    if let Some(w) = worker_exe_for_gui() {
+                        reopened.set_worker_exe(w);
+                    }
+                    if let Ok(s) = reopened.status() {
+                        switched_counts = Some((s.indexed, s.docs, s.roots.len()));
+                    }
+                    if let Ok(mut sg) = st.store.lock() {
+                        *sg = reopened;
+                    }
+                    st.db_path_str = new_db_str.clone();
+                    st.raw_hits.clear();
+                    st.hits.clear();
+                    st.preview_cache.clear();
+                    st.facet_ext = None;
+                    st.facet_dir = None;
+                    st.selected_hit_idx = None;
+                    st.current_hit = None;
+                    if let Some((idx, docs, roots)) = switched_counts {
+                        st.indexed_count = idx;
+                        st.docs_count = docs;
+                        st.roots_count = roots;
+                    }
+                }
+            }
+        });
+        wispseek::index::clear_vector_cache();
+        let title_suffix = match (profile_name, en) {
+            ("work", false) => " · 工作库",
+            ("work", true) => " · Work",
+            ("personal", false) => " · 个人库",
+            ("personal", true) => " · Personal",
+            _ => "",
+        };
+        let win_title = if en {
+            format!("WispSeek{title_suffix}")
+        } else {
+            format!("WispSeek 轻觅{title_suffix}")
+        };
+        SetWindowTextW(hwnd, to_wide(&win_title).as_ptr());
+        refresh_dir_button_text();
+        restart_watcher_async();
+        if let Some(hl) = STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd_list)) {
+            SendMessageW(hl, LVM_SETITEMCOUNT, 0, 0);
+        }
+        set_status_override(Some(if en {
+            format!("Switched to profile '{profile_name}' (independent DB, zero rebuild).")
+        } else {
+            format!("已切换至「{profile_name}」独立索引库（数据隔离、无需重建）。")
+        }));
+        layout_controls(hwnd);
+        InvalidateRect(hwnd, null(), 0);
     }
 
     unsafe fn trigger_export_diagnostics(hwnd: HWND) {
@@ -16915,6 +17051,15 @@ mod win_gui {
                     ID_BTN_BACKUP_INDEX => trigger_backup_index(hwnd),
                     ID_BTN_RESTORE_INDEX => trigger_restore_migration_wizard(hwnd),
                     ID_BTN_EXPORT_DIAG => trigger_export_diagnostics(hwnd),
+                    ID_PROFILE_DEFAULT => {
+                        switch_active_profile(hwnd, wispseek::profiles::DEFAULT_PROFILE)
+                    }
+                    ID_PROFILE_WORK => {
+                        switch_active_profile(hwnd, wispseek::profiles::WORK_PROFILE)
+                    }
+                    ID_PROFILE_PERSONAL => {
+                        switch_active_profile(hwnd, wispseek::profiles::PERSONAL_PROFILE)
+                    }
                     ID_BTN_CHECK_UPDATE | ID_TRAY_CHECK_UPDATE => {
                         ShowWindow(hwnd, SW_RESTORE);
                         trigger_update_check(true);

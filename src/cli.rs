@@ -49,6 +49,7 @@ pub const fn usage_text() -> &'static str {
         "  index    Scan configured roots and update the local search index\n",
         "  search   Execute queries against the index (--json, --dedup, --max-tokens, --queries-file)\n",
         "  status   Show index database counts, freshness, and configured roots\n",
+        "  profile  List or resolve isolated multi-DB profiles (default / work / personal)\n",
         "  config   Export or import readable JSON configuration (roots/exclusions/settings)\n",
         "  reset    One-click clear of all indexed entries while keeping settings\n",
         "  optimize Compact FTS5 inverted index segments and VACUUM SQLite database\n",
@@ -65,9 +66,10 @@ pub const fn usage_text() -> &'static str {
         "  serve    Start the loopback-only HTTP API service (127.0.0.1)\n",
         "  mcp      Start the read-only offline MCP JSON-RPC server over stdio\n\n",
         "Flags:\n",
-        "  -h, --help      Show this help message\n",
-        "  -V, --version   Show WispSeek version\n",
-        "  --json          Structured JSON output (supported by all query/management subcommands)\n\n",
+        "  -h, --help          Show this help message\n",
+        "  -V, --version       Show WispSeek version\n",
+        "  --profile <name>    Target an isolated index profile (default / work / personal / custom)\n",
+        "  --json              Structured JSON output (supported by all query/management subcommands)\n\n",
         "Exit Codes:\n",
         "  0   Success (and at least one hit for search / direct)\n",
         "  1   Zero hits (search / direct completed cleanly with no matches)\n",
@@ -82,7 +84,34 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
         return 0;
     };
 
-    match first.as_ref() {
+    if first.as_ref() == "profile" {
+        return run_profile(&args[1..], stdout, stderr);
+    }
+
+    // Rewrite optional `--profile <name>` (and optional `--data-dir <dir>`) into `--db <path>`
+    // so every subcommand (`index`, `search`, `status`, `mcp`, `serve`, `backup`, `diag`, ...)
+    // transparently supports isolated multi-DB profiles.
+    let expanded = match expand_profile_flag(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            let json_mode = args.iter().any(|a| a.as_ref() == "--json");
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "INVALID_PROFILE",
+                msg,
+                "Use an alphanumeric profile name like --profile work or --profile personal.",
+            );
+            return 2;
+        }
+    };
+    let args_ref: Vec<&str> = expanded.iter().map(String::as_str).collect();
+    let Some(cmd) = args_ref.first().copied() else {
+        let _ = stdout.write_all(usage_text().as_bytes());
+        return 0;
+    };
+
+    match cmd {
         "-h" | "--help" | "help" => {
             let _ = stdout.write_all(usage_text().as_bytes());
             0
@@ -93,28 +122,165 @@ pub fn run<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl
         }
         "--extract-worker" => crate::subproc::run_worker_stdio(),
         "--extract-worker-batch" => crate::subproc::run_worker_batch_stdio(),
-        "scan" => run_scan(&args[1..], stdout, stderr),
-        "index" => run_index(&args[1..], stdout, stderr),
-        "search" => run_search(&args[1..], stdout, stderr),
-        "status" => run_status(&args[1..], stdout, stderr),
-        "config" => run_config(&args[1..], stdout, stderr),
-        "reset" => run_reset(&args[1..], stdout, stderr),
-        "optimize" => run_optimize(&args[1..], stdout, stderr),
-        "backup" => run_backup(&args[1..], stdout, stderr),
-        "restore" => run_restore(&args[1..], stdout, stderr),
-        "embed" => run_embed(&args[1..], stdout, stderr),
-        "diff" => run_diff(&args[1..], stdout, stderr),
-        "update" => run_update(&args[1..], stdout, stderr),
-        "sign" => run_sign(&args[1..], stdout, stderr),
-        "doctor" => run_doctor(&args[1..], stdout, stderr),
-        "diag" => run_diag(&args[1..], stdout, stderr),
-        "direct" => run_direct(&args[1..], stdout, stderr),
-        "bench" => run_bench(&args[1..], stdout, stderr),
-        "serve" => run_serve(&args[1..], stdout, stderr),
-        "mcp" => run_mcp(&args[1..], stderr),
+        "scan" => run_scan(&args_ref[1..], stdout, stderr),
+        "index" => run_index(&args_ref[1..], stdout, stderr),
+        "search" => run_search(&args_ref[1..], stdout, stderr),
+        "status" => run_status(&args_ref[1..], stdout, stderr),
+        "config" => run_config(&args_ref[1..], stdout, stderr),
+        "reset" => run_reset(&args_ref[1..], stdout, stderr),
+        "optimize" => run_optimize(&args_ref[1..], stdout, stderr),
+        "backup" => run_backup(&args_ref[1..], stdout, stderr),
+        "restore" => run_restore(&args_ref[1..], stdout, stderr),
+        "embed" => run_embed(&args_ref[1..], stdout, stderr),
+        "diff" => run_diff(&args_ref[1..], stdout, stderr),
+        "update" => run_update(&args_ref[1..], stdout, stderr),
+        "sign" => run_sign(&args_ref[1..], stdout, stderr),
+        "doctor" => run_doctor(&args_ref[1..], stdout, stderr),
+        "diag" => run_diag(&args_ref[1..], stdout, stderr),
+        "direct" => run_direct(&args_ref[1..], stdout, stderr),
+        "bench" => run_bench(&args_ref[1..], stdout, stderr),
+        "serve" => run_serve(&args_ref[1..], stdout, stderr),
+        "mcp" => run_mcp(&args_ref[1..], stderr),
         unknown => {
             let _ = writeln!(stderr, "unknown command \"{unknown}\"\n");
             let _ = stderr.write_all(usage_text().as_bytes());
+            2
+        }
+    }
+}
+
+fn expand_profile_flag<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut profile: Option<String> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut has_db = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_ref();
+        if a == "--db" {
+            has_db = true;
+            out.push(a.to_string());
+        } else if a == "--profile" {
+            i += 1;
+            if i >= args.len() {
+                return Err("--profile requires a profile name (e.g. work, personal)".to_string());
+            }
+            profile = Some(args[i].as_ref().to_string());
+        } else if a == "--data-dir" {
+            i += 1;
+            if i >= args.len() {
+                return Err("--data-dir requires a directory path".to_string());
+            }
+            data_dir = Some(PathBuf::from(args[i].as_ref()));
+        } else {
+            out.push(a.to_string());
+        }
+        i += 1;
+    }
+    if let Some(p) = profile {
+        let base = data_dir.unwrap_or_else(crate::profiles::default_data_root);
+        let resolved =
+            crate::profiles::resolve_profile_db_path(&base, &p).map_err(|e| e.to_string())?;
+        if !has_db {
+            if let Some(parent) = resolved.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            out.push("--db".to_string());
+            out.push(resolved.to_string_lossy().into_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn run_profile<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let mut json_mode = false;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_ref() {
+            "--json" => json_mode = true,
+            "--data-dir" => {
+                i += 1;
+                if i < args.len() {
+                    data_dir = Some(PathBuf::from(args[i].as_ref()));
+                }
+            }
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    stdout,
+                    "Usage: wispseek profile [list | path <name>] [--data-dir <dir>] [--json]"
+                );
+                return 0;
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+    let base = data_dir.unwrap_or_else(crate::profiles::default_data_root);
+    match positional.first().copied().unwrap_or("list") {
+        "list" => {
+            let list = crate::profiles::list_profiles(&base);
+            let active = crate::profiles::load_active_profile_name(&base);
+            if json_mode {
+                let payload = json!({ "active": active, "profiles": list });
+                if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                    let _ = writeln!(stdout, "{s}");
+                }
+            } else {
+                for p in list {
+                    let mark = if p.name == active { "*" } else { " " };
+                    let _ = writeln!(
+                        stdout,
+                        "{mark} {:12} ({})  {}",
+                        p.name,
+                        if p.initialized { "ready" } else { "new" },
+                        p.db_path.display()
+                    );
+                }
+            }
+            0
+        }
+        "path" => {
+            let Some(name) = positional.get(1) else {
+                emit_cli_error(
+                    stderr,
+                    json_mode,
+                    "MISSING_PROFILE",
+                    "profile path requires <name>",
+                    "Example: wispseek profile path work",
+                );
+                return 2;
+            };
+            match crate::profiles::resolve_profile_db_path(&base, name) {
+                Ok(p) => {
+                    if json_mode {
+                        let _ = writeln!(stdout, "{}", json!({ "profile": name, "db_path": p }));
+                    } else {
+                        let _ = writeln!(stdout, "{}", p.display());
+                    }
+                    0
+                }
+                Err(e) => {
+                    emit_cli_error(
+                        stderr,
+                        json_mode,
+                        "INVALID_PROFILE",
+                        e.to_string(),
+                        "Use only a-z, 0-9, '-' or '_' for profile names.",
+                    );
+                    2
+                }
+            }
+        }
+        other => {
+            emit_cli_error(
+                stderr,
+                json_mode,
+                "UNKNOWN_SUBCOMMAND",
+                format!("unknown profile subcommand: {other}"),
+                "Use `wispseek profile list` or `wispseek profile path <name>`.",
+            );
             2
         }
     }

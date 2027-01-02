@@ -15,6 +15,7 @@ pub mod index;
 pub mod mcp;
 pub mod media;
 pub mod power;
+pub mod profiles;
 pub mod query;
 pub mod rerank;
 pub mod scanner;
