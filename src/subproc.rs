@@ -2882,7 +2882,7 @@ fn try_extract_pdf_pdfium(
 #[cfg(windows)]
 fn ocr_pdf_winrt(path: &Path, max_bytes: usize) -> Result<String, String> {
     use windows::core::HSTRING;
-    use windows::Data::Pdf::PdfDocument;
+    use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Graphics::Imaging::BitmapDecoder;
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::StorageFile;
@@ -2904,6 +2904,7 @@ fn ocr_pdf_winrt(path: &Path, max_bytes: usize) -> Result<String, String> {
         .map_err(|e| format!("load winrt pdf: {e}"))?;
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()
         .map_err(|e| format!("create winrt ocr engine: {e}"))?;
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).min(2400) as f64;
 
     let count = pdf.PageCount().unwrap_or(0).min(MAX_PDF_OCR_PAGES);
     let mut out = String::new();
@@ -2917,11 +2918,25 @@ fn ocr_pdf_winrt(path: &Path, max_bytes: usize) -> Result<String, String> {
         let Ok(stream) = InMemoryRandomAccessStream::new() else {
             continue;
         };
-        if page
-            .RenderToStreamAsync(&stream)
-            .and_then(|op| op.get())
-            .is_err()
-        {
+        // Render at ~216 DPI (3.0x PDF 72pt coordinates, capped within WinRT OCR max dimension)
+        // instead of WinRT's blurry 96 DPI default so dense Chinese glyphs stay sharp.
+        let rendered = if let (Ok(size), Ok(opts)) = (page.Size(), PdfPageRenderOptions::new()) {
+            let w = f64::from(size.Width).max(1.0);
+            let h = f64::from(size.Height).max(1.0);
+            let scale = (3.0_f64).min(max_dim / w.max(h));
+            let dst_w = (w * scale).round().clamp(64.0, max_dim) as u32;
+            let dst_h = (h * scale).round().clamp(64.0, max_dim) as u32;
+            let _ = opts.SetDestinationWidth(dst_w);
+            let _ = opts.SetDestinationHeight(dst_h);
+            page.RenderWithOptionsToStreamAsync(&stream, &opts)
+                .and_then(|op| op.get())
+                .is_ok()
+        } else {
+            page.RenderToStreamAsync(&stream)
+                .and_then(|op| op.get())
+                .is_ok()
+        };
+        if !rendered {
             continue;
         }
         let _ = stream.Seek(0);
@@ -3679,17 +3694,65 @@ fn run_platform_ocr(path: &Path) -> Result<(String, &'static str), (String, Stri
     Ok((collect_ocr_result_text(&result), "winrt-ocr"))
 }
 
-/// Removes extraneous spaces that Windows WinRT OCR inserts between adjacent CJK characters.
-#[cfg(windows)]
+/// Cleans Windows WinRT OCR output:
+/// 1. Normalizes WinRT OCR's notorious CJK lookalike glyph confusions (most notably `囗` U+56D7
+///    emitted in place of `口` U+53E3 in words like `港口`/`口岸`, which NFKC does not fold).
+/// 2. Removes extraneous spaces inserted between adjacent CJK characters and CJK punctuation.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn normalize_ocr_cjk_spacing(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
+    fn is_cjk_punct(ch: char) -> bool {
+        matches!(
+            ch,
+            '，' | '。'
+                | '、'
+                | '：'
+                | '；'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '《'
+                | '》'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '—'
+                | '…'
+                | '·'
+        )
+    }
+
+    let chars: Vec<char> = input
+        .chars()
+        .map(|ch| match ch {
+            // U+56D7 (`囗`, Kangxi radical enclosure) is routinely emitted by WinRT Chinese OCR
+            // for U+53E3 (`口`) on bold/sans-serif fonts and scanned PDFs.
+            '\u{56D7}' => '口',
+            other => other,
+        })
+        .collect();
+
     let mut out = String::with_capacity(input.len());
     for i in 0..chars.len() {
         let ch = chars[i];
         if ch == ' ' && i > 0 && i + 1 < chars.len() {
             let prev = chars[i - 1];
             let next = chars[i + 1];
-            if crate::tokenizer::is_cjk(prev) && crate::tokenizer::is_cjk(next) {
+            let prev_cjk = crate::tokenizer::is_cjk(prev);
+            let next_cjk = crate::tokenizer::is_cjk(next);
+            let prev_punct = is_cjk_punct(prev);
+            let next_punct = is_cjk_punct(next);
+            if (prev_cjk && (next_cjk || next_punct))
+                || (prev_punct && (next_cjk || next_punct || next.is_ascii_alphanumeric()))
+                || (prev.is_ascii_alphanumeric() && next_punct)
+            {
                 continue;
             }
         }
@@ -3918,6 +3981,16 @@ mod tests {
         assert!(
             !text.contains("SimSun") && !text.contains("WPS"),
             "header/fonttbl skipped: {text}"
+        );
+    }
+
+    #[test]
+    fn ocr_postprocess_fixes_winrt_cjk_lookalikes_and_punctuation_spacing() {
+        let raw = "根据年度 港 囗 基础设施安排 ， 确保智慧囗岸验收纪要按期归档 。 联系人 ： 王建国";
+        let cleaned = normalize_ocr_cjk_spacing(raw);
+        assert_eq!(
+            cleaned,
+            "根据年度港口基础设施安排，确保智慧口岸验收纪要按期归档。联系人：王建国"
         );
     }
 }
