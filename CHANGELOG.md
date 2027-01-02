@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ## [Unreleased]
 
+---
+
+## [0.4.1] - 2027-01-02
+
 ### Added
 - **Bundled Pure-Rust INT8 Chinese Neural Semantic Model for Full Edition (`src/bge_int8.rs`, `scripts/convert_bge_wsem.py`, `installer/wispseek-full.iss`, `tests/v200_bge_int8_semantic.rs`)**:
   - Built a zero-external-DLL pure-Rust INT8 BERT/BGE encoder (`WSEM` v2) for `BAAI/bge-small-zh-v1.5` (`22.93 MiB` raw / `19.32 MiB` LZMA-compressed, MIT license, `< 60 MB` target). Full edition auto-activates `builtin:bge-small-zh-v1.5-int8` behind the single semantic toggle; Lite edition keeps `builtin:zh-office-v1` (64 concept clusters) with optional SHA-256-verified model drop-in (`%LOCALAPPDATA%\WispSeek\models\`).

@@ -19,7 +19,7 @@
   <a href="THIRD_PARTY.md">Third-Party Licenses</a>
 </p>
 
-> **Current Release (`v0.4.0`)**: Pure-local Windows desktop document search workbench + AI-Agent-ready read-only CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`) with native multi-term `NEAR` proximity, version-maturity & filename-boost ranking, **PDFium multi-page high-DPI visual rendering with normalized in-page match highlight boxes**, **end-to-end cloud-only placeholder download protection (OneDrive / Nutstore / WPS Cloud / iCloud)**, read-only WAL concurrency & zero-spin Windows IOCP directory watching, zero UI-thread SQLite blocking, MS-DOC PieceTable + GBK RTF + PDFium/OCR extraction, persistent isolated worker pool, 4-lane priority indexing, multi-version folding + one-click cross-format Diff, full archive inner-document preview, token-budgeted / content-deduplicated / parallel-batch MCP & CLI, and zero-rate-limit Ed25519-verified domestic CDN updates.
+> **Current Release (`v0.4.1`)**: Pure-local Windows desktop document search workbench + AI-Agent-ready read-only CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`) with native multi-term `NEAR` proximity, version-maturity & filename-boost ranking, **12× faster 800k-row query latency (P95 137 ms)**, **bundled pure-Rust INT8 `bge-small-zh-v1.5` offline Chinese semantic model (Full edition)**, **offline image & scanned-PDF OCR toggle**, **full-spelling & initials Pinyin search**, **native `.ofd`/`.wps`/`.eml`/`.msg`/`.epub` extraction**, **SHA-256 Duplicate Files Manager GUI (Recycle Bin only)**, **PDFium multi-page high-DPI visual rendering with highlight boxes**, **end-to-end cloud-only placeholder protection**, **Per-Monitor DPI V2**, and zero-rate-limit Ed25519-verified domestic CDN updates.
 
 ---
 
@@ -86,7 +86,7 @@ WispSeek release binaries are **currently unsigned** (Authenticode certificate a
 
 1. **Verify integrity before running** against `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` from the release:
    ```powershell
-   Get-FileHash .\WispSeek-Setup-0.4.0-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.4.1-x64-Full.exe -Algorithm SHA256
    ```
 2. **Proceed in SmartScreen**: click **More info** → **Run anyway**.
 3. **Prefer building yourself?** Compile directly from source: `cargo build --release`.

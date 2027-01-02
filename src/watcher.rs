@@ -1312,7 +1312,13 @@ mod tests {
                     .lock()
                     .unwrap()
                     .search("modified_token_beta_longer", 5, 0)
-                    .map(|r| r.total == 1 && r.hits[0].path.ends_with("renamed.txt"))
+                    .map(|r| {
+                        r.total == 1
+                            && r.hits
+                                .first()
+                                .map(|h| h.path.ends_with("renamed.txt"))
+                                .unwrap_or(false)
+                    })
                     .unwrap_or(false)
             }),
             "rename event not reflected within 2s"

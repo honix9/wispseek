@@ -17,20 +17,20 @@
 
 .EXAMPLE
     # Dry-run preflight (validate manifest + verify live URL & SHA-256 + print PR template)
-    .\scripts\submit-winget-pr.ps1 -Version 0.4.0 -DryRun
+    .\scripts\submit-winget-pr.ps1 -Version 0.4.1 -DryRun
 
 .EXAMPLE
     # One-click submit via official wingetcreate (recommended)
     $env:GITHUB_TOKEN = "ghp_..."
-    .\scripts\submit-winget-pr.ps1 -Version 0.4.0 -UseWingetCreate
+    .\scripts\submit-winget-pr.ps1 -Version 0.4.1 -UseWingetCreate
 
 .EXAMPLE
     # Fork-branch-push workflow (after clicking Fork on https://github.com/microsoft/winget-pkgs)
-    .\scripts\submit-winget-pr.ps1 -Version 0.4.0 -ForkOwner honix9
+    .\scripts\submit-winget-pr.ps1 -Version 0.4.1 -ForkOwner honix9
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "0.4.0",
+    [string]$Version = "0.4.1",
     [switch]$DryRun,
     [switch]$UseWingetCreate,
     [string]$ForkOwner = "",
