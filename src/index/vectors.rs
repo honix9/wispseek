@@ -721,20 +721,100 @@ pub fn clear_vector_cache() {
     }
 }
 
+fn quantize_q8_slice_to_bits_scalar(q: &[u8], out: &mut [u64]) {
+    if q.is_empty() {
+        return;
+    }
+    let sum: i32 = q.iter().map(|&b| i32::from(b as i8)).sum();
+    let mean = (sum as f32) / (q.len() as f32);
+    for (i, &b) in q.iter().enumerate() {
+        if (b as i8) as f32 > mean {
+            out[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+}
+
+/// Bit-exact AVX2 Binary Quantization packer for compact `Q8` INT8 vectors.
+///
+/// Uses `_mm256_cmpgt_epi8` + `_mm256_movemask_epi8` to pack 64 dimensions into one `u64`
+/// per loop iteration (~16 AVX2 instructions for a full 512-dim BGE vector), cutting cold
+/// 160k-vector BQ cache construction time while remaining 100% bit-exact with scalar.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_q8_slice_to_bits_avx2(q: &[u8], out: &mut [u64]) {
+    use std::arch::x86_64::*;
+
+    let n = q.len();
+    if n == 0 {
+        return;
+    }
+    let ptr = q.as_ptr();
+    let simd16 = n & !15;
+    let ones = _mm256_set1_epi16(1);
+    let mut sum_v = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i < simd16 {
+        let v16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(i) as *const __m128i));
+        sum_v = _mm256_add_epi32(sum_v, _mm256_madd_epi16(v16, ones));
+        i += 16;
+    }
+    let hi = _mm256_extracti128_si256::<1>(sum_v);
+    let lo = _mm256_castsi256_si128(sum_v);
+    let s128 = _mm_add_epi32(lo, hi);
+    let s64 = _mm_add_epi32(s128, _mm_shuffle_epi32::<0b01_00_11_10>(s128));
+    let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32::<0b00_00_00_01>(s64));
+    let mut sum = _mm_cvtsi128_si32(s32);
+    while i < n {
+        sum += i32::from(*ptr.add(i) as i8);
+        i += 1;
+    }
+
+    // For integer b in [-128, 127] and real mean: (b as f32) > mean  <==>  b > floor(mean).
+    let mean = (sum as f32) / (n as f32);
+    let thr_f = mean.floor();
+    if thr_f >= 127.0 {
+        return;
+    }
+    if thr_f < -128.0 {
+        for idx in 0..n {
+            out[idx >> 6] |= 1u64 << (idx & 63);
+        }
+        return;
+    }
+    let thr = thr_f as i8;
+    let v_thr = _mm256_set1_epi8(thr);
+
+    let simd64 = n & !63;
+    let mut pos = 0usize;
+    while pos < simd64 {
+        let v_lo = _mm256_loadu_si256(ptr.add(pos) as *const __m256i);
+        let v_hi = _mm256_loadu_si256(ptr.add(pos + 32) as *const __m256i);
+        let m_lo = _mm256_movemask_epi8(_mm256_cmpgt_epi8(v_lo, v_thr)) as u32;
+        let m_hi = _mm256_movemask_epi8(_mm256_cmpgt_epi8(v_hi, v_thr)) as u32;
+        out[pos >> 6] = u64::from(m_lo) | (u64::from(m_hi) << 32);
+        pos += 64;
+    }
+    while pos < n {
+        if (*ptr.add(pos) as i8) > thr {
+            out[pos >> 6] |= 1u64 << (pos & 63);
+        }
+        pos += 1;
+    }
+}
+
 fn quantize_f32_blob_to_bits(blob: &[u8], dim: usize, out: &mut [u64]) {
     out.fill(0);
     if blob.len() == dim + 6 && &blob[0..2] == COMPACT_VEC_Q8_MAGIC {
         let q = &blob[6..];
-        if q.is_empty() {
-            return;
-        }
-        let sum: i32 = q.iter().map(|&b| i32::from(b as i8)).sum();
-        let mean = (sum as f32) / (q.len() as f32);
-        for (i, &b) in q.iter().enumerate() {
-            if (b as i8) as f32 > mean {
-                out[i >> 6] |= 1u64 << (i & 63);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if q.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified above; out.len() >= dim.div_ceil(64).
+                unsafe { quantize_q8_slice_to_bits_avx2(q, out) };
+                return;
             }
         }
+        quantize_q8_slice_to_bits_scalar(q, out);
         return;
     }
     let (chunks, _) = blob.as_chunks::<4>();
@@ -796,5 +876,48 @@ fn append_vector_filter_clauses(
     if let Some(max_mt) = filter.max_mtime {
         clauses.push("f.mtime <= ?".to_string());
         params_vec.push(rusqlite::types::Value::Real(max_mt));
+    }
+}
+
+#[cfg(test)]
+mod bq_simd_tests {
+    use super::*;
+
+    #[test]
+    fn avx2_q8_bq_packing_is_bit_exact_with_scalar_across_edge_cases() {
+        let cases: Vec<Vec<u8>> = vec![
+            vec![0u8; 512],
+            vec![127u8; 512],
+            vec![(-128i8) as u8; 512],
+            (0..512i32)
+                .map(|i| (((i * 37) % 255) - 128) as i8 as u8)
+                .collect(),
+            (0..256i32)
+                .map(|i| (((i * 19) % 255) - 127) as i8 as u8)
+                .collect(),
+            (0..137i32)
+                .map(|i| (((i * 53) % 255) - 128) as i8 as u8)
+                .collect(),
+        ];
+
+        for q in cases {
+            let dim = q.len();
+            let words = dim.div_ceil(64);
+            let mut blob = Vec::with_capacity(6 + dim);
+            blob.extend_from_slice(COMPACT_VEC_Q8_MAGIC);
+            blob.extend_from_slice(&0.01f32.to_le_bytes());
+            blob.extend_from_slice(&q);
+
+            let mut out_scalar = vec![0u64; words];
+            quantize_q8_slice_to_bits_scalar(&q, &mut out_scalar);
+
+            let mut out_fast = vec![0u64; words];
+            quantize_f32_blob_to_bits(&blob, dim, &mut out_fast);
+
+            assert_eq!(
+                out_fast, out_scalar,
+                "AVX2 Q8 BQ packing mismatch for dim={dim}"
+            );
+        }
     }
 }

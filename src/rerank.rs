@@ -1221,11 +1221,15 @@ pub fn dot_product_f32_bytes(query_norm: &[f32], blob: &[u8]) -> f32 {
         if scale == 0.0 {
             return 0.0;
         }
-        let mut acc = 0.0f64;
-        for (&q, &b) in query_norm.iter().zip(&blob[6..]) {
-            acc += f64::from(q) * f64::from(b as i8);
+        let q_bytes = &blob[6..];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if query_norm.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified above; query_norm.len() == q_bytes.len().
+                return unsafe { dot_product_q8_avx2(query_norm, q_bytes) } * scale;
+            }
         }
-        return (acc * f64::from(scale)) as f32;
+        return dot_product_q8_scalar(query_norm, q_bytes) * scale;
     }
     if blob.len() != query_norm.len() * 4 {
         return 0.0;
@@ -1237,6 +1241,60 @@ pub fn dot_product_f32_bytes(query_norm: &[f32], blob: &[u8]) -> f32 {
         acc += f64::from(q) * f64::from(val);
     }
     acc as f32
+}
+
+#[inline]
+fn dot_product_q8_scalar(query_norm: &[f32], q_bytes: &[u8]) -> f32 {
+    let mut acc = 0.0f64;
+    for (&q, &b) in query_norm.iter().zip(q_bytes.iter()) {
+        acc += f64::from(q) * f64::from(b as i8);
+    }
+    acc as f32
+}
+
+/// 16-wide dual-accumulator AVX2 `f32 × i8` dot product for compact `Q8` vector scoring.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_product_q8_avx2(query_norm: &[f32], q_bytes: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let n = query_norm.len();
+    let simd_n = n & !15;
+    let q_ptr = query_norm.as_ptr();
+    let b_ptr = q_bytes.as_ptr();
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i < simd_n {
+        let q0 = _mm256_loadu_ps(q_ptr.add(i));
+        let b0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            b_ptr.add(i) as *const __m128i
+        )));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(q0, b0));
+
+        let q1 = _mm256_loadu_ps(q_ptr.add(i + 8));
+        let b1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            b_ptr.add(i + 8) as *const __m128i
+        )));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(q1, b1));
+        i += 16;
+    }
+
+    let sum256 = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps::<1>(sum256);
+    let lo = _mm256_castps256_ps128(sum256);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    let mut total = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+
+    while i < n {
+        total += *q_ptr.add(i) * f32::from(*b_ptr.add(i) as i8);
+        i += 1;
+    }
+    total
 }
 
 /// Embeds one or more text strings via a strictly loopback-only local embedding server
@@ -1529,6 +1587,22 @@ mod tests {
             (sim_f32 - sim_q8).abs() < 0.005,
             "Q8 cosine drift too large: f32={sim_f32} q8={sim_q8}"
         );
+
+        // Verify AVX2 and scalar Q8 dot products agree within f32 precision across odd tail dims
+        for dim in [16usize, 37, 256, 512, 533] {
+            let mut q: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.21).cos()).collect();
+            let mut d: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.17 - 0.5).sin()).collect();
+            l2_normalize(&mut q);
+            l2_normalize(&mut d);
+            let q8 = encode_compact_i8_vec(&d);
+            let scale = f32::from_le_bytes([q8[2], q8[3], q8[4], q8[5]]);
+            let scalar = dot_product_q8_scalar(&q, &q8[6..]) * scale;
+            let fast = dot_product_f32_bytes(&q, &q8);
+            assert!(
+                (scalar - fast).abs() < 1e-5,
+                "AVX2 Q8 dot drift at dim={dim}: scalar={scalar} fast={fast}"
+            );
+        }
     }
 
     #[test]
