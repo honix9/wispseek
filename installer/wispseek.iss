@@ -17,6 +17,7 @@ AppPublisher={#AppPublisher}
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+DisableReadyPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
 OutputBaseFilename=WispSeek-Setup-{#AppVersion}-x64-Lite
@@ -65,7 +66,6 @@ Filename: "taskkill.exe"; Parameters: "/F /IM wispseek-gui.exe"; Flags: runhidde
 Filename: "taskkill.exe"; Parameters: "/F /IM wispseek.exe"; Flags: runhidden; RunOnceId: "KillWispSeekCli"
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{localappdata}\WispSeek"
 Type: filesandordirs; Name: "{app}"
 
 [Run]
@@ -86,4 +86,28 @@ begin
   Exec('taskkill.exe', '/F /IM wispseek.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(250);
   Result := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+  ShouldPurge: Boolean;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    DataDir := ExpandConstant('{localappdata}\WispSeek');
+    if DirExists(DataDir) then
+    begin
+      ShouldPurge := (ExpandConstant('{param:PURGEDATA|0}') = '1');
+      if (not ShouldPurge) and (not UninstallSilent) then
+      begin
+        ShouldPurge := MsgBox(
+          'Also remove WispSeek local index database and settings in ' + DataDir + '?' + #13#10 +
+          '(Keep them if you plan to reinstall or upgrade WispSeek.)',
+          mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+      end;
+      if ShouldPurge then
+        DelTree(DataDir, True, True, True);
+    end;
+  end;
 end;

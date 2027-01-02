@@ -1,4 +1,4 @@
-# End-to-End Clean Install -> Auto DB Creation -> Initial Index -> Clean Uninstall Verification
+﻿# End-to-End Clean Install -> Auto DB Creation -> Initial Index -> Clean Uninstall Verification
 param(
     [string]$SetupExe = ""
 )
@@ -47,8 +47,8 @@ try {
         throw "Expected hit welcome.txt not found in output: $searchOut"
     }
 
-    Write-Output "4) Clean silent uninstall"
-    $u = Start-Process -FilePath $uninsExe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+    Write-Output "4) Clean silent uninstall (explicit /PURGEDATA=1)"
+    $u = Start-Process -FilePath $uninsExe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PURGEDATA=1" -Wait -PassThru
     if ($u.ExitCode -ne 0) { throw "Uninstaller failed with code $($u.ExitCode)" }
     Start-Sleep -Milliseconds 1200
 

@@ -5602,6 +5602,20 @@ mod win_gui {
                             "只扫描你选定的白名单目录，纯本地运行，文档变更自动增量同步。".to_string(),
                         )
                     }
+                } else if st.scanning && st.docs_count == 0 {
+                    if st.lang.is_en() {
+                        (
+                            "Building your initial local index...".to_string(),
+                            "You can start typing keywords right now — results appear as files finish indexing."
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "正在首次建立本地索引，马上即可检索...".to_string(),
+                            "无需干等，可随时输入关键词检索，首批文档入库后立即呈现结果。"
+                                .to_string(),
+                        )
+                    }
                 } else if st.lang.is_en() {
                     let name_only_cnt = st.docs_count.saturating_sub(st.indexed_count);
                     let headline = if name_only_cnt > 0 {

@@ -153,16 +153,73 @@ pub fn list_local_drives() -> Vec<LocalDrive> {
 }
 
 /// Returns the recommended 10-second onboarding folders (`Desktop`, `Documents`, `Downloads`)
-/// that currently exist on disk under the user's profile (handling Windows 11 OneDrive
-/// redirected Desktop/Documents folders transparently).
+/// that currently exist on disk under the user's profile.
+///
+/// On Windows, resolves real Shell Known Folders via `SHGetKnownFolderPath` first so users who
+/// relocated Desktop / Documents / Downloads to `D:\` or `OneDrive - <Org>` are discovered
+/// accurately, then merges any fallback profile directories without duplicates.
 pub fn quick_start_user_folders() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.is_dir() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(p);
+            }
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        for p in windows_known_quick_start_folders() {
+            push_unique(p);
+        }
+    }
+
     let profile = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
-    let Some(base) = profile else {
-        return Vec::new();
+    if let Some(base) = profile {
+        for p in quick_start_folders_from_profile(&base) {
+            push_unique(p);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_known_quick_start_folders() -> Vec<PathBuf> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, SHGetKnownFolderPath,
     };
-    quick_start_folders_from_profile(&base)
+
+    let mut out = Vec::new();
+    for folder_id in [&FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads] {
+        let mut raw_ptr: *mut u16 = null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, null_mut(), &mut raw_ptr) };
+        if hr == 0 && !raw_ptr.is_null() {
+            let mut len = 0usize;
+            unsafe {
+                while *raw_ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(raw_ptr, len);
+                let s = String::from_utf16_lossy(slice);
+                CoTaskMemFree(raw_ptr as *const _);
+                if !s.is_empty() {
+                    let p = PathBuf::from(s);
+                    if p.is_dir() {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Testable helper that resolves `Desktop`, `Documents`, and `Downloads` from `profile_root`.
@@ -328,6 +385,21 @@ mod tests {
         assert!(folders.contains(&tmp.join("OneDrive").join("Documents")));
         assert!(folders.contains(&tmp.join("Downloads")));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quick_start_known_folders_deduplicates_and_returns_existing_dirs() {
+        let folders = quick_start_user_folders();
+        let mut lower = std::collections::HashSet::new();
+        for f in &folders {
+            assert!(f.is_dir(), "expected existing directory: {}", f.display());
+            assert!(
+                lower.insert(f.to_string_lossy().to_ascii_lowercase()),
+                "duplicate quick-start folder: {}",
+                f.display()
+            );
+        }
     }
 
     #[cfg(windows)]
