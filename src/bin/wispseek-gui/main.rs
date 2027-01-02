@@ -12185,10 +12185,17 @@ mod win_gui {
                 .and_then(|g| g.vector_stats(None).ok())
                 .unwrap_or((0, 0))
         });
-        let s4_title = if en {
+        let has_bge = wispseek::bge_int8::is_bge_model_available();
+        let s4_title = if has_bge {
+            if en {
+                format!("Enable offline neural semantic search (bge-small-zh INT8 · {vec_done}/{vec_total})")
+            } else {
+                format!("启用离线中文向量语义检索（内置 bge-small-zh INT8 · 已建 {vec_done}/{vec_total} 份）")
+            }
+        } else if en {
             format!("Enable lightweight concept semantics (64 built-in office clusters · {vec_done}/{vec_total})")
         } else {
-            format!("启用轻量概念语义（内置 64 组办公概念簇，不含开放域同义 · 已建 {vec_done}/{vec_total} 份）")
+            format!("启用轻量概念语义（Lite 版 64 组办公概念簇 · 已建 {vec_done}/{vec_total} 份）")
         };
         let chk_semantic = mk_chk(&s4_title, ID_SET_CHK_SEMANTIC, 20, y_s4 - 2, 576);
         let rc_sem_ep = RECT {
@@ -12212,7 +12219,13 @@ mod win_gui {
             null(),
         );
         SendMessageW(edit_sem_endpoint, WM_SETFONT, font_small as usize, 1);
-        let ep_cue = to_wide(if en {
+        let ep_cue = to_wide(if has_bge {
+            if en {
+                "Blank=built-in bge-small-zh INT8; custom: http://127.0.0.1:11434"
+            } else {
+                "留空=内置 bge-small-zh INT8；自定义填 http://127.0.0.1:11434"
+            }
+        } else if en {
             "Blank=concept clusters; full vectors: http://127.0.0.1:11434"
         } else {
             "留空=轻量概念语义；完整向量填 http://127.0.0.1:11434"
@@ -12507,7 +12520,7 @@ mod win_gui {
                 Some(s) => (s.endpoint, s.model),
                 None => (
                     String::new(),
-                    wispseek::rerank::BUILTIN_ZH_MODEL.to_string(),
+                    wispseek::rerank::default_builtin_model().to_string(),
                 ),
             };
             Some(SettingsSnapshot {
@@ -13221,7 +13234,7 @@ mod win_gui {
                                 };
                                 let eff_mdl = if use_builtin {
                                     if raw_mdl.is_empty() || raw_mdl == "bge-m3" {
-                                        wispseek::rerank::BUILTIN_ZH_MODEL.to_string()
+                                        wispseek::rerank::default_builtin_model().to_string()
                                     } else {
                                         raw_mdl
                                     }
@@ -13848,6 +13861,7 @@ mod win_gui {
     /// Releases idle caches, bitmap thumbnails, SQLite page cache, and OS working set when hiding to tray.
     unsafe fn trim_idle_memory() {
         clear_thumbnail();
+        wispseek::bge_int8::unload_cached_bge_model();
         STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.preview_cache.clear();

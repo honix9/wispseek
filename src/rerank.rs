@@ -47,12 +47,40 @@ pub struct SemanticConfig {
 }
 
 impl SemanticConfig {
-    /// Returns the out-of-the-box offline built-in Chinese semantic model configuration.
+    /// Returns the lightweight 64-cluster built-in Chinese office semantic model configuration.
     pub fn builtin() -> Self {
         Self {
             endpoint: BUILTIN_ENDPOINT.to_string(),
             model: BUILTIN_ZH_MODEL.to_string(),
         }
+    }
+
+    /// Returns the Full Edition offline neural INT8 BGE model configuration.
+    pub fn builtin_bge() -> Self {
+        Self {
+            endpoint: BUILTIN_ENDPOINT.to_string(),
+            model: crate::bge_int8::BUILTIN_BGE_MODEL.to_string(),
+        }
+    }
+
+    /// Returns the best available offline built-in semantic model for the current installation:
+    /// `builtin:bge-small-zh-v1.5-int8` when the Full Edition model file is installed, or
+    /// `builtin:zh-office-v1` (lightweight 64-cluster concept semantics) on Lite Edition.
+    pub fn builtin_auto() -> Self {
+        if crate::bge_int8::is_bge_model_available() {
+            Self::builtin_bge()
+        } else {
+            Self::builtin()
+        }
+    }
+}
+
+/// Returns the default built-in model identifier for the current installation.
+pub fn default_builtin_model() -> &'static str {
+    if crate::bge_int8::is_bge_model_available() {
+        crate::bge_int8::BUILTIN_BGE_MODEL
+    } else {
+        BUILTIN_ZH_MODEL
     }
 }
 
@@ -898,19 +926,33 @@ pub fn verify_model_package(
 
     let mut reader =
         BufReader::new(File::open(path).map_err(|e| format!("open model failed: {e}"))?);
-    let mut hdr = [0u8; 12];
+    let mut prefix = [0u8; 6];
     reader
-        .read_exact(&mut hdr)
+        .read_exact(&mut prefix)
         .map_err(|e| format!("truncated WSEM header: {e}"))?;
-    if &hdr[0..4] != WSEM_MAGIC {
+    if &prefix[0..4] != WSEM_MAGIC {
         return Err("invalid WSEM model package magic".to_string());
     }
-    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let dim = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
-    let entry_count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-    if ver != 1 || dim == 0 || dim > 1024 {
-        return Err(format!("unsupported WSEM version={ver} dim={dim}"));
-    }
+    let ver = u16::from_le_bytes([prefix[4], prefix[5]]);
+    let (dim, entry_count) = match ver {
+        1 => {
+            let mut rest = [0u8; 6];
+            reader
+                .read_exact(&mut rest)
+                .map_err(|e| format!("truncated WSEM v1 header: {e}"))?;
+            let dim = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+            let entry_count = u32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
+            if dim == 0 || dim > 1024 {
+                return Err(format!("unsupported WSEM v1 dim={dim}"));
+            }
+            (dim, entry_count)
+        }
+        2 => {
+            let h2 = crate::bge_int8::read_wsem_v2_header_after_version(&mut reader)?;
+            (h2.hidden_size, h2.vocab_size)
+        }
+        _ => return Err(format!("unsupported WSEM version={ver}")),
+    };
     drop(reader);
 
     let sha256 = crate::updater::sha256_file(path)?;
@@ -1159,6 +1201,10 @@ pub fn embed_texts_with_timeout(
         return Ok(Vec::new());
     }
     if is_builtin_endpoint(&cfg.endpoint) {
+        if cfg.model == crate::bge_int8::BUILTIN_BGE_MODEL {
+            let model = crate::bge_int8::get_or_load_bge_model()?;
+            return Ok(inputs.iter().map(|s| model.embed(s)).collect());
+        }
         return Ok(embed_texts_builtin(inputs));
     }
     let (host_header, addr, req_path) = parse_loopback_endpoint(&cfg.endpoint)?;
@@ -1211,12 +1257,32 @@ pub fn embed_texts(inputs: &[String], cfg: &SemanticConfig) -> Result<Vec<Vec<f3
     embed_texts_with_timeout(inputs, cfg, RERANK_TIMEOUT)
 }
 
+/// Embeds a single search query, applying BGE's official Chinese retrieval query prefix when
+/// using the bundled INT8 BGE neural model.
+pub fn embed_query(query: &str, cfg: &SemanticConfig) -> Result<Vec<f32>, String> {
+    if is_builtin_endpoint(&cfg.endpoint) && cfg.model == crate::bge_int8::BUILTIN_BGE_MODEL {
+        let model = crate::bge_int8::get_or_load_bge_model()?;
+        return Ok(model.embed_query(query));
+    }
+    let mut vecs = embed_texts(&[query.trim().to_string()], cfg)?;
+    Ok(vecs.pop().unwrap_or_default())
+}
+
 /// Probes a strictly loopback-only local embedding server (Ollama `/api/tags` or OpenAI
 /// `/v1/models`) and returns the list of discovered local model names.
 pub fn probe_local_endpoint(url: &str) -> Result<Vec<String>, String> {
     if url.trim().is_empty() || is_builtin_endpoint(url) {
+        if crate::bge_int8::is_bge_model_available() {
+            return Ok(vec![
+                format!(
+                    "{}（内置离线 INT8 中文向量模型，Full 版开箱即用）",
+                    crate::bge_int8::BUILTIN_BGE_MODEL
+                ),
+                format!("{BUILTIN_ZH_MODEL}（轻量概念语义，64 组办公同义词）"),
+            ]);
+        }
         return Ok(vec![format!(
-            "{BUILTIN_ZH_MODEL}（内置离线中文办公语义模型，无需外部服务）"
+            "{BUILTIN_ZH_MODEL}（Lite 版轻量概念语义，无需外部服务）"
         )]);
     }
     let (host_header, addr, _req_path) = parse_loopback_endpoint(url)?;
@@ -1279,22 +1345,32 @@ pub fn rerank_hits_rrf(
     }
 
     let rerank_n = hits.len().min(MAX_RERANK_CANDIDATES);
-    let mut inputs: Vec<String> = Vec::with_capacity(rerank_n + 1);
-    inputs.push(query.trim().to_string());
+    let mut doc_inputs: Vec<String> = Vec::with_capacity(rerank_n);
     for h in &hits[..rerank_n] {
         let fname = std::path::Path::new(&h.path)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&h.path);
         let snip: String = h.snippet.chars().take(300).collect();
-        inputs.push(format!("{fname}\n{snip}"));
+        doc_inputs.push(format!("{fname}\n{snip}"));
     }
 
-    let vectors = embed_texts(&inputs, cfg)?;
+    let (q_vec, doc_vecs) =
+        if is_builtin_endpoint(&cfg.endpoint) && cfg.model == crate::bge_int8::BUILTIN_BGE_MODEL {
+            let qv = embed_query(query, cfg)?;
+            let dvs = embed_texts(&doc_inputs, cfg)?;
+            (qv, dvs)
+        } else {
+            let mut inputs = Vec::with_capacity(rerank_n + 1);
+            inputs.push(query.trim().to_string());
+            inputs.extend(doc_inputs);
+            let mut all = embed_texts(&inputs, cfg)?;
+            let qv = all.remove(0);
+            (qv, all)
+        };
 
-    let q_vec = &vectors[0];
     let mut sem_scores: Vec<(usize, f32)> = (0..rerank_n)
-        .map(|idx| (idx, cosine_similarity(q_vec, &vectors[idx + 1])))
+        .map(|idx| (idx, cosine_similarity(&q_vec, &doc_vecs[idx])))
         .collect();
     sem_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 

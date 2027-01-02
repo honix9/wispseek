@@ -578,7 +578,7 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
                     true,
                     "MODEL_VERIFY_FAILED",
                     err,
-                    "确认模型包为合法 WSEM v1 格式、体积 <100 MB 且 SHA-256 与预期一致。",
+                    "确认模型包为合法 WSEM v1/v2 格式、体积 <100 MB 且 SHA-256 与预期一致。",
                 );
                 2
             }
@@ -601,7 +601,7 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
     if use_builtin {
         let mdl = model_opt
             .as_deref()
-            .unwrap_or(crate::rerank::BUILTIN_ZH_MODEL);
+            .unwrap_or(crate::rerank::default_builtin_model());
         let _ = store.set_semantic_config(crate::rerank::BUILTIN_ENDPOINT, mdl);
     } else if let Some(ref ep) = endpoint_opt {
         let mdl = model_opt.as_deref().unwrap_or("bge-m3");
@@ -613,9 +613,9 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
     let cfg = match store.semantic_config() {
         Some(c) => c,
         None => {
-            // Out-of-the-box default: use built-in lightweight offline Chinese semantic model.
+            // Out-of-the-box default: Full edition uses bundled INT8 BGE, Lite uses concept clusters.
             let _ = store.set_semantic_enabled(true);
-            crate::rerank::SemanticConfig::builtin()
+            crate::rerank::SemanticConfig::builtin_auto()
         }
     };
 

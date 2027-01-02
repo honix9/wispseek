@@ -29,4 +29,5 @@ WispSeek 主程序采用 **MIT OR Apache-2.0** 双许可。所有直接编译进
 ## 可选动态组件与外部插件边界（不静态链接）
 
 - **`pdfium.dll`（Apache-2.0，来自 `bblanchon/pdfium-binaries`）**：仅随 **WispSeek Full PDFium Edition** 分发，主程序在运行时通过 Win32 `LoadLibraryW` 动态加载（提取阶段隔离在 `--extract-worker` 子进程内，预览阶段按需懒加载渲染 PDF 首页缩略图），不静态链接进主程序；移除或使用 Lite 版时自动回退至纯 Rust `lopdf` + WinRT 扫描 OCR。
+- **`bge-small-zh-v1.5-int8.wsem`（MIT，转换自 `BAAI/bge-small-zh-v1.5`）**：仅随 **WispSeek Full Edition** 分发（或供 Lite 版按需下载至 `%LOCALAPPDATA%\WispSeek\models\`），由纯 Rust INT8 BERT 引擎按需懒加载并在最小化至托盘时自动卸载释放内存，无外部推理 DLL 依赖。
 - **外部 CLI 插件（如 `.rar` 用用户本机已安装的 `7z.exe` / `unrar.exe`，或非 Windows 平台的 `tesseract`）**：严格以**独立可执行子进程**方式调用（进程边界即许可边界），绝不静态链接进主程序。

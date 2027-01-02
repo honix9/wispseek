@@ -40,6 +40,7 @@ Source: "..\dist\wispseek.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\wispseek-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\PDFIUM-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\bge-small-zh-v1.5-int8.wsem"; DestDir: "{app}\models"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README_ZH.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion

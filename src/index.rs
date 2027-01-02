@@ -19,7 +19,7 @@ use crate::media::ImageMetadata;
 use crate::power::{query_power_state, HEAVY_FILE_THRESHOLD_BYTES};
 use crate::query::{compile_query, extract_inline_modifiers, QueryError};
 use crate::rerank::{
-    dot_product_f32_bytes, embed_texts, embed_texts_with_timeout, encode_f32_le, l2_normalize,
+    dot_product_f32_bytes, embed_query, embed_texts_with_timeout, encode_f32_le, l2_normalize,
     parse_loopback_endpoint, rerank_hits_rrf, SemanticConfig,
 };
 use crate::scanner::{scan_roots_with_control, ScanConfig, ScannedFile};
@@ -1349,7 +1349,7 @@ impl Store {
                 .ok()
                 .flatten()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| crate::rerank::BUILTIN_ZH_MODEL.to_string());
+                .unwrap_or_else(|| crate::rerank::default_builtin_model().to_string());
             return Some(SemanticConfig {
                 endpoint: crate::rerank::BUILTIN_ENDPOINT.to_string(),
                 model,
@@ -1567,10 +1567,10 @@ impl Store {
         filter: &SearchFilter,
         top_k: usize,
     ) -> Result<Vec<(i64, String, f32)>, String> {
-        let mut q_vecs = embed_texts(&[query.trim().to_string()], cfg)?;
-        let Some(mut q_vec) = q_vecs.pop() else {
+        let mut q_vec = embed_query(query, cfg)?;
+        if q_vec.is_empty() {
             return Ok(Vec::new());
-        };
+        }
         l2_normalize(&mut q_vec);
 
         let mut clauses: Vec<String> = vec![
