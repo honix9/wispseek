@@ -52,6 +52,8 @@ jobs:
     name: Build (x86_64-pc-windows-msvc)
     needs: verify
     runs-on: windows-latest
+    outputs:
+      windows_artifact_id: ${{ steps.upload_win.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -124,6 +126,7 @@ jobs:
           Get-ChildItem release-out | Format-Table Name, Length -AutoSize
 
       - name: Upload Windows release assets
+        id: upload_win
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-assets-x86_64-pc-windows-msvc
@@ -219,6 +222,30 @@ jobs:
         with:
           name: release-assets-x86_64-pc-windows-msvc
           path: release-assets
+
+      - name: Check SignPath Foundation configuration
+        id: sp_cfg
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          $ready = (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) -and
+                   (-not [string]::IsNullOrWhiteSpace('${{ vars.SIGNPATH_ORGANIZATION_ID }}')) -and
+                   (-not [string]::IsNullOrWhiteSpace('${{ vars.SIGNPATH_PROJECT_SLUG }}')) -and
+                   (-not [string]::IsNullOrWhiteSpace('${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}'))
+          "enabled=$($ready.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Authenticode sign Windows assets via SignPath Foundation (optional, auto-enabled once secrets/vars configured)
+        if: steps.sp_cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ needs.build-windows.outputs.windows_artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: release-assets
 
       - name: Download Linux release assets (optional)
         continue-on-error: true
