@@ -4,6 +4,7 @@ pub mod api;
 pub mod bge_int8;
 pub mod cjk_seg;
 pub mod cli;
+pub mod dedup;
 pub mod diff;
 pub mod disks;
 pub mod errkind;

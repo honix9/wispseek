@@ -8,6 +8,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod dedup_ui;
+#[cfg(windows)]
 mod diff_ui;
 #[cfg(windows)]
 mod drag;
@@ -374,6 +376,7 @@ mod win_gui {
     const ID_BTN_DOC_DIFF: usize = 148;
     const ID_BTN_DOC_DIFF_TOOL: usize = 149;
     const ID_BTN_SEARCH: usize = 150;
+    const ID_BTN_DEDUP_MANAGER: usize = 151;
 
     // Popup menu command IDs
     const ID_DATE_MENU_BASE: usize = 160;
@@ -10543,6 +10546,17 @@ mod win_gui {
             })
             .as_ptr(),
         );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_BTN_DEDUP_MANAGER,
+            to_wide(if en {
+                "Duplicate Files Manager (Recycle Bin)..."
+            } else {
+                "重复文件治理（移至回收站）..."
+            })
+            .as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(
             menu,
@@ -15583,6 +15597,16 @@ mod win_gui {
                         apply_language(hwnd, next_lang, true);
                     }
                     ID_BTN_ISSUES => show_issue_files_report(),
+                    ID_BTN_DEDUP_MANAGER => {
+                        let open_args = STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .map(|st| (PathBuf::from(&st.db_path_str), st.lang.is_en(), st.dpi))
+                        });
+                        if let Some((db_p, en, d)) = open_args {
+                            crate::dedup_ui::open_dedup_manager(hwnd, db_p, en, d.max(96) as u32);
+                        }
+                    }
                     ID_BTN_CHECK_UPDATE | ID_TRAY_CHECK_UPDATE => {
                         ShowWindow(hwnd, SW_RESTORE);
                         trigger_update_check(true);

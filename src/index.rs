@@ -4359,6 +4359,102 @@ impl Store {
         out
     }
 
+    /// Lists `(size, Vec<(file_id, path, mtime)>)` buckets of indexed non-archive files sharing
+    /// identical byte sizes (`>= min_size_bytes`), ordered by highest potential reclaimable space.
+    #[allow(clippy::type_complexity)]
+    pub fn list_same_size_file_buckets(
+        &self,
+        min_size_bytes: u64,
+        max_buckets: usize,
+    ) -> Result<Vec<(u64, Vec<(i64, String, f64)>)>, AppError> {
+        let mut size_stmt = self
+            .conn
+            .prepare(
+                "SELECT size FROM files \
+                 WHERE status IN (0, 1) AND size >= ?1 AND INSTR(path, '!/') = 0 \
+                 GROUP BY size HAVING COUNT(*) >= 2 \
+                 ORDER BY size * (COUNT(*) - 1) DESC LIMIT ?2",
+            )
+            .map_err(|err| {
+                AppError::with_source(ErrorKind::Internal, "prepare duplicate size buckets", err)
+            })?;
+        let sizes: Vec<i64> = size_stmt
+            .query_map(
+                params![min_size_bytes as i64, max_buckets.clamp(1, 2000) as i64],
+                |r| r.get(0),
+            )
+            .map_err(|err| {
+                AppError::with_source(ErrorKind::Internal, "query duplicate size buckets", err)
+            })?
+            .flatten()
+            .collect();
+
+        let mut member_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, path, mtime FROM files \
+                 WHERE status IN (0, 1) AND size = ?1 AND INSTR(path, '!/') = 0 \
+                 LIMIT 200",
+            )
+            .map_err(|err| {
+                AppError::with_source(ErrorKind::Internal, "prepare duplicate bucket members", err)
+            })?;
+        let mut out = Vec::with_capacity(sizes.len());
+        for sz in sizes {
+            let rows: Vec<(i64, String, f64)> = member_stmt
+                .query_map([sz], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|err| {
+                    AppError::with_source(
+                        ErrorKind::Internal,
+                        "query duplicate bucket members",
+                        err,
+                    )
+                })?
+                .flatten()
+                .collect();
+            if rows.len() >= 2 {
+                out.push((sz.max(0) as u64, rows));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes indexed records (`files`, `docs`, `media_meta`, `doc_vectors`) for files that were
+    /// moved to the Recycle Bin or deleted externally.
+    pub fn remove_indexed_paths(&mut self, paths: &[PathBuf]) -> Result<usize, AppError> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(|err| {
+            AppError::with_source(ErrorKind::Internal, "begin remove_indexed_paths tx", err)
+        })?;
+        let mut removed = 0usize;
+        for p in paths {
+            let p_str = p.to_string_lossy();
+            let id_opt: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM files WHERE path = ?1",
+                    [p_str.as_ref()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    AppError::with_source(ErrorKind::Internal, "lookup file id to remove", err)
+                })?;
+            if let Some(id) = id_opt {
+                let _ = tx.execute("DELETE FROM docs WHERE rowid = ?1", [id]);
+                let _ = tx.execute("DELETE FROM media_meta WHERE file_id = ?1", [id]);
+                let _ = tx.execute("DELETE FROM doc_vectors WHERE file_id = ?1", [id]);
+                let _ = tx.execute("DELETE FROM files WHERE id = ?1", [id]);
+                removed += 1;
+            }
+        }
+        tx.commit().map_err(|err| {
+            AppError::with_source(ErrorKind::Internal, "commit remove_indexed_paths tx", err)
+        })?;
+        Ok(removed)
+    }
+
     /// Hydrates a single context snippet on demand and truncates it cleanly to `max_chars`.
     pub fn snippet_for_path(
         &self,
