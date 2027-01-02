@@ -2,19 +2,25 @@
 //! using the Windows SDK `rc.exe` with zero third-party build dependencies.
 
 use std::env;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=data/cjk_lexicon.txt");
     println!("cargo:rerun-if-changed=assets/wispseek.rc");
     println!("cargo:rerun-if-changed=assets/wispseek.ico");
     println!("cargo:rerun-if-changed=assets/wispseek.manifest");
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
+    generate_cjk_lexicon(&manifest_dir, &out_dir);
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let rc_file = manifest_dir.join("assets").join("wispseek.rc");
     if !rc_file.is_file() {
         return;
@@ -24,7 +30,6 @@ fn main() {
         return;
     };
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
     let res_file = out_dir.join("wispseek.res");
 
     let status = Command::new(&rc_exe)
@@ -39,6 +44,32 @@ fn main() {
             println!("cargo:rustc-link-arg-bins={}", res_file.display());
         }
     }
+}
+
+/// Generates a compile-time sorted, deduplicated `.rodata` slice (`OUT_DIR/cjk_lexicon.rs`)
+/// from `data/cjk_lexicon.txt` so `cjk_seg` requires zero heap allocation even on first query.
+fn generate_cjk_lexicon(manifest_dir: &Path, out_dir: &Path) {
+    let lex_path = manifest_dir.join("data").join("cjk_lexicon.txt");
+    let raw = fs::read_to_string(&lex_path).unwrap_or_else(|e| {
+        panic!("failed to read {}: {e}", lex_path.display());
+    });
+    let mut words: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+
+    let dest = out_dir.join("cjk_lexicon.rs");
+    let mut f = fs::File::create(&dest).unwrap_or_else(|e| {
+        panic!("failed to create {}: {e}", dest.display());
+    });
+    writeln!(f, "const CJK_LEXICON: &[&str] = &[").expect("write header");
+    for w in words {
+        writeln!(f, "    {w:?},").expect("write word");
+    }
+    writeln!(f, "];").expect("write footer");
 }
 
 fn find_rc_exe() -> Option<PathBuf> {
