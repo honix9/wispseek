@@ -484,6 +484,7 @@ impl Store {
         const RRF_K: f64 = 60.0;
         let mut rrf_scores: HashMap<i64, f64> = HashMap::new();
         let mut by_id: HashMap<i64, SearchHit> = HashMap::new();
+        let mut vec_paths: HashMap<i64, String> = HashMap::new();
         for (rank, h) in bm25_hits.into_iter().enumerate() {
             *rrf_scores.entry(h.id).or_insert(0.0) += 1.0 / (RRF_K + (rank + 1) as f64);
             by_id.insert(h.id, h);
@@ -491,46 +492,56 @@ impl Store {
         let mut newly_recalled = 0usize;
         for (rank, (vid, vpath, _sim)) in vec_hits.into_iter().enumerate() {
             *rrf_scores.entry(vid).or_insert(0.0) += 1.0 / (RRF_K + (rank + 1) as f64);
-            if let std::collections::hash_map::Entry::Vacant(e) = by_id.entry(vid) {
+            if !by_id.contains_key(&vid) && !vec_paths.contains_key(&vid) {
+                vec_paths.insert(vid, vpath);
+                newly_recalled += 1;
+            }
+        }
+
+        // Rank and truncate to `limit` BEFORE hydrating snippets from disk so dropped
+        // candidates (ranks limit+1..30) never trigger unnecessary file I/O or subprocesses.
+        let mut ranked_ids: Vec<(i64, f64)> =
+            rrf_scores.into_iter().map(|(id, sc)| (id, -sc)).collect();
+        ranked_ids.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        ranked_ids.truncate(limit.clamp(1, 200));
+
+        let mut fused: Vec<SearchHit> = Vec::with_capacity(ranked_ids.len());
+        for (id, score) in ranked_ids {
+            if let Some(mut h) = by_id.remove(&id) {
+                h.score = score;
+                fused.push(h);
+            } else if let Some(vpath) = vec_paths.remove(&id) {
                 let (size, mtime) = self
                     .conn
-                    .query_row(
-                        "SELECT size, mtime FROM files WHERE id = ?1",
-                        [vid],
-                        |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, row.get::<_, f64>(1)?)),
-                    )
+                    .query_row("SELECT size, mtime FROM files WHERE id = ?1", [id], |row| {
+                        Ok((row.get::<_, i64>(0)?.max(0) as u64, row.get::<_, f64>(1)?))
+                    })
                     .unwrap_or((0, 0.0));
-                let excerpt = read_excerpt_for_embedding(
-                    Path::new(&vpath),
-                    self.worker_exe.as_deref(),
-                    self.subproc_timeout,
-                );
-                let (clean_ex, _) = crate::secrets::redact_secrets(&excerpt);
-                let snippet: String = clean_ex.trim().chars().take(180).collect();
-                let media = self.get_media_meta(vid).ok().flatten();
-                e.insert(SearchHit {
-                    id: vid,
+                let snippet = if filter.skip_heavy_snippets {
+                    String::new()
+                } else {
+                    let excerpt = read_excerpt_for_embedding(
+                        Path::new(&vpath),
+                        self.worker_exe.as_deref(),
+                        self.subproc_timeout,
+                    );
+                    let (clean_ex, _) = crate::secrets::redact_secrets(&excerpt);
+                    clean_ex.trim().chars().take(180).collect()
+                };
+                let media = self.get_media_meta(id).ok().flatten();
+                fused.push(SearchHit {
+                    id,
                     path: vpath,
                     size,
                     mtime,
-                    score: 0.0,
+                    score,
                     snippet,
                     width: media.as_ref().map(|m| m.width),
                     height: media.as_ref().map(|m| m.height),
                     taken_at: media.and_then(|m| m.taken_at),
                 });
-                newly_recalled += 1;
             }
         }
-        let mut fused: Vec<SearchHit> = by_id
-            .into_iter()
-            .map(|(id, mut h)| {
-                h.score = -rrf_scores.get(&id).copied().unwrap_or(0.0);
-                h
-            })
-            .collect();
-        fused.sort_by(|a, b| a.score.total_cmp(&b.score));
-        fused.truncate(limit.clamp(1, 200));
         Ok(Some((fused, newly_recalled)))
     }
 
