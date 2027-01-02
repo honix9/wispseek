@@ -1026,21 +1026,30 @@ pub fn is_drive_root(path: &Path) -> bool {
 }
 
 /// Applies a deduplicated batch of changed/deleted filesystem paths to `store`.
+///
+/// Processes existing files & directory subtrees **before** vanished paths so moved or renamed
+/// files/folders can relocate their existing `file_id`, `docs`, and `doc_vectors` in place
+/// with zero re-extraction instead of being deleted and re-parsed.
 pub fn apply_changed_paths(store: &mut Store, paths: &[PathBuf]) -> Result<ScanStats, AppError> {
     let mut total = ScanStats::default();
+    let mut existing_files: Vec<PathBuf> = Vec::new();
     let mut dir_subtrees: Vec<PathBuf> = Vec::new();
+    let mut vanished_paths: Vec<PathBuf> = Vec::new();
 
     for path in paths {
         if is_transient_temp_path(path) || is_under_excluded_dir(path, store) {
             continue;
         }
-        // Directory renames/copies/creations: scan ONLY the affected subtree (bounded at 4,000
-        // files) so even full-drive roots (`D:\`) index pasted/renamed folders within seconds
-        // without ever triggering a multi-minute full-drive rescan!
         if path.is_dir() {
             dir_subtrees.push(path.clone());
-            continue;
+        } else if path.exists() {
+            existing_files.push(path.clone());
+        } else {
+            vanished_paths.push(path.clone());
         }
+    }
+
+    for path in &existing_files {
         let s = store.upsert_or_remove_path(path)?;
         total.seen += s.seen;
         total.indexed += s.indexed;
@@ -1050,8 +1059,18 @@ pub fn apply_changed_paths(store: &mut Store, paths: &[PathBuf]) -> Result<ScanS
         total.errors += s.errors;
     }
 
-    for dir in dir_subtrees {
-        let s = store.scan_directory_subtree(&dir, 4_000)?;
+    for dir in &dir_subtrees {
+        let s = store.scan_directory_subtree(dir, 4_000)?;
+        total.seen += s.seen;
+        total.indexed += s.indexed;
+        total.updated += s.updated;
+        total.skipped += s.skipped;
+        total.removed += s.removed;
+        total.errors += s.errors;
+    }
+
+    for path in &vanished_paths {
+        let s = store.upsert_or_remove_path(path)?;
         total.seen += s.seen;
         total.indexed += s.indexed;
         total.updated += s.updated;
@@ -1065,32 +1084,53 @@ pub fn apply_changed_paths(store: &mut Store, paths: &[PathBuf]) -> Result<ScanS
 
 /// Applies changed paths one-by-one and returns any paths that failed transiently (e.g. due to
 /// Office/WPS exclusive sharing locks or SQLITE_BUSY) so `watch_loop` can retry them within 5s.
+/// Existing files/subtrees are applied before vanished paths so moves/renames relocate in place.
 fn apply_changed_paths_tracking_failures(store: &mut Store, paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut retry = Vec::new();
+    let mut existing_files: Vec<PathBuf> = Vec::new();
+    let mut dir_subtrees: Vec<PathBuf> = Vec::new();
+    let mut vanished_paths: Vec<PathBuf> = Vec::new();
+
     for path in paths {
         if is_transient_temp_path(path) || is_under_excluded_dir(path, store) {
             continue;
         }
         if path.is_dir() {
-            if store.scan_directory_subtree(path, 4_000).is_err() {
-                retry.push(path.clone());
-            }
-            continue;
+            dir_subtrees.push(path.clone());
+        } else if path.exists() {
+            existing_files.push(path.clone());
+        } else {
+            vanished_paths.push(path.clone());
         }
-        match store.upsert_or_remove_path(path) {
+    }
+
+    for path in existing_files {
+        match store.upsert_or_remove_path(&path) {
             Ok(stats) => {
                 // If the file still exists on disk but extraction reported an error (common when
                 // Word/Excel/WPS briefly holds an exclusive write lock right after rename/save),
                 // schedule a short delayed retry so the freshly saved document becomes searchable.
                 if stats.errors > 0 && path.is_file() {
-                    retry.push(path.clone());
+                    retry.push(path);
                 }
             }
             Err(_) => {
                 if path.exists() {
-                    retry.push(path.clone());
+                    retry.push(path);
                 }
             }
+        }
+    }
+
+    for dir in dir_subtrees {
+        if store.scan_directory_subtree(&dir, 4_000).is_err() {
+            retry.push(dir);
+        }
+    }
+
+    for path in vanished_paths {
+        if store.upsert_or_remove_path(&path).is_err() && path.exists() {
+            retry.push(path);
         }
     }
     retry

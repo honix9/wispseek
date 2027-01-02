@@ -2016,6 +2016,30 @@ impl Store {
             })
             .collect();
         let mut alive: HashSet<String> = HashSet::with_capacity(scan_out.files.len());
+        let mut discovered_paths: HashSet<String> = HashSet::with_capacity(scan_out.files.len());
+        for f in &scan_out.files {
+            discovered_paths.insert(f.path.to_string_lossy().into_owned());
+        }
+        // Index vanished OK rows by `(size, mtime_ms, inode)` so moved/renamed files & folders
+        // preserve `file_id`, `docs`, `media_meta`, and `doc_vectors` with zero re-extraction.
+        let mut vanished_by_sig: HashMap<(i64, i64, i64), Vec<(String, ExistingMeta)>> =
+            HashMap::new();
+        for (old_path, meta) in &existing {
+            if meta.status == STATUS_OK
+                && meta.size > 0
+                && !old_path.contains("!/")
+                && !discovered_paths.contains(old_path.as_str())
+            {
+                let sig = (meta.size, (meta.mtime * 1000.0).round() as i64, meta.inode);
+                vanished_by_sig
+                    .entry(sig)
+                    .or_default()
+                    .push((old_path.clone(), meta.clone()));
+            }
+        }
+        drop(discovered_paths);
+        let mut relocated_ids: HashSet<i64> = HashSet::new();
+
         let mut name_only_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
         let mut fast_text_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
         let mut fast_doc_lane: Vec<(ScannedFile, String, Option<i64>)> = Vec::new();
@@ -2086,14 +2110,65 @@ impl Store {
                 } else {
                     fast_doc_lane.push((file, path_str, Some(prev.id)));
                 }
-            } else if !needs_body {
-                name_only_lane.push((file, path_str, None));
-            } else if is_heavy {
-                slow_lane.push((file, path_str, None));
-            } else if is_pure_text {
-                fast_text_lane.push((file, path_str, None));
             } else {
-                fast_doc_lane.push((file, path_str, None));
+                // Zero-reextract move/folder-rename check: match vanished row by
+                // `(size, mtime_ms, inode)` + exact same filename (plus `fast_hash` when stored).
+                // Different-filename renames in full `scan()` fall through cleanly to insert+delete
+                // so `name_tokens` rebuilds and `ScanStats` matches golden expectations.
+                let mut relocated_zero_reextract = false;
+                if file.size > 0 && !matches!(routed, Some(ExtractorKind::Archive)) {
+                    let sig = (
+                        file.size as i64,
+                        (file.mtime * 1000.0).round() as i64,
+                        file.inode as i64,
+                    );
+                    if let Some(bucket) = vanished_by_sig.get_mut(&sig) {
+                        let new_fname = file.path.file_name();
+                        if let Some(idx) = bucket
+                            .iter()
+                            .position(|(old_p, _)| Path::new(old_p).file_name() == new_fname)
+                        {
+                            let hash_ok = match bucket[idx].1.fast_hash {
+                                Some(ref prev_h) => {
+                                    compute_fast_hash(&file.path).as_deref()
+                                        == Some(prev_h.as_str())
+                                }
+                                None => true,
+                            };
+                            if hash_ok {
+                                let (_old_p, old_meta) = bucket.remove(idx);
+                                if self
+                                    .conn
+                                    .execute(
+                                        "UPDATE files SET path = ?1, mtime = ?2, inode = ?3 WHERE id = ?4",
+                                        params![&path_str, file.mtime, file.inode as i64, old_meta.id],
+                                    )
+                                    .is_ok()
+                                {
+                                    let _ = self.conn.execute(
+                                        "UPDATE doc_vectors SET mtime = ?1 WHERE file_id = ?2",
+                                        params![file.mtime, old_meta.id],
+                                    );
+                                    relocated_ids.insert(old_meta.id);
+                                    stats.skipped += 1;
+                                    relocated_zero_reextract = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if relocated_zero_reextract {
+                    continue;
+                }
+                if !needs_body {
+                    name_only_lane.push((file, path_str, None));
+                } else if is_heavy {
+                    slow_lane.push((file, path_str, None));
+                } else if is_pure_text {
+                    fast_text_lane.push((file, path_str, None));
+                } else {
+                    fast_doc_lane.push((file, path_str, None));
+                }
             }
         }
 
@@ -2266,7 +2341,11 @@ impl Store {
         if !stats.cancelled {
             let missing_ids: Vec<i64> = existing
                 .iter()
-                .filter(|(path, _)| !alive.contains(path.as_str()) && !path.contains("!/"))
+                .filter(|(path, meta)| {
+                    !alive.contains(path.as_str())
+                        && !path.contains("!/")
+                        && !relocated_ids.contains(&meta.id)
+                })
                 .map(|(_, meta)| meta.id)
                 .collect();
 
@@ -2746,6 +2825,100 @@ impl Store {
             }
         }
 
+        // Zero-reextract move/rename tracking for incremental single-file upserts (live watcher):
+        // When `existing_row` is None, check if a vanished tracked row matches `(size, mtime, inode)`
+        // (plus `fast_hash` when stored). Same-filename moves update `files.path` in place with
+        // ZERO re-extraction and 100% preserved `docs`, `media_meta`, and `doc_vectors`;
+        // filename renames preserve `file_id` and `doc_vectors` while refreshing `name_tokens`.
+        let mut effective_existing_id = existing_id;
+        if existing_row.is_none()
+            && scanned.size > 0
+            && !matches!(route_extractor(&scanned.path), Some(ExtractorKind::Archive))
+        {
+            let candidates: Vec<(i64, String, Option<String>)> = self
+                .conn
+                .prepare(
+                    "SELECT id, path, fast_hash FROM files \
+                     WHERE status = ?1 AND size = ?2 AND inode = ?3 \
+                       AND ABS(mtime - ?4) < 0.001 AND path NOT LIKE '%!/%' \
+                     LIMIT 8",
+                )
+                .ok()
+                .and_then(|mut st| {
+                    st.query_map(
+                        params![
+                            STATUS_OK,
+                            scanned.size as i64,
+                            scanned.inode as i64,
+                            scanned.mtime
+                        ],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let new_fname = scanned.path.file_name();
+            let mut vanished: Vec<(i64, String, Option<String>)> = candidates
+                .into_iter()
+                .filter(|(_, old_p, _)| !Path::new(old_p).exists())
+                .collect();
+            // Prefer exact same filename (move / folder rename) first.
+            vanished.sort_by_key(|(_, old_p, _)| {
+                if Path::new(old_p).file_name() == new_fname {
+                    0u8
+                } else {
+                    1u8
+                }
+            });
+            for (old_id, old_p, old_hash) in vanished {
+                let hash_ok = match old_hash {
+                    Some(ref h) => compute_fast_hash(&scanned.path).as_deref() == Some(h.as_str()),
+                    None => true,
+                };
+                if !hash_ok {
+                    continue;
+                }
+                let same_name = Path::new(&old_p).file_name() == new_fname;
+                if self
+                    .conn
+                    .execute(
+                        "UPDATE files SET path = ?1, mtime = ?2, inode = ?3 WHERE id = ?4",
+                        params![&path_str, scanned.mtime, scanned.inode as i64, old_id],
+                    )
+                    .is_ok()
+                {
+                    let _ = self.conn.execute(
+                        "UPDATE doc_vectors SET mtime = ?1 WHERE file_id = ?2",
+                        params![scanned.mtime, old_id],
+                    );
+                    if same_name {
+                        stats.skipped = 1;
+                        let now_ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        if now_ts > 0 {
+                            let _ = self.conn.execute(
+                                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_scan_at', ?1)",
+                                [now_ts.to_string()],
+                            );
+                        }
+                        return Ok(stats);
+                    }
+                    effective_existing_id = Some(old_id);
+                    break;
+                }
+            }
+        }
+
         let opts = PrepareOptions {
             max_bytes: self.max_bytes,
             min_image_bytes: self.min_image_bytes,
@@ -2754,7 +2927,13 @@ impl Store {
             worker_exe: self.worker_exe.clone(),
             subproc_timeout: self.subproc_timeout,
         };
-        let prepared = vec![prepare_single(scanned, path_str, existing_id, &opts, None)];
+        let prepared = vec![prepare_single(
+            scanned,
+            path_str,
+            effective_existing_id,
+            &opts,
+            None,
+        )];
         self.commit_prepared_batch(&prepared, &mut stats)?;
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
