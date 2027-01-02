@@ -646,8 +646,8 @@ impl Store {
         conn.execute_batch(
             "PRAGMA query_only=ON;
              PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-4000;
-             PRAGMA mmap_size=33554432;
+             PRAGMA cache_size=-12000;
+             PRAGMA mmap_size=268435456;
              PRAGMA busy_timeout=30000;",
         )
         .map_err(|err| {
@@ -690,7 +690,7 @@ impl Store {
             "PRAGMA synchronous=NORMAL;
              PRAGMA temp_store=MEMORY;
              PRAGMA cache_size=-4000;
-             PRAGMA mmap_size=33554432;
+             PRAGMA mmap_size=268435456;
              PRAGMA busy_timeout=30000;",
         );
 
@@ -934,6 +934,15 @@ impl Store {
     /// Releases idle SQLite page-cache memory back to the OS (called when hiding GUI to tray).
     pub fn shrink_memory(&self) {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
+    /// Touches the FTS5 B-tree index directory (`docs_idx`) so the OS page cache is pre-warmed
+    /// for low-latency interactive queries on large databases (~1–5 ms).
+    pub fn warmup_fts_cache(&self) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM docs_idx", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
     }
 
     /// Configures this connection's SQLite page cache ceiling in KiB (e.g. `1024` for background writers).
@@ -2799,7 +2808,14 @@ impl Store {
         }
 
         let where_sql = clauses.join(" AND ");
-        let count_sql = format!("SELECT COUNT(*) {from_clause} WHERE {where_sql}");
+        // Fast-path: when a positive FTS5 MATCH query has no metadata filters, counting directly
+        // on `docs` skips tens of thousands of random B-tree lookups into the `files` table.
+        let use_fts_only_fastpath = has_positive && !has_any_metadata_filter;
+        let count_sql = if use_fts_only_fastpath {
+            "SELECT COUNT(*) FROM docs WHERE docs MATCH ?".to_string()
+        } else {
+            format!("SELECT COUNT(*) {from_clause} WHERE {where_sql}")
+        };
 
         let total: i64 = self
             .conn
@@ -2881,30 +2897,35 @@ impl Store {
         };
         let fetch_offset = if use_multi_signal_rerank { 0 } else { offset };
 
-        // Always LEFT JOIN media_meta in SELECT to eliminate up to 200 N+1 queries per page.
-        let select_from_clause = if has_media_filter {
-            from_clause.clone()
-        } else {
-            format!("{from_clause} LEFT JOIN media_meta m ON m.file_id = f.id")
-        };
+        // Defer `media_meta` lookup to the final page (`<= eff_limit` rows) unless filtering on
+        // media dimensions, and use an FTS5-only Top-K subquery when no metadata filters exist
+        // so SQLite avoids joining tens of thousands of non-top-K `files` rows.
+        let use_fts_topk_subquery = use_fts_only_fastpath
+            && matches!(eff_filter.sort_by, SortOrder::Relevance)
+            && (use_multi_signal_rerank || eff_filter.name_only);
 
-        let select_sql = format!(
+        let select_sql = if use_fts_topk_subquery {
             "SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime AS mtime, f.status AS status, \
-             {score_expr} AS score, m.width AS m_width, m.height AS m_height, m.taken_at AS m_taken_at \
-             {select_from_clause} WHERE {where_sql} ORDER BY {order_expr} LIMIT ? OFFSET ?"
-        );
-
-        let mut all_params = params_vec.clone();
-        all_params.push(rusqlite::types::Value::Integer(fetch_limit as i64));
-        all_params.push(rusqlite::types::Value::Integer(fetch_offset as i64));
-
-        let mut stmt = self.conn.prepare(&select_sql).map_err(|err| {
-            SearchError::Storage(AppError::with_source(
-                ErrorKind::Internal,
-                "prepare search query",
-                err,
-            ))
-        })?;
+             sub.score AS score, NULL AS m_width, NULL AS m_height, NULL AS m_taken_at \
+             FROM ( \
+               SELECT rowid AS id, bm25(docs, 0.0, 4.0, 1.0) AS score \
+               FROM docs WHERE docs MATCH ? \
+               ORDER BY score ASC, rowid DESC LIMIT ? OFFSET ? \
+             ) sub JOIN files f ON f.id = sub.id"
+                .to_string()
+        } else if has_media_filter {
+            format!(
+                "SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime AS mtime, f.status AS status, \
+                 {score_expr} AS score, m.width AS m_width, m.height AS m_height, m.taken_at AS m_taken_at \
+                 {from_clause} WHERE {where_sql} ORDER BY {order_expr} LIMIT ? OFFSET ?"
+            )
+        } else {
+            format!(
+                "SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime AS mtime, f.status AS status, \
+                 {score_expr} AS score, NULL AS m_width, NULL AS m_height, NULL AS m_taken_at \
+                 {from_clause} WHERE {where_sql} ORDER BY {order_expr} LIMIT ? OFFSET ?"
+            )
+        };
 
         #[derive(Clone)]
         struct CandidateRow {
@@ -2919,42 +2940,57 @@ impl Store {
             taken_at: Option<String>,
         }
 
-        let map_candidate_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<CandidateRow> {
-            Ok(CandidateRow {
-                id: row.get::<_, i64>(0)?,
-                path: row.get::<_, String>(1)?,
-                size: row.get::<_, i64>(2)?.max(0) as u64,
-                mtime: row.get::<_, f64>(3)?,
-                status: row.get::<_, i64>(4)?,
-                score: row.get::<_, f64>(5)?,
-                width: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
-                height: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u32),
-                taken_at: row.get::<_, Option<String>>(8)?,
-            })
-        };
-
-        let rows = stmt
-            .query_map(params_from_iter(all_params.iter()), map_candidate_row)
-            .map_err(|err| {
-                SearchError::Storage(AppError::with_source(
-                    ErrorKind::Internal,
-                    "execute search query",
-                    err,
-                ))
-            })?;
-
         let mut candidates: Vec<CandidateRow> = Vec::new();
         let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        for row_res in rows {
-            let row = row_res.map_err(|err| {
+
+        if total > 0 {
+            let mut all_params = params_vec.clone();
+            all_params.push(rusqlite::types::Value::Integer(fetch_limit as i64));
+            all_params.push(rusqlite::types::Value::Integer(fetch_offset as i64));
+
+            let mut stmt = self.conn.prepare_cached(&select_sql).map_err(|err| {
                 SearchError::Storage(AppError::with_source(
                     ErrorKind::Internal,
-                    "read search hit row",
+                    "prepare search query",
                     err,
                 ))
             })?;
-            if seen_ids.insert(row.id) {
-                candidates.push(row);
+
+            let map_candidate_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<CandidateRow> {
+                Ok(CandidateRow {
+                    id: row.get::<_, i64>(0)?,
+                    path: row.get::<_, String>(1)?,
+                    size: row.get::<_, i64>(2)?.max(0) as u64,
+                    mtime: row.get::<_, f64>(3)?,
+                    status: row.get::<_, i64>(4)?,
+                    score: row.get::<_, f64>(5)?,
+                    width: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+                    height: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u32),
+                    taken_at: row.get::<_, Option<String>>(8)?,
+                })
+            };
+
+            let rows = stmt
+                .query_map(params_from_iter(all_params.iter()), map_candidate_row)
+                .map_err(|err| {
+                    SearchError::Storage(AppError::with_source(
+                        ErrorKind::Internal,
+                        "execute search query",
+                        err,
+                    ))
+                })?;
+
+            for row_res in rows {
+                let row = row_res.map_err(|err| {
+                    SearchError::Storage(AppError::with_source(
+                        ErrorKind::Internal,
+                        "read search hit row",
+                        err,
+                    ))
+                })?;
+                if seen_ids.insert(row.id) {
+                    candidates.push(row);
+                }
             }
         }
 
@@ -2981,7 +3017,7 @@ impl Store {
                 aux_params[0] = rusqlite::types::Value::Text(aux_match);
                 aux_params.push(rusqlite::types::Value::Integer(aux_limit as i64));
                 aux_params.push(rusqlite::types::Value::Integer(0));
-                let Ok(mut aux_stmt) = conn.prepare(sql) else {
+                let Ok(mut aux_stmt) = conn.prepare_cached(sql) else {
                     return Vec::new();
                 };
                 let Ok(iter) = aux_stmt.query_map(params_from_iter(aux_params.iter()), |row| {
@@ -3004,18 +3040,57 @@ impl Store {
 
             // Clean-path SQL variant prevents 500+ WPS backup or WeChat cache files from
             // crowding genuine working-directory documents out of top-N recall lanes.
-            let select_clean_sql = format!(
-                "SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime AS mtime, f.status AS status, \
-                 {score_expr} AS score, m.width AS m_width, m.height AS m_height, m.taken_at AS m_taken_at \
-                 {select_from_clause} WHERE {where_sql} \
-                 AND LOWER(f.path) NOT LIKE '%kingsoft\\office6\\backup%' \
-                 AND LOWER(f.path) NOT LIKE '%kingsoft/office6/backup%' \
-                 AND LOWER(f.path) NOT LIKE '%\\office6\\backup\\%' \
-                 AND LOWER(f.path) NOT LIKE '%/office6/backup/%' \
-                 AND LOWER(f.path) NOT LIKE '%wechat files%' \
-                 AND LOWER(f.path) NOT LIKE '%xwechat_files%' \
-                 ORDER BY {order_expr} LIMIT ? OFFSET ?"
-            );
+            let select_clean_sql = if has_media_filter {
+                format!(
+                    "SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime AS mtime, f.status AS status, \
+                     {score_expr} AS score, m.width AS m_width, m.height AS m_height, m.taken_at AS m_taken_at \
+                     {from_clause} WHERE {where_sql} \
+                     AND LOWER(f.path) NOT LIKE '%kingsoft\\office6\\backup%' \
+                     AND LOWER(f.path) NOT LIKE '%kingsoft/office6/backup%' \
+                     AND LOWER(f.path) NOT LIKE '%\\office6\\backup\\%' \
+                     AND LOWER(f.path) NOT LIKE '%/office6/backup/%' \
+                     AND LOWER(f.path) NOT LIKE '%wechat files%' \
+                     AND LOWER(f.path) NOT LIKE '%xwechat_files%' \
+                     ORDER BY {order_expr} LIMIT ? OFFSET ?"
+                )
+            } else {
+                format!(
+                    "SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime AS mtime, f.status AS status, \
+                     {score_expr} AS score, NULL AS m_width, NULL AS m_height, NULL AS m_taken_at \
+                     {from_clause} WHERE {where_sql} \
+                     AND LOWER(f.path) NOT LIKE '%kingsoft\\office6\\backup%' \
+                     AND LOWER(f.path) NOT LIKE '%kingsoft/office6/backup%' \
+                     AND LOWER(f.path) NOT LIKE '%\\office6\\backup\\%' \
+                     AND LOWER(f.path) NOT LIKE '%/office6/backup/%' \
+                     AND LOWER(f.path) NOT LIKE '%wechat files%' \
+                     AND LOWER(f.path) NOT LIKE '%xwechat_files%' \
+                     ORDER BY {order_expr} LIMIT ? OFFSET ?"
+                )
+            };
+
+            let is_clean_path_fast = |p: &str| -> bool {
+                let low = p.to_ascii_lowercase();
+                !low.contains("kingsoft\\office6\\backup")
+                    && !low.contains("kingsoft/office6/backup")
+                    && !low.contains("\\office6\\backup\\")
+                    && !low.contains("/office6/backup/")
+                    && !low.contains("wechat files")
+                    && !low.contains("xwechat_files")
+            };
+
+            // Index-only FTS5 rowid scan used when `total <= fetch_limit` (all candidates are
+            // already loaded, so we only need membership in NEAR proximity sets).
+            let run_fts_rowids_only = |conn: &Connection, aux_match: &str| -> Vec<i64> {
+                let Ok(mut id_stmt) =
+                    conn.prepare_cached("SELECT rowid FROM docs WHERE docs MATCH ?1")
+                else {
+                    return Vec::new();
+                };
+                let Ok(iter) = id_stmt.query_map([aux_match], |r| r.get::<_, i64>(0)) else {
+                    return Vec::new();
+                };
+                iter.flatten().collect()
+            };
 
             let append_negatives = |base: String| -> String {
                 let mut expr = base;
@@ -3064,7 +3139,9 @@ impl Store {
                 Some((expr, all_covered))
             };
 
+            let all_candidates_loaded = (total as usize) <= fetch_limit;
             let need_clean_lane = (total as usize) > 150;
+            let mut tight_clean_total = 0usize;
 
             if let Some((tight_core, all_covered)) = build_near_expr(&near_groups, 15) {
                 let tight_base = if all_covered {
@@ -3075,17 +3152,32 @@ impl Store {
                     tight_core
                 };
                 let tight_match = append_negatives(tight_base);
-                for row in run_aux_sql(&self.conn, &select_sql, tight_match.clone(), 200) {
-                    tight_near_ids.insert(row.id);
-                    if seen_ids.insert(row.id) {
-                        candidates.push(row);
+                if all_candidates_loaded {
+                    for id in run_fts_rowids_only(&self.conn, &tight_match) {
+                        if seen_ids.contains(&id) {
+                            tight_near_ids.insert(id);
+                        }
                     }
-                }
-                if need_clean_lane {
-                    for row in run_aux_sql(&self.conn, &select_clean_sql, tight_match, 200) {
+                } else {
+                    let tight_rows = run_aux_sql(&self.conn, &select_sql, tight_match.clone(), 200);
+                    let tight_saturated = tight_rows.len() >= 200;
+                    let tight_clean_cnt = tight_rows
+                        .iter()
+                        .filter(|r| is_clean_path_fast(&r.path))
+                        .count();
+                    tight_clean_total = tight_clean_cnt;
+                    for row in tight_rows {
                         tight_near_ids.insert(row.id);
                         if seen_ids.insert(row.id) {
                             candidates.push(row);
+                        }
+                    }
+                    if need_clean_lane && tight_saturated && tight_clean_cnt < 80 {
+                        for row in run_aux_sql(&self.conn, &select_clean_sql, tight_match, 200) {
+                            tight_near_ids.insert(row.id);
+                            if seen_ids.insert(row.id) {
+                                candidates.push(row);
+                            }
                         }
                     }
                 }
@@ -3093,26 +3185,45 @@ impl Store {
 
             // Paragraph-scale proximity widened to 120 tokens so 3-term Chinese paragraphs (~90-120 chars
             // including `xbk` punctuation markers) still receive paragraph proximity credit.
-            if let Some((para_core, all_covered)) = build_near_expr(&near_groups, 120) {
-                let para_base = if all_covered {
-                    para_core
-                } else if let Some(ref pos) = pos_match_expr {
-                    format!("({pos}) AND {para_core}")
-                } else {
-                    para_core
-                };
-                let para_match = append_negatives(para_base);
-                for row in run_aux_sql(&self.conn, &select_sql, para_match.clone(), 250) {
-                    para_near_ids.insert(row.id);
-                    if seen_ids.insert(row.id) {
-                        candidates.push(row);
-                    }
-                }
-                if need_clean_lane {
-                    for row in run_aux_sql(&self.conn, &select_clean_sql, para_match, 200) {
-                        para_near_ids.insert(row.id);
-                        if seen_ids.insert(row.id) {
-                            candidates.push(row);
+            // Skip redundant full-corpus paragraph scan when `tight_near` already yielded >= 150 clean
+            // strictly-stronger tight-proximity matches.
+            if all_candidates_loaded || tight_clean_total < 150 {
+                if let Some((para_core, all_covered)) = build_near_expr(&near_groups, 120) {
+                    let para_base = if all_covered {
+                        para_core
+                    } else if let Some(ref pos) = pos_match_expr {
+                        format!("({pos}) AND {para_core}")
+                    } else {
+                        para_core
+                    };
+                    let para_match = append_negatives(para_base);
+                    if all_candidates_loaded {
+                        for id in run_fts_rowids_only(&self.conn, &para_match) {
+                            if seen_ids.contains(&id) {
+                                para_near_ids.insert(id);
+                            }
+                        }
+                    } else {
+                        let para_rows =
+                            run_aux_sql(&self.conn, &select_sql, para_match.clone(), 250);
+                        let para_saturated = para_rows.len() >= 250;
+                        let para_clean_cnt = para_rows
+                            .iter()
+                            .filter(|r| is_clean_path_fast(&r.path))
+                            .count();
+                        for row in para_rows {
+                            para_near_ids.insert(row.id);
+                            if seen_ids.insert(row.id) {
+                                candidates.push(row);
+                            }
+                        }
+                        if need_clean_lane && para_saturated && para_clean_cnt < 80 {
+                            for row in run_aux_sql(&self.conn, &select_clean_sql, para_match, 200) {
+                                para_near_ids.insert(row.id);
+                                if seen_ids.insert(row.id) {
+                                    candidates.push(row);
+                                }
+                            }
                         }
                     }
                 }
@@ -3121,17 +3232,24 @@ impl Store {
             // Large result set anti-flooding & filename recall lanes:
             if (total as usize) > fetch_limit {
                 if let Some(ref pos) = pos_match_expr {
-                    // Clean-path fallback lane so working docs aren't drowned by >800 backup copies.
-                    let clean_pos = append_negatives(format!("({pos})"));
-                    for row in run_aux_sql(&self.conn, &select_clean_sql, clean_pos, 200) {
-                        if seen_ids.insert(row.id) {
-                            candidates.push(row);
+                    // Clean-path fallback lane only when candidate pool is genuinely flooded by backups.
+                    let clean_cand_cnt = candidates
+                        .iter()
+                        .filter(|r| is_clean_path_fast(&r.path))
+                        .count();
+                    if clean_cand_cnt < 80 {
+                        let clean_pos = append_negatives(format!("({pos})"));
+                        for row in run_aux_sql(&self.conn, &select_clean_sql, clean_pos, 200) {
+                            if seen_ids.insert(row.id) {
+                                candidates.push(row);
+                            }
                         }
                     }
 
                     if !near_groups.is_empty() {
                         // Lane 4a: Exact full-filename match (all logical slots in `name_tokens`),
                         // preventing 250+ single-term filename matches from crowding out core docs.
+                        let mut name_all_clean_cnt = 0usize;
                         if near_groups.len() >= 2 {
                             let slot_exprs: Vec<String> = near_groups
                                 .iter()
@@ -3148,23 +3266,29 @@ impl Store {
                                 slot_exprs.join(" AND ")
                             ));
                             for row in run_aux_sql(&self.conn, &select_sql, name_all_match, 200) {
+                                if is_clean_path_fast(&row.path) {
+                                    name_all_clean_cnt += 1;
+                                }
                                 if seen_ids.insert(row.id) {
                                     candidates.push(row);
                                 }
                             }
                         }
 
-                        // Lane 4b: Any-term filename match.
-                        let flat_phrases: Vec<String> =
-                            near_groups.iter().flat_map(|g| g.iter().cloned()).collect();
-                        if !flat_phrases.is_empty() {
-                            let name_or = flat_phrases.join(" OR ");
-                            let name_match = append_negatives(format!(
-                                "({pos}) AND (name_tokens : ({name_or}))"
-                            ));
-                            for row in run_aux_sql(&self.conn, &select_sql, name_match, 200) {
-                                if seen_ids.insert(row.id) {
-                                    candidates.push(row);
+                        // Lane 4b: Any-term filename match (skipped only when Lane 4a already
+                        // yielded >= 100 clean full-filename matches).
+                        if name_all_clean_cnt < 100 {
+                            let flat_phrases: Vec<String> =
+                                near_groups.iter().flat_map(|g| g.iter().cloned()).collect();
+                            if !flat_phrases.is_empty() {
+                                let name_or = flat_phrases.join(" OR ");
+                                let name_match = append_negatives(format!(
+                                    "({pos}) AND (name_tokens : ({name_or}))"
+                                ));
+                                for row in run_aux_sql(&self.conn, &select_sql, name_match, 200) {
+                                    if seen_ids.insert(row.id) {
+                                        candidates.push(row);
+                                    }
                                 }
                             }
                         }
@@ -3377,6 +3501,39 @@ impl Store {
             }
         }
 
+        // Batch-hydrate `media_meta` ONLY for the final `<= eff_limit` page hits when not
+        // already joined via `has_media_filter`, avoiding tens of thousands of B-tree lookups.
+        if !has_media_filter && !candidates.is_empty() {
+            if let Ok(mut meta_stmt) = self
+                .conn
+                .prepare_cached("SELECT width, height, taken_at FROM media_meta WHERE file_id = ?1")
+            {
+                for cand in &mut candidates {
+                    if let Ok((w, h, t)) = meta_stmt.query_row([cand.id], |r| {
+                        Ok((
+                            r.get::<_, Option<i64>>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    }) {
+                        cand.width = w.map(|v| v.max(0) as u32);
+                        cand.height = h.map(|v| v.max(0) as u32);
+                        cand.taken_at = t;
+                    }
+                }
+            }
+        }
+
+        // Lazily reuse ONE persistent worker across all heavy hits in this page instead of
+        // spawning up to 20 cold subprocesses per CLI/MCP search.
+        let mut snippet_worker = if !eff_filter.skip_heavy_snippets {
+            self.worker_exe
+                .as_ref()
+                .map(|exe| PersistentWorker::new(exe.clone()))
+        } else {
+            None
+        };
+
         let mut hits = Vec::with_capacity(candidates.len());
         for cand in candidates {
             let CandidateRow {
@@ -3402,10 +3559,10 @@ impl Store {
                     String::new()
                 }
             } else if status == STATUS_OK {
-                read_snippet_on_demand(
+                read_snippet_on_demand_with_worker(
                     Path::new(&path),
                     &highlight_terms,
-                    self.worker_exe.as_deref(),
+                    snippet_worker.as_mut(),
                     self.subproc_timeout,
                 )
             } else {
@@ -5611,6 +5768,81 @@ pub fn hydrate_hit_snippet(
         return SnippetHydration::Empty;
     };
     hydrate_snippet_from_text(path, &clean, truncated, highlight_terms, active_regex)
+}
+
+fn read_snippet_on_demand_with_worker(
+    path: &Path,
+    highlight_terms: &[String],
+    worker: Option<&mut PersistentWorker>,
+    subproc_timeout: std::time::Duration,
+) -> String {
+    if crate::scanner::is_cloud_placeholder_path(path) {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        return format!("[云端按需文件·仅文件名] {fname}");
+    }
+    let extracted: Option<(String, bool)> = (|| {
+        let path_str = path.to_string_lossy();
+        if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
+            let w = worker?;
+            let resp = w
+                .extract(Path::new(archive_path), SNIPPET_READ_LIMIT, subproc_timeout)
+                .ok()?;
+            let found = resp
+                .meta
+                .entries
+                .into_iter()
+                .find(|e| e.virtual_path.ends_with(&format!("!/{inner_name}")))?;
+            let (clean, _) = crate::secrets::redact_secrets(&found.text);
+            let trunc = clean.len() >= SNIPPET_READ_LIMIT.saturating_sub(256);
+            return Some((clean, trunc));
+        }
+        match route_extractor(path) {
+            Some(ExtractorKind::Text) => {
+                let res = extract_text_file(path, SNIPPET_READ_LIMIT).ok()?;
+                let (clean, _) = crate::secrets::redact_secrets(&res.text);
+                Some((clean, res.truncated))
+            }
+            Some(ExtractorKind::Office | ExtractorKind::Pdf) => {
+                let w = worker?;
+                let resp = w.extract(path, SNIPPET_READ_LIMIT, subproc_timeout).ok()?;
+                if !resp.ok {
+                    return None;
+                }
+                let (clean, _) = crate::secrets::redact_secrets(&resp.text);
+                let trunc = clean.ends_with("[truncated]")
+                    || clean.len() >= SNIPPET_READ_LIMIT.saturating_sub(256);
+                Some((clean, trunc))
+            }
+            _ => None,
+        }
+    })();
+
+    let hydration = match extracted {
+        Some((clean, truncated)) => {
+            hydrate_snippet_from_text(path, &clean, truncated, highlight_terms, None)
+        }
+        None => {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if !highlight_terms.is_empty()
+                && (contains_any_whole_term(fname, highlight_terms)
+                    || contains_any_whole_term(&path.to_string_lossy(), highlight_terms))
+            {
+                SnippetHydration::FilenameOnly(format!("[文件名匹配] {fname}"))
+            } else {
+                SnippetHydration::Empty
+            }
+        }
+    };
+    match hydration {
+        SnippetHydration::Matched(s) | SnippetHydration::FilenameOnly(s) => s,
+        SnippetHydration::FalsePositive | SnippetHydration::Empty => String::new(),
+    }
 }
 
 fn read_snippet_on_demand(
