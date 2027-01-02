@@ -99,9 +99,9 @@ mod win_gui {
         WC_LISTVIEWW,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
+        EnableWindow, GetFocus, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
         TrackMouseEvent, UnregisterHotKey, MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
-        VK_DOWN, VK_ESCAPE, VK_F3, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_UP,
+        VK_DOWN, VK_ESCAPE, VK_F3, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
         SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, Shell_NotifyIconW,
@@ -124,9 +124,9 @@ mod win_gui {
         WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
         WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP,
-        WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CAPTION,
-        WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-        WS_VSCROLL,
+        WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSW, WNDPROC,
+        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
+        WS_VISIBLE, WS_VSCROLL,
     };
     use wispseek::api::ApiServer;
     use wispseek::disks::{list_local_drives, LocalDrive};
@@ -1316,6 +1316,109 @@ mod win_gui {
         (y + i64::from(m <= 2), m as u32, d as u32)
     }
 
+    unsafe fn enable_per_monitor_dpi_v2() {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        // Eliminates DWM bitmap blur at 150%/200% scaling and mixed-DPI monitors.
+        let ok = with_system_dll("user32.dll", |u32_mod| {
+            GetProcAddress(u32_mod, c"SetProcessDpiAwarenessContext".as_ptr().cast()).map(|f| {
+                type SetCtxFn = unsafe extern "system" fn(isize) -> i32;
+                let set_ctx: SetCtxFn = std::mem::transmute(f);
+                set_ctx(-4isize) != 0
+            })
+        })
+        .flatten()
+        .unwrap_or(false);
+        if !ok {
+            SetProcessDPIAware();
+        }
+    }
+
+    unsafe fn apply_dpi_change(hwnd: HWND, new_dpi: i32, suggested: *const RECT) {
+        let clamped_dpi = new_dpi.clamp(96, 384);
+        let fonts_and_ctrls = STATE.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let st = b.as_mut()?;
+            if st.dpi == clamped_dpi {
+                return None;
+            }
+            st.dpi = clamped_dpi;
+            let new_body = make_font("Microsoft YaHei UI", 14, 400, clamped_dpi);
+            let new_bold = make_font("Microsoft YaHei UI", 14, 600, clamped_dpi);
+            let new_search = make_font("Microsoft YaHei UI", 17, 400, clamped_dpi);
+            let new_small = make_font("Microsoft YaHei UI", 13, 400, clamped_dpi);
+            let new_small_bold = make_font("Microsoft YaHei UI", 13, 600, clamped_dpi);
+            let new_badge = make_font("Segoe UI", 11, 700, clamped_dpi);
+            let new_heading = make_font("Microsoft YaHei UI", 17, 600, clamped_dpi);
+            let new_mono = make_font("Consolas", 14, 400, clamped_dpi);
+            let old_fonts = [
+                st.font_body,
+                st.font_bold,
+                st.font_search,
+                st.font_small,
+                st.font_small_bold,
+                st.font_badge,
+                st.font_heading,
+                st.font_mono,
+            ];
+            st.font_body = new_body;
+            st.font_bold = new_bold;
+            st.font_search = new_search;
+            st.font_small = new_small;
+            st.font_small_bold = new_small_bold;
+            st.font_badge = new_badge;
+            st.font_heading = new_heading;
+            st.font_mono = new_mono;
+            Some((
+                old_fonts,
+                st.hwnd_search,
+                st.hwnd_list,
+                st.hwnd_preview,
+                st.hwnd_pfind_edit,
+                st.side_by_side,
+                new_search,
+                new_body,
+                new_small,
+            ))
+        });
+        if let Some((
+            old_fonts,
+            h_search,
+            h_list,
+            h_prev,
+            h_pfind,
+            side_by_side,
+            f_search,
+            f_body,
+            f_small,
+        )) = fonts_and_ctrls
+        {
+            SendMessageW(h_search, WM_SETFONT, f_search as usize, 1);
+            SendMessageW(h_list, WM_SETFONT, f_body as usize, 1);
+            SendMessageW(h_prev, WM_SETFONT, f_body as usize, 1);
+            SendMessageW(h_pfind, WM_SETFONT, f_small as usize, 1);
+            set_listview_row_height(h_list, dip(if side_by_side { 92 } else { 34 }, clamped_dpi));
+            for old_f in old_fonts {
+                if !old_f.is_null() {
+                    DeleteObject(old_f as HGDIOBJ);
+                }
+            }
+        }
+        if !suggested.is_null() {
+            let r = &*suggested;
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                (r.right - r.left).max(dip(760, clamped_dpi)),
+                (r.bottom - r.top).max(dip(480, clamped_dpi)),
+                0x0004 | 0x0010, // SWP_NOZORDER | SWP_NOACTIVATE
+            );
+        }
+        layout_controls(hwnd);
+        InvalidateRect(hwnd, null(), 1);
+    }
+
     unsafe fn detect_window_dpi(hwnd: HWND) -> i32 {
         if let Some(Some(d)) = with_system_dll("user32.dll", |u32_mod| {
             GetProcAddress(u32_mod, c"GetDpiForWindow".as_ptr().cast()).and_then(|f| {
@@ -1566,7 +1669,7 @@ mod win_gui {
         }
 
         unsafe {
-            SetProcessDPIAware();
+            enable_per_monitor_dpi_v2();
             ole_initialize();
             let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
             let icc = INITCOMMONCONTROLSEX {
@@ -4194,6 +4297,23 @@ mod win_gui {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             SelectObject(hdc, old_f);
+            if focused {
+                let frc = RECT {
+                    left: rc.left + 1,
+                    top: rc.top + 1,
+                    right: rc.right - 1,
+                    bottom: rc.bottom - 1,
+                };
+                if let Some(gp) = gdip_ptr {
+                    (*gp).round_rect(
+                        hdc,
+                        &frc,
+                        dip(6, dpi) as f32,
+                        None,
+                        Some((pal.accent, dip(2, dpi).max(2) as f32)),
+                    );
+                }
+            }
             return;
         }
 
@@ -4549,7 +4669,12 @@ mod win_gui {
             } else {
                 pal.danger
             };
-            (f, None, pal.accent_ink)
+            let f_ring = if focused {
+                Some((pal.ink_primary, dip(2, dpi).max(2) as f32))
+            } else {
+                None
+            };
+            (f, f_ring, pal.accent_ink)
         } else if is_primary {
             let f = if pressed {
                 pal.accent_btn_down
@@ -4558,7 +4683,12 @@ mod win_gui {
             } else {
                 pal.accent_btn
             };
-            (f, None, pal.accent_ink)
+            let f_ring = if focused {
+                Some((pal.ink_primary, dip(2, dpi).max(2) as f32))
+            } else {
+                None
+            };
+            (f, f_ring, pal.accent_ink)
         } else if is_danger_outline {
             let f = if pressed || hovered {
                 pal.danger_soft
@@ -4659,8 +4789,9 @@ mod win_gui {
     unsafe fn layout_controls(hwnd: HWND) {
         let mut rc: RECT = zeroed();
         GetClientRect(hwnd, &mut rc);
-        let w = (rc.right - rc.left).max(760);
-        let h = (rc.bottom - rc.top).max(480);
+        let d_cur = STATE.with(|c| c.borrow().as_ref().map(|s| s.dpi).unwrap_or(96));
+        let w = (rc.right - rc.left).max(dip(760, d_cur));
+        let h = (rc.bottom - rc.top).max(dip(480, d_cur));
 
         struct LayoutPlan {
             moves: Vec<(HWND, i32, i32, i32, i32)>,
@@ -4690,16 +4821,12 @@ mod win_gui {
                 bottom: cmd_bottom,
             };
 
-            let b_search = if st.lang.is_en() {
-                dip(72, d)
-            } else {
-                dip(64, d)
-            };
-            let b_sync = dip(88, d);
-            let b_set = dip(84, d);
+            let b_search = dip(if st.lang.is_en() { 76 } else { 64 }, d);
+            let b_sync = dip(if st.lang.is_en() { 104 } else { 88 }, d);
+            let b_set = dip(if st.lang.is_en() { 108 } else { 84 }, d);
             let b_more = dip(38, d);
             let right_total = b_search + b_sync + b_set + b_more + gap * 4;
-            let search_w = (w - m * 2 - right_total).max(240);
+            let search_w = (w - m * 2 - right_total).max(dip(180, d));
 
             st.rc_search_box = RECT {
                 left: m,
@@ -4737,7 +4864,7 @@ mod win_gui {
             } else {
                 dip(18, d)
             };
-            let edit_w = (st.rc_search_box.right - edit_left - edit_right_pad).max(110);
+            let edit_w = (st.rc_search_box.right - edit_left - edit_right_pad).max(dip(96, d));
             let edit_h = dip(22, d);
             let edit_y = cmd_top + (search_h - edit_h) / 2 + dip(1, d);
             moves.push((st.hwnd_search, edit_left, edit_y, edit_w, edit_h));
@@ -4788,14 +4915,14 @@ mod win_gui {
 
             let ctrl_h = dip(28, d);
             let ctrl_y = rail_top + (rail_h - ctrl_h) / 2 - dip(1, d);
-            let w_layout = dip(76, d);
-            let w_sort = dip(96, d);
-            let w_date = dip(92, d);
-            let w_name = dip(78, d);
+            let w_layout = dip(if st.lang.is_en() { 88 } else { 76 }, d);
+            let w_sort = dip(if st.lang.is_en() { 112 } else { 96 }, d);
+            let w_date = dip(if st.lang.is_en() { 96 } else { 92 }, d);
+            let w_name = dip(if st.lang.is_en() { 86 } else { 78 }, d);
             let rx_layout = w - m - w_layout;
             let rx_sort = rx_layout - gap - w_sort;
             let rx_date = rx_sort - gap - w_date;
-            let rx_name = rx_date - gap - w_name;
+            let rx_name = (rx_date - gap - w_name).max(st.rc_cat_track.right + gap);
             moves.push((st.hwnd_chk_name_only, rx_name, ctrl_y, w_name, ctrl_h));
             moves.push((st.hwnd_btn_date, rx_date, ctrl_y, w_date, ctrl_h));
             moves.push((st.hwnd_btn_sort, rx_sort, ctrl_y, w_sort, ctrl_h));
@@ -5261,7 +5388,7 @@ mod win_gui {
                         &st.rc_search_box,
                         search_radius,
                         Some(search_fill),
-                        Some((pal.accent, 2.0)),
+                        Some((pal.accent, dip(2, d).max(2) as f32)),
                     );
                 } else {
                     gp.round_rect(
@@ -5297,6 +5424,30 @@ mod win_gui {
                         pal.hairline
                     },
                 );
+            }
+
+            // Visible keyboard focus indicator for active Master-Detail pane (Tab / Shift+Tab).
+            let cur_focus = GetFocus();
+            let focus_bar_h = dip(2, d).max(2);
+            if !st.hits.is_empty() && cur_focus == st.hwnd_list && st.rc_list_area.right > st.rc_list_area.left {
+                let fb = RECT {
+                    left: st.rc_list_area.left,
+                    top: st.rc_list_area.top,
+                    right: st.rc_list_area.right,
+                    bottom: st.rc_list_area.top + focus_bar_h,
+                };
+                fill_solid(hdc, &fb, pal.accent);
+            } else if !st.hits.is_empty()
+                && (cur_focus == st.hwnd_preview || cur_focus == st.hwnd_thumb)
+                && st.rc_dossier_header.right > st.rc_dossier_header.left
+            {
+                let fb = RECT {
+                    left: st.rc_dossier_header.left,
+                    top: st.rc_dossier_header.top,
+                    right: st.rc_dossier_header.right,
+                    bottom: st.rc_dossier_header.top + focus_bar_h,
+                };
+                fill_solid(hdc, &fb, pal.accent);
             }
 
             // Live query telemetry tucked quietly inside right end of search bar (dynamically measured)
@@ -7006,18 +7157,70 @@ mod win_gui {
             }
             return true;
         }
-        if vk == VK_PRIOR || vk == VK_NEXT {
-            let is_visual_multi = STATE.with(|c| {
-                c.borrow().as_ref().is_some_and(|st| {
-                    msg.hwnd != st.hwnd_search
-                        && st.preview_mode == PreviewMode::VisualPage
-                        && st.current_has_visual
-                        && st.current_pdf_page_count > 1
-                })
+        if vk == VK_TAB {
+            let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
+            let next_focus = STATE.with(|c| {
+                let b = c.borrow();
+                let st = b.as_ref()?;
+                if st.hits.is_empty() {
+                    return Some(st.hwnd_search);
+                }
+                let preview_target = if st.preview_mode == PreviewMode::VisualPage
+                    && st.current_has_visual
+                    && !st.hwnd_thumb.is_null()
+                {
+                    st.hwnd_thumb
+                } else {
+                    st.hwnd_preview
+                };
+                let ring = [st.hwnd_search, st.hwnd_list, preview_target];
+                let cur = GetFocus();
+                let cur_idx = ring.iter().position(|&h| h == cur);
+                let next_idx = match cur_idx {
+                    Some(i) if shift => (i + ring.len() - 1) % ring.len(),
+                    Some(i) => (i + 1) % ring.len(),
+                    None => 0,
+                };
+                Some(ring[next_idx])
             });
-            if is_visual_multi {
-                step_pdf_page(if vk == VK_NEXT { 1 } else { -1 });
-                return true;
+            if let Some(target) = next_focus {
+                if !target.is_null() {
+                    SetFocus(target);
+                    if let Some(hm) = STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd_main)) {
+                        InvalidateRect(hm, null(), 0);
+                    }
+                    return true;
+                }
+            }
+        }
+        if vk == VK_PRIOR || vk == VK_NEXT {
+            let nav_target = STATE.with(|c| {
+                let b = c.borrow();
+                let st = b.as_ref()?;
+                if st.hits.is_empty() {
+                    return None;
+                }
+                if st.preview_mode == PreviewMode::VisualPage
+                    && st.current_has_visual
+                    && st.current_pdf_page_count > 1
+                {
+                    Some((true, st.hwnd_preview))
+                } else if msg.hwnd != st.hwnd_list {
+                    Some((false, st.hwnd_preview))
+                } else {
+                    None
+                }
+            });
+            if let Some((is_visual_multi, h_prev)) = nav_target {
+                if is_visual_multi {
+                    step_pdf_page(if vk == VK_NEXT { 1 } else { -1 });
+                    return true;
+                } else if !h_prev.is_null() {
+                    // SB_PAGEUP = 2, SB_PAGEDOWN = 3
+                    let cmd: usize = if vk == VK_NEXT { 3 } else { 2 };
+                    SendMessageW(h_prev, WM_VSCROLL, cmd, 0);
+                    return true;
+                }
             }
         }
         if vk == b'0' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
@@ -7071,7 +7274,8 @@ mod win_gui {
                 return true;
             }
             if is_list {
-                open_selected_hit(false);
+                let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
+                open_selected_hit(shift);
                 return true;
             }
         }
@@ -14842,6 +15046,12 @@ mod win_gui {
                 layout_controls(hwnd);
                 0
             }
+            0x02E0 => {
+                // WM_DPICHANGED: rebuild DPI-scaled fonts & layout cleanly for 100%/150%/200%.
+                let new_dpi = (wparam & 0xFFFF) as i32;
+                apply_dpi_change(hwnd, new_dpi, lparam as *const RECT);
+                0
+            }
             WM_HOTKEY => {
                 if wparam as i32 == HOTKEY_ALT_Q {
                     let ql_snap = STATE.with(|c| {
@@ -15780,6 +15990,66 @@ mod win_gui {
             let max_copy = (item.cchTextMax as usize - 1).min(wide.len().saturating_sub(1));
             std::ptr::copy_nonoverlapping(wide.as_ptr(), item.pszText, max_copy);
             *item.pszText.add(max_copy) = 0;
+        }
+    }
+
+    #[cfg(test)]
+    mod dpi_a11y_tests {
+        use super::*;
+
+        #[test]
+        fn high_dpi_150_and_200_layout_has_zero_overlap_in_zh_and_en() {
+            for &dpi in &[96, 144, 192] {
+                for en in [false, true] {
+                    // Typical 1000-dip-wide desktop window at 100% / 150% / 200% DPI
+                    let w = dip(1000, dpi);
+                    let m = dip(20, dpi);
+                    let gap = dip(8, dpi);
+                    let b_search = dip(if en { 76 } else { 64 }, dpi);
+                    let b_sync = dip(if en { 104 } else { 88 }, dpi);
+                    let b_set = dip(if en { 108 } else { 84 }, dpi);
+                    let b_more = dip(38, dpi);
+                    let right_total = b_search + b_sync + b_set + b_more + gap * 4;
+                    let search_w = (w - m * 2 - right_total).max(dip(180, dpi));
+                    assert!(
+                        m + search_w + right_total <= w - m + gap,
+                        "top command band overflow at dpi={dpi} en={en}"
+                    );
+
+                    // Scope rail: left tabs + right filter pills must never overlap
+                    let tab_w = if en {
+                        [
+                            dip(48, dpi),
+                            dip(84, dpi),
+                            dip(88, dpi),
+                            dip(64, dpi),
+                            dip(72, dpi),
+                        ]
+                    } else {
+                        [
+                            dip(52, dpi),
+                            dip(72, dpi),
+                            dip(62, dpi),
+                            dip(52, dpi),
+                            dip(62, dpi),
+                        ]
+                    };
+                    let track_pad = dip(3, dpi);
+                    let cat_right = m + track_pad * 2 + tab_w.iter().sum::<i32>();
+                    let w_layout = dip(if en { 88 } else { 76 }, dpi);
+                    let w_sort = dip(if en { 112 } else { 96 }, dpi);
+                    let w_date = dip(if en { 96 } else { 92 }, dpi);
+                    let w_name = dip(if en { 86 } else { 78 }, dpi);
+                    let rx_layout = w - m - w_layout;
+                    let rx_sort = rx_layout - gap - w_sort;
+                    let rx_date = rx_sort - gap - w_date;
+                    let rx_name = rx_date - gap - w_name;
+                    assert!(
+                        cat_right + gap <= rx_name,
+                        "scope rail overlap at dpi={dpi} en={en}: cat_right={cat_right} rx_name={rx_name}"
+                    );
+                }
+            }
         }
     }
 }
