@@ -859,7 +859,9 @@ impl Store {
             && query_power_state().should_defer_heavy(self.defer_heavy_on_battery());
         let roots = self.roots()?;
 
-        // Optional NTFS USN Journal fast-skip for background reconciles on completely quiet volumes.
+        // Optional NTFS USN Journal fast-skip & true incremental delta sync for background
+        // reconciles on elevated Windows sessions. Non-admin users and non-Windows hosts
+        // fall straight through to standard incremental scanning with zero errors.
         let mut live_usns: Vec<crate::usn::UsnJournalInfo> = Vec::new();
         if !roots.is_empty() {
             let mut drives: Vec<char> = roots
@@ -875,29 +877,144 @@ impl Store {
                     }
                 }
                 if respect_battery && live_usns.len() == drives.len() {
-                    let all_quiet = live_usns.iter().all(|info| {
-                        let key = format!("usn.{}", info.drive);
-                        let expected = format!("{}:{}", info.journal_id, info.next_usn);
-                        self.get_setting(&key).ok().flatten().as_deref() == Some(expected.as_str())
-                    });
-                    if all_quiet {
-                        let pending_ocr_backfill: i64 = if self.enabled_formats.image_ocr {
-                            self.conn
-                                .query_row(
-                                    "SELECT COUNT(*) FROM files WHERE status = 1 AND (error_kind = 'ocr_disabled' OR (ext_group = 'image' AND error_kind = 'unsupported' AND error_msg LIKE '%disabled%'))",
-                                    [],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        let tracked: i64 = self
-                            .conn
-                            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
-                            .unwrap_or(0);
-                        if tracked > 0 && pending_ocr_backfill == 0 {
+                    let pending_ocr_backfill: i64 = if self.enabled_formats.image_ocr {
+                        self.conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM files WHERE status = 1 AND (error_kind = 'ocr_disabled' OR (ext_group = 'image' AND error_kind = 'unsupported' AND error_msg LIKE '%disabled%'))",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let tracked: i64 = self
+                        .conn
+                        .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+                        .unwrap_or(0);
+
+                    if tracked > 0 && pending_ocr_backfill == 0 {
+                        let mut all_have_matching_journal = true;
+                        let mut all_quiet = true;
+                        let mut saved_checkpoints: Vec<(char, u64, i64)> =
+                            Vec::with_capacity(live_usns.len());
+                        for info in &live_usns {
+                            let key = format!("usn.{}", info.drive);
+                            match self
+                                .get_setting(&key)
+                                .ok()
+                                .flatten()
+                                .and_then(|raw| crate::usn::parse_usn_checkpoint(&raw))
+                            {
+                                Some((saved_jid, saved_usn)) if saved_jid == info.journal_id => {
+                                    if saved_usn != info.next_usn {
+                                        all_quiet = false;
+                                    }
+                                    saved_checkpoints.push((info.drive, saved_jid, saved_usn));
+                                }
+                                _ => {
+                                    all_have_matching_journal = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if all_have_matching_journal && all_quiet {
                             return Ok(ScanStats::default());
+                        }
+
+                        if all_have_matching_journal {
+                            const MAX_USN_DELTA_RECORDS: usize = 16_384;
+                            let mut delta_ok = true;
+                            let mut new_checkpoints: Vec<(char, u64, i64)> =
+                                Vec::with_capacity(saved_checkpoints.len());
+                            let mut dirty_paths: Vec<PathBuf> = Vec::new();
+
+                            for (drive, jid, start_usn) in &saved_checkpoints {
+                                match crate::usn::read_drive_usn_delta(
+                                    *drive,
+                                    *jid,
+                                    *start_usn,
+                                    MAX_USN_DELTA_RECORDS,
+                                ) {
+                                    crate::usn::UsnDelta::Quiet { next_usn } => {
+                                        new_checkpoints.push((*drive, *jid, next_usn));
+                                    }
+                                    crate::usn::UsnDelta::Changed {
+                                        next_usn,
+                                        dirty_paths: paths,
+                                    } => {
+                                        new_checkpoints.push((*drive, *jid, next_usn));
+                                        dirty_paths.extend(paths);
+                                    }
+                                    crate::usn::UsnDelta::FallbackFullWalk => {
+                                        delta_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if delta_ok {
+                                let norm_roots: Vec<String> = roots
+                                    .iter()
+                                    .map(|r| {
+                                        let s = r.to_string_lossy();
+                                        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+                                        stripped.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+                                    })
+                                    .collect();
+                                let in_roots = |p: &Path| -> bool {
+                                    let s = p.to_string_lossy();
+                                    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+                                    let low = stripped.to_ascii_lowercase();
+                                    norm_roots.iter().any(|nr| {
+                                        low == *nr
+                                            || (low.starts_with(nr.as_str())
+                                                && low
+                                                    .as_bytes()
+                                                    .get(nr.len())
+                                                    .is_some_and(|&b| b == b'\\' || b == b'/'))
+                                    })
+                                };
+
+                                let mut existing_dirty = Vec::new();
+                                let mut vanished_dirty = Vec::new();
+                                for p in dirty_paths {
+                                    if !in_roots(&p) {
+                                        continue;
+                                    }
+                                    if p.exists() {
+                                        if p.is_file() {
+                                            existing_dirty.push(p);
+                                        }
+                                    } else {
+                                        vanished_dirty.push(p);
+                                    }
+                                }
+
+                                let mut delta_stats = ScanStats::default();
+                                // Process existing paths before vanished paths so zero-reextract
+                                // rename/move tracking matches seamlessly.
+                                for p in existing_dirty.into_iter().chain(vanished_dirty) {
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                        delta_stats.cancelled = true;
+                                        return Ok(delta_stats);
+                                    }
+                                    let st = self.upsert_or_remove_path(&p)?;
+                                    delta_stats.seen += st.seen;
+                                    delta_stats.indexed += st.indexed;
+                                    delta_stats.updated += st.updated;
+                                    delta_stats.skipped += st.skipped;
+                                    delta_stats.errors += st.errors;
+                                    delta_stats.removed += st.removed;
+                                }
+                                for (drive, jid, next_usn) in new_checkpoints {
+                                    let key = format!("usn.{drive}");
+                                    let val = format!("{jid}:{next_usn}");
+                                    let _ = self.set_setting(&key, &val);
+                                }
+                                return Ok(delta_stats);
+                            }
                         }
                     }
                 }
