@@ -214,7 +214,7 @@ pub fn extract_inline_modifiers(input: &str) -> InlineModifiers {
                         }
                     }
                 }
-                "mtime" | "days" | "since" if !val_clean.is_empty() => {
+                "mtime" | "days" | "since" | "after" if !val_clean.is_empty() => {
                     if let Some(cutoff) = parse_mtime_cutoff(val_clean) {
                         mods.min_mtime = Some(cutoff);
                         continue;

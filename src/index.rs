@@ -4931,7 +4931,8 @@ fn version_stage_adjustment(fname_stem: &str) -> f64 {
         || low.ends_with("-copy")
         || low.ends_with("_copy")
         || low.contains(" - copy")
-        || trimmed.contains("副本");
+        || trimmed.contains("副本")
+        || trimmed.ends_with("备份");
     if has_paren_copy || has_copy_word {
         adj += 1.8;
     }

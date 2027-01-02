@@ -44,6 +44,11 @@ pub fn normalize_cjk_phrases(text: &str) -> std::borrow::Cow<'_, str> {
         ("硬碟", "硬盘"),
         ("視訊", "视频"),
         ("音訊", "音频"),
+        ("帳戶", "账户"),
+        ("帳目", "账目"),
+        ("台帳", "台账"),
+        ("對帳", "对账"),
+        ("報帳", "报账"),
     ];
     let mut out: Option<String> = None;
     for &(from, to) in PHRASES {
@@ -875,7 +880,97 @@ pub fn fts_tokens(text: &str) -> String {
         &mut prev_ended_cjk,
         &mut saw_separator_since_cjk,
     );
+
+    // Emit collapsed tokens for Chinese official letter-spaced headings (分散对齐), e.g.
+    // `提 醒 函`, `通  知`, `纪 检 监 察`, or `关于...工作的通  知`, without weakening `xbk`
+    // barriers across punctuation, newlines, or multi-char table columns (`2025年 会场`).
+    append_spaced_cjk_heading_tokens(&norm_text, &mut out);
+
     out.join(" ")
+}
+
+fn append_spaced_cjk_heading_tokens(norm_text: &str, out: &mut Vec<String>) {
+    if norm_text.is_ascii() {
+        return;
+    }
+    let is_horiz_space = |c: char| c == ' ' || c == '\u{3000}';
+    for line in norm_text.lines() {
+        let chars: Vec<char> = line.nfkc().collect();
+        let n = chars.len();
+        let mut i = 0usize;
+        while i < n {
+            if !is_cjk(chars[i]) {
+                i += 1;
+                continue;
+            }
+            // Measure current contiguous CJK run
+            let run_start = i;
+            while i < n && is_cjk(chars[i]) {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            // Check if followed by 1..=2 horizontal spaces and a SINGLE CJK char
+            let mut sp = 0usize;
+            while i + sp < n && is_horiz_space(chars[i + sp]) {
+                sp += 1;
+            }
+            if !(1..=2).contains(&sp) || i + sp >= n || !is_cjk(chars[i + sp]) {
+                continue;
+            }
+            // Verify the next CJK run is a single character (distinguishing `通  知` / `提 醒 函`
+            // from two-word table columns like `2025年 会场`).
+            let next_start = i + sp;
+            let mut next_end = next_start;
+            while next_end < n && is_cjk(chars[next_end]) {
+                next_end += 1;
+            }
+            if next_end - next_start != 1 {
+                continue;
+            }
+
+            // Collect the full letter-spaced CJK sequence:
+            // - if `run_len == 1`: take `chars[run_start]` + all chained `[1..=2 spaces][single CJK]`
+            // - if `run_len >= 2`: take the trailing char `chars[i - 1]` (e.g. `通` in `工作的通  知`)
+            //   plus all chained `[1..=2 spaces][single CJK]`, ONLY when the chain terminates cleanly
+            //   (end-of-line or non-CJK punctuation).
+            let mut collapsed = String::new();
+            let seed_ch = if run_len == 1 {
+                chars[run_start]
+            } else {
+                chars[i - 1]
+            };
+            collapsed.push(normalize_cjk_char(seed_ch));
+            collapsed.push(normalize_cjk_char(chars[next_start]));
+
+            let mut cur = next_end;
+            while cur < n {
+                let mut sp2 = 0usize;
+                while cur + sp2 < n && is_horiz_space(chars[cur + sp2]) {
+                    sp2 += 1;
+                }
+                if !(1..=2).contains(&sp2) || cur + sp2 >= n || !is_cjk(chars[cur + sp2]) {
+                    break;
+                }
+                let s2 = cur + sp2;
+                let mut e2 = s2;
+                while e2 < n && is_cjk(chars[e2]) {
+                    e2 += 1;
+                }
+                if e2 - s2 != 1 {
+                    break;
+                }
+                collapsed.push(normalize_cjk_char(chars[s2]));
+                cur = e2;
+            }
+
+            let collapsed_len = collapsed.chars().count();
+            if (2..=12).contains(&collapsed_len) {
+                out.push("xbk".to_string());
+                out.extend(crate::cjk_seg::segment_cjk_for_fts(&collapsed));
+            }
+            i = cur;
+        }
+    }
 }
 
 /// Emits segmented CJK sub-phrase pinyin initials & full-spellings for a single CJK run

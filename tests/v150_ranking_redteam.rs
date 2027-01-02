@@ -1,7 +1,8 @@
-//! WispSeek v0.3.15 Independent Red-Team Ranking Adversarial Suite.
+//! WispSeek Independent Red-Team Ranking & Recall Adversarial Suite (40 Cases).
 //!
-//! 19 high-difficulty adversarial ranking, recall, pagination, multi-format, and MCP
-//! test cases grounded in real Chinese SOE / government office document workflows.
+//! 40 high-difficulty adversarial ranking, recall, pagination, multi-format, and MCP
+//! test cases grounded in real Chinese SOE / government office document workflows
+//! (original 19 ranking red-team cases + 21 expanded Chinese office recall/noise/edge cases).
 //!
 //! Run:
 //!   `cargo test --test v150_ranking_redteam -- --nocapture`
@@ -1842,6 +1843,869 @@ fn redteam_19_mcp_batch_search_dedup_and_token_budget_truncation() {
         batch.estimated_tokens <= budget + 150,
         "RT19 FAIL: batch estimated_tokens ({}) grossly exceeded requested total_max_tokens ({budget})!",
         batch.estimated_tokens
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ============================================================================
+// Expanded Red-Team Suite: Cases 20..40 (21 High-Difficulty Chinese Office Scenarios)
+// ============================================================================
+
+/// Case 20: Same-stem 6-revision ladder (`初稿` -> `v1` -> `v2` -> `v3修订版` -> `定稿` -> `终稿`)
+/// must rank `终稿`/`定稿` above `v1`/`初稿` even if `初稿` was recently touched.
+#[test]
+fn redteam_20_same_stem_multiversion_date_and_rev_ladder() {
+    let root = unique_temp_dir("rt20");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    let body = "丹东港集团2026年集装箱泊位智能化改造专项实施方案及年度预算分解表。";
+    let files = [
+        ("泊位改造方案_20250301初稿.txt", 1.0),
+        ("泊位改造方案_v1.txt", 30.0),
+        ("泊位改造方案_v2.txt", 20.0),
+        ("泊位改造方案_v3修订版.txt", 15.0),
+        ("泊位改造方案_定稿.txt", 10.0),
+        ("泊位改造方案_终稿.txt", 10.0),
+    ];
+    for (name, _) in &files {
+        fs::write(corpus.join(name), body).expect("write rev");
+    }
+
+    let db = root.join("rt20.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+    drop(store);
+
+    let now = now_secs();
+    for (name, days_ago) in &files {
+        set_db_mtime(&db, &corpus.join(name), now - days_ago * 86_400.0);
+    }
+
+    let store = open_store(&db, &root);
+    let res = store.search("泊位改造方案", 10, 0).expect("search");
+    println!("RT20: {}", format_ranked(&res.hits));
+    assert_eq!(res.total, 6);
+    let top2: Vec<String> = res.hits.iter().take(2).map(hit_name).collect();
+    assert!(
+        top2.iter().any(|n| n.contains("终稿")) && top2.iter().any(|n| n.contains("定稿")),
+        "RT20 FAIL: 终稿/定稿 must hold top 2 over 初稿/v1, got: {}",
+        format_ranked(&res.hits)
+    );
+    let pos_final = res
+        .hits
+        .iter()
+        .position(|h| hit_name(h).contains("终稿"))
+        .unwrap();
+    let pos_draft = res
+        .hits
+        .iter()
+        .position(|h| hit_name(h).contains("初稿"))
+        .unwrap();
+    assert!(pos_final < pos_draft, "RT20 FAIL: 终稿 must beat 初稿");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 21: Cross-format multi-version family (`.docx` 终稿 vs `.pdf` v2 vs `.wps` 初稿).
+#[test]
+fn redteam_21_cross_format_multiversion_docx_pdf_wps() {
+    let root = unique_temp_dir("rt21");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    let text = "关于2026年港口安全生产专项检查整改台账与闭环销号说明。";
+    write_ooxml_word_doc(&corpus.join("安全检查整改台账_终稿.docx"), &[text]);
+    write_ooxml_word_doc(&corpus.join("安全检查整改台账_初稿.wps"), &[text]);
+    let pdf_bytes = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+5 0 obj << /Length 55 >> stream\nBT /F1 12 Tf 72 720 Td (safety_audit_rt21_marker) Tj ET\nendstream endobj\n\
+xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000241 00000 n \n0000000309 00000 n \n\
+trailer << /Size 6 /Root 1 0 R >>\nstartxref\n414\n%%EOF\n";
+    fs::write(corpus.join("安全检查整改台账_v2.pdf"), pdf_bytes).expect("write pdf");
+
+    let db = root.join("rt21.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let res = store.search("安全检查整改台账", 10, 0).expect("search");
+    println!("RT21: {}", format_ranked(&res.hits));
+    assert_eq!(
+        res.total, 3,
+        "all 3 formats (.docx/.pdf/.wps) must be recalled"
+    );
+    assert_eq!(
+        hit_name(&res.hits[0]),
+        "安全检查整改台账_终稿.docx",
+        "RT21 FAIL: 终稿.docx must rank #1"
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 22: Traditional/Simplified mixed body & query bidirectional equivalence.
+#[test]
+fn redteam_22_traditional_simplified_mixed_body_and_query() {
+    let root = unique_temp_dir("rt22");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("简体审查报告.txt"),
+        "集团2026年度财务审计审查报告与预算决算执行情况汇总。",
+    )
+    .expect("write simp");
+    fs::write(
+        corpus.join("繁體廉政資料.txt"),
+        "關於開展財務審計與黨風廉政建設專項監督檢查的實施意見。",
+    )
+    .expect("write trad");
+    fs::write(
+        corpus.join("无关干扰.txt"),
+        "园区绿化养护与夏季防暑降温物资发放通知。",
+    )
+    .expect("write dist");
+
+    let db = root.join("rt22.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let r1 = store
+        .search("審查報告 預算決算", 10, 0)
+        .expect("trad query");
+    println!("RT22a (trad->simp): {}", format_ranked(&r1.hits));
+    assert_eq!(r1.total, 1);
+    assert_eq!(hit_name(&r1.hits[0]), "简体审查报告.txt");
+
+    let r2 = store
+        .search("财务审计 党风廉政", 10, 0)
+        .expect("simp query");
+    println!("RT22b (simp->trad): {}", format_ranked(&r2.hits));
+    assert_eq!(r2.total, 1);
+    assert_eq!(hit_name(&r2.hits[0]), "繁體廉政資料.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 23: Official red-head document headers with inserted spaces between CJK characters
+/// (e.g. `提 醒 函`, `通  知`) — very common in Chinese SOE/government documents.
+#[test]
+fn redteam_23_spaced_official_doc_title_and_header() {
+    let root = unique_temp_dir("rt23");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("红头文件2026年第12号.txt"),
+        "中共丹东港口集团有限公司纪律检查委员会文件\n\n提 醒 函\n\n关于加强节前廉洁自律工作的通  知\n请各部门严格落实中央八项规定精神。",
+    )
+    .expect("write spaced header");
+    fs::write(
+        corpus.join("普通日常记录.txt"),
+        "今日食堂菜谱与班车发车时刻表调整安排。",
+    )
+    .expect("write dist");
+
+    let db = root.join("rt23.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let r1 = store.search("提醒函", 10, 0).expect("search 提醒函");
+    let r2 = store.search("通知", 10, 0).expect("search 通知");
+    println!(
+        "RT23: 提醒函={} | 通知={}",
+        format_ranked(&r1.hits),
+        format_ranked(&r2.hits)
+    );
+    assert!(
+        r1.hits
+            .iter()
+            .any(|h| hit_name(h) == "红头文件2026年第12号.txt"),
+        "RT23 FAIL: spaced official header `提 醒 函` was not recalled by query `提醒函`!"
+    );
+    assert!(
+        r2.hits
+            .iter()
+            .any(|h| hit_name(h) == "红头文件2026年第12号.txt"),
+        "RT23 FAIL: spaced official header `通  知` was not recalled by query `通知`!"
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 24: Fullwidth/halfwidth digits and official Chinese document serial numbers (`〔2026〕18号`).
+#[test]
+fn redteam_24_fullwidth_digits_and_document_number_recall() {
+    let root = unique_temp_dir("rt24");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("发文登记2026.txt"),
+        "文号：丹港纪发〔２０２６〕１８号\n合同编号：ＨＴ－２０２６－０８９\n事由：专项监督检查通报。",
+    )
+    .expect("write fullwidth");
+
+    let db = root.join("rt24.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let r1 = store.search("2026 18号", 10, 0).expect("search doc num");
+    let r2 = store.search("HT-2026-089", 10, 0).expect("search contract");
+    println!(
+        "RT24: doc_num={} | contract={}",
+        format_ranked(&r1.hits),
+        format_ranked(&r2.hits)
+    );
+    assert_eq!(
+        r1.total, 1,
+        "NFKC must recall fullwidth digits ２０２６ / １８"
+    );
+    assert_eq!(
+        r2.total, 1,
+        "NFKC must recall fullwidth ASCII ＨＴ－２０２６－０８９"
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 25: Extreme backup sea — 820 WPS auto-backup files flooding past `RERANK_WINDOW` (800)
+/// must NEVER crowd out a real working document.
+#[test]
+fn redteam_25_backup_sea_820_wps_auto_backups_buried_real_doc() {
+    let root = unique_temp_dir("rt25");
+    let work = root.join("正式材料");
+    let wps_bak = root.join("kingsoft").join("office6").join("backup");
+    fs::create_dir_all(&work).expect("mkdir work");
+    fs::create_dir_all(&wps_bak).expect("mkdir bak");
+
+    for i in 0..820 {
+        fs::write(
+            wps_bak.join(format!("自动备份_{i:04}.txt")),
+            "党风廉政建设责任制考核细则 党风廉政 考核细则 党风廉政 考核细则 自动保存副本。",
+        )
+        .expect("write bak");
+    }
+    fs::write(
+        work.join("党风廉政考核细则.txt"),
+        "丹东港2026年度党风廉政建设责任制考核细则正式印发稿。",
+    )
+    .expect("write real");
+
+    let db = root.join("rt25.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let res = store.search("党风廉政 考核细则", 10, 0).expect("search");
+    println!(
+        "RT25 (total={}): {}",
+        res.total,
+        format_ranked(&res.hits[..res.hits.len().min(3)])
+    );
+    assert!(res.total >= 821);
+    assert_eq!(
+        hit_name(&res.hits[0]),
+        "党风廉政考核细则.txt",
+        "RT25 FAIL: real working doc crowded out by 820 WPS backups!"
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 26: WeChat duplicate chain (`(1)`, `(2)`, `(3)`) vs clean working directory copy.
+#[test]
+fn redteam_26_wechat_duplicate_chain_with_numeric_suffixes() {
+    let root = unique_temp_dir("rt26");
+    let work = root.join("部门归档");
+    let wc = root
+        .join("xwechat_files")
+        .join("msg")
+        .join("file")
+        .join("2026-12");
+    fs::create_dir_all(&work).expect("mkdir work");
+    fs::create_dir_all(&wc).expect("mkdir wc");
+
+    let body = "关于2026年第四季度集装箱装卸效率提升分析报告全文内容。";
+    fs::write(work.join("装卸效率分析报告.txt"), body).expect("write work");
+    for name in [
+        "装卸效率分析报告.txt",
+        "装卸效率分析报告(1).txt",
+        "装卸效率分析报告(2).txt",
+        "装卸效率分析报告（3）.txt",
+    ] {
+        fs::write(wc.join(name), body).expect("write wc");
+    }
+
+    let db = root.join("rt26.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+    drop(store);
+
+    let now = now_secs();
+    set_db_mtime(
+        &db,
+        &work.join("装卸效率分析报告.txt"),
+        now - 15.0 * 86_400.0,
+    );
+    set_db_mtime(&db, &wc.join("装卸效率分析报告（3）.txt"), now - 60.0);
+
+    let store = open_store(&db, &root);
+    let res = store.search("装卸效率分析报告", 10, 0).expect("search");
+    println!("RT26: {}", format_ranked(&res.hits));
+    assert!(
+        res.hits[0].path.contains("部门归档"),
+        "RT26 FAIL: clean working folder copy must beat newer WeChat `(3)` duplicate!"
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 27: Pinyin initials recall across 5 multi-word Chinese office filenames.
+#[test]
+fn redteam_27_pinyin_initials_multi_word_office_filenames() {
+    let root = unique_temp_dir("rt27");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    let files = [
+        ("丹东港发展规划.txt", "ddg"),
+        ("招标采购管理办法.txt", "zbcg"),
+        ("安全生产责任清单.txt", "aqsc"),
+        ("纪检审理工作手册.txt", "jjsl"),
+        ("年度总结汇报材料.txt", "ndzj"),
+    ];
+    for (name, _) in &files {
+        fs::write(corpus.join(name), "正文不包含任何拼音字母内容。").expect("write");
+    }
+
+    let db = root.join("rt27.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    for (expected, initials) in &files {
+        let res = store.search(initials, 5, 0).expect("search initials");
+        assert!(
+            res.hits.first().is_some_and(|h| hit_name(h) == *expected),
+            "RT27 FAIL: pinyin initials '{initials}' expected '{expected}' at #1, got: {}",
+            format_ranked(&res.hits)
+        );
+    }
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 28: Mixed query combining full Pinyin filename + Chinese body keyword.
+#[test]
+fn redteam_28_pinyin_full_spelling_plus_body_keyword() {
+    let root = unique_temp_dir("rt28");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("预算管理办法.txt"),
+        "本办法明确了2026年审批流程与季度决算核销标准。",
+    )
+    .expect("write target");
+    fs::write(
+        corpus.join("考勤管理办法.txt"),
+        "本办法明确了2026年审批流程与请假休假规则。",
+    )
+    .expect("write dist");
+
+    let db = root.join("rt28.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let res = store.search("yusuan 审批流程", 10, 0).expect("search");
+    println!("RT28: {}", format_ranked(&res.hits));
+    assert_eq!(res.total, 1);
+    assert_eq!(hit_name(&res.hits[0]), "预算管理办法.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 29: CJK cross-clause & cross-line anti-noise boundary (zero false matches).
+#[test]
+fn redteam_29_cjk_cross_clause_anti_noise_boundary() {
+    let root = unique_temp_dir("rt29");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("真年会.txt"),
+        "公司定于本月底举办2026年年会盛典。",
+    )
+    .expect("w1");
+    fs::write(
+        corpus.join("跨逗号噪音.txt"),
+        "2025年，会上重点强调了安全责任。",
+    )
+    .expect("w2");
+    fs::write(
+        corpus.join("跨换行噪音.txt"),
+        "截至2025年\n会场布置全部完成。",
+    )
+    .expect("w3");
+    fs::write(
+        corpus.join("跨词界噪音.txt"),
+        "预计明年会继续加大研发投入。",
+    )
+    .expect("w4");
+
+    fs::write(corpus.join("真港口.txt"), "丹东港口集装箱吞吐量再创新高。").expect("w5");
+    fs::write(
+        corpus.join("跨句号单字噪音.txt"),
+        "货轮抵达本港。口岸查验顺利完成。",
+    )
+    .expect("w6");
+
+    let db = root.join("rt29.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let r1 = store.search("年会", 10, 0).expect("search 年会");
+    println!("RT29a (年会): {}", format_ranked(&r1.hits));
+    assert_eq!(
+        r1.total,
+        1,
+        "RT29a FAIL: 年会 leaked noise docs: {}",
+        format_ranked(&r1.hits)
+    );
+    assert_eq!(hit_name(&r1.hits[0]), "真年会.txt");
+
+    let r2 = store.search("港口", 10, 0).expect("search 港口");
+    println!("RT29b (港口): {}", format_ranked(&r2.hits));
+    assert_eq!(
+        r2.total,
+        1,
+        "RT29b FAIL: 港口 leaked cross-sentence noise: {}",
+        format_ranked(&r2.hits)
+    );
+    assert_eq!(hit_name(&r2.hits[0]), "真港口.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 30: 3-4 character CJK proper nouns & compound idioms must reject scattered single chars.
+#[test]
+fn redteam_30_cjk_compound_substring_precision() {
+    let root = unique_temp_dir("rt30");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("纪检监察专报.txt"),
+        "围绕纪检监察工作高质量发展与安全生产责任制落实情况形成专报。",
+    )
+    .expect("write exact");
+    fs::write(
+        corpus.join("散字干扰.txt"),
+        "本世纪的体检报告显示需要加强监督观察，确保设备安全并控制生产成本，落实岗位责任与规章制度。",
+    )
+    .expect("write scatter");
+
+    let db = root.join("rt30.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let r1 = store.search("纪检监察", 10, 0).expect("s1");
+    let r2 = store.search("安全生产责任制", 10, 0).expect("s2");
+    assert_eq!(r1.total, 1);
+    assert_eq!(hit_name(&r1.hits[0]), "纪检监察专报.txt");
+    assert_eq!(r2.total, 1);
+    assert_eq!(hit_name(&r2.hits[0]), "纪检监察专报.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 31: Queries containing Chinese book-title marks `《》` and quotes `“”`.
+#[test]
+fn redteam_31_chinese_punctuation_and_book_title_marks() {
+    let root = unique_temp_dir("rt31");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("整治通知.txt"),
+        "现印发《关于开展专项整治的通知》，请严格落实“三重一大”决策制度。",
+    )
+    .expect("write");
+
+    let db = root.join("rt31.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let r1 = store
+        .search("《关于开展专项整治的通知》", 10, 0)
+        .expect("s1");
+    let r2 = store.search("“三重一大”", 10, 0).expect("s2");
+    assert_eq!(
+        r1.total, 1,
+        "book-title marks must not break query compilation"
+    );
+    assert_eq!(r2.total, 1, "curly quotes must not break query compilation");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 32: Disguised ERP HTML `.xls` + `.docx` renamed to `.DOC`
+/// recalled cleanly and ranked above backup noise.
+#[test]
+fn redteam_32_disguised_office_html_xls_and_zip_doc_in_ranking() {
+    let root = unique_temp_dir("rt32");
+    let work = root.join("财务导出");
+    let bak = root.join("backup");
+    fs::create_dir_all(&work).expect("mkdir work");
+    fs::create_dir_all(&bak).expect("mkdir bak");
+
+    fs::write(
+        work.join("应收账款台账.xls"),
+        "<html><body><table><tr><td>丹东港客户回款核对明细</td><td>rt32_disguised_token</td></tr></table></body></html>",
+    )
+    .expect("write html xls");
+    write_ooxml_word_doc(
+        &work.join("回款核对说明.DOC"),
+        &["丹东港客户回款核对明细 rt32_disguised_token 正式签报版。"],
+    );
+    fs::write(
+        bak.join("旧备份.txt"),
+        "丹东港客户回款核对明细 rt32_disguised_token 历史备份。",
+    )
+    .expect("write bak");
+
+    let db = root.join("rt32.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let res = store.search("rt32_disguised_token", 10, 0).expect("search");
+    println!("RT32: {}", format_ranked(&res.hits));
+    assert_eq!(res.total, 3);
+    assert!(
+        !res.hits[0].path.contains("backup"),
+        "RT32 FAIL: backup copy beat disguised real Office files!"
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 33: Nested Chinese `.zip` archive vs working folder real doc.
+#[test]
+fn redteam_33_archive_nested_chinese_gbk_and_utf8_zip() {
+    let root = unique_temp_dir("rt33");
+    let work = root.join("正式文库");
+    let bak = root.join("backup");
+    fs::create_dir_all(&work).expect("mkdir work");
+    fs::create_dir_all(&bak).expect("mkdir bak");
+
+    fs::write(
+        work.join("港口防汛预案.txt"),
+        "丹东港2026年防汛抗台抢险救灾应急预案全文。",
+    )
+    .expect("write work");
+
+    let zip_path = bak.join("历史归档.zip");
+    {
+        let f = File::create(&zip_path).expect("create zip");
+        let mut z = ZipWriter::new(f);
+        z.start_file("防汛预案附件.txt", SimpleFileOptions::default())
+            .expect("start");
+        z.write_all("丹东港2026年防汛抗台抢险救灾应急预案全文。".as_bytes())
+            .expect("write");
+        z.finish().expect("finish");
+    }
+
+    let db = root.join("rt33.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let res = store.search("防汛抗台 应急预案", 10, 0).expect("search");
+    println!("RT33: {}", format_ranked(&res.hits));
+    assert_eq!(
+        res.total, 2,
+        "both working doc and zip member must be recalled"
+    );
+    assert_eq!(hit_name(&res.hits[0]), "港口防汛预案.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 34: Combined inline modifiers (`ext:docx path:财务部 after:2026-01-01`).
+#[test]
+fn redteam_34_inline_modifiers_ext_path_date_combo() {
+    let root = unique_temp_dir("rt34");
+    let fin = root.join("财务部");
+    let hr = root.join("人事部");
+    fs::create_dir_all(&fin).expect("mkdir fin");
+    fs::create_dir_all(&hr).expect("mkdir hr");
+
+    let p_ok = fin.join("2026预算审批.docx");
+    let p_old = fin.join("2024预算审批.docx");
+    let p_ext = fin.join("2026预算审批.md");
+    let p_dir = hr.join("2026预算审批.docx");
+    write_ooxml_word_doc(&p_ok, &["年度预算审批通过记录"]);
+    write_ooxml_word_doc(&p_old, &["年度预算审批通过记录"]);
+    fs::write(&p_ext, "年度预算审批通过记录").expect("write md");
+    write_ooxml_word_doc(&p_dir, &["年度预算审批通过记录"]);
+
+    let db = root.join("rt34.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+    drop(store);
+
+    set_db_mtime(&db, &p_ok, 1_780_272_000.0);
+    set_db_mtime(&db, &p_ext, 1_780_272_000.0);
+    set_db_mtime(&db, &p_dir, 1_780_272_000.0);
+    set_db_mtime(&db, &p_old, 1_717_200_000.0);
+
+    let store = open_store(&db, &root);
+    let res = store
+        .search("ext:docx path:财务部 after:2026-01-01 预算审批", 10, 0)
+        .expect("inline filter");
+    println!("RT34: {}", format_ranked(&res.hits));
+    assert_eq!(res.total, 1);
+    assert_eq!(hit_name(&res.hits[0]), "2026预算审批.docx");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 35: Complex boolean `(丹东港 | 营口港) (预算 | 决算) -草稿 -废止`.
+#[test]
+fn redteam_35_boolean_parentheses_or_not_precedence() {
+    let root = unique_temp_dir("rt35");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("营口港决算正式版.txt"),
+        "营口港2026年财务决算正式批复。",
+    )
+    .expect("w1");
+    fs::write(
+        corpus.join("丹东港预算草稿.txt"),
+        "丹东港2026年预算编制草稿，待修订。",
+    )
+    .expect("w2");
+    fs::write(
+        corpus.join("丹东港预算废止.txt"),
+        "丹东港旧预算办法已废止。",
+    )
+    .expect("w3");
+    fs::write(
+        corpus.join("大连港预算正式.txt"),
+        "大连港2026年预算正式版。",
+    )
+    .expect("w4");
+
+    let db = root.join("rt35.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let res = store
+        .search("(丹东港 | 营口港) (预算 | 决算) -草稿 -废止", 10, 0)
+        .expect("bool search");
+    println!("RT35: {}", format_ranked(&res.hits));
+    assert_eq!(res.total, 1);
+    assert_eq!(hit_name(&res.hits[0]), "营口港决算正式版.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 36: Regex matching Chinese official document numbers and contract IDs across formats.
+#[test]
+fn redteam_36_regex_chinese_doc_number_and_contract_id() {
+    let root = unique_temp_dir("rt36");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    write_ooxml_word_doc(
+        &corpus.join("红头文号.docx"),
+        &["丹港纪发〔2026〕19号 关于开展专项审计的通知"],
+    );
+    fs::write(
+        corpus.join("合同台账.txt"),
+        "主合同编号：HT-2026-0451，签约金额 520 万元。",
+    )
+    .expect("write");
+    fs::write(corpus.join("无关编号.txt"), "普通序号 2024-001").expect("write dist");
+
+    let db = root.join("rt36.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let rx_filter = SearchFilter {
+        regex_mode: true,
+        ..SearchFilter::default()
+    };
+    let r1 = store
+        .search_filtered(r"丹港[纪党]发〔202[56]〕\d+号", 10, 0, &rx_filter)
+        .expect("rx1");
+    let r2 = store
+        .search_filtered(r"HT-2026-\d{4}", 10, 0, &rx_filter)
+        .expect("rx2");
+    assert_eq!(r1.total, 1);
+    assert_eq!(hit_name(&r1.hits[0]), "红头文号.docx");
+    assert_eq!(r2.total, 1);
+    assert_eq!(hit_name(&r2.hits[0]), "合同台账.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 37: Full duplicate-copy suffix matrix (`(1)`, `（2）`, `- 副本`, `_copy`, `备份`)
+/// must rank clean original strictly `#1`.
+#[test]
+fn redteam_37_duplicate_copy_suffix_variants_all_forms() {
+    let root = unique_temp_dir("rt37");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    let body = "关于2026年集装箱码头设备维护保养年度框架合同协议书。";
+    let names = [
+        "框架合同.txt",
+        "框架合同 (1).txt",
+        "框架合同（2）.txt",
+        "框架合同 - 副本.txt",
+        "框架合同_copy.txt",
+        "框架合同备份.txt",
+    ];
+    for name in &names {
+        fs::write(corpus.join(name), body).expect("write");
+    }
+
+    let db = root.join("rt37.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+    drop(store);
+
+    let now = now_secs();
+    for (idx, name) in names.iter().enumerate() {
+        set_db_mtime(&db, &corpus.join(name), now - (10.0 - idx as f64) * 3600.0);
+    }
+
+    let store = open_store(&db, &root);
+    let res = store.search("框架合同", 10, 0).expect("search");
+    println!("RT37: {}", format_ranked(&res.hits));
+    assert_eq!(res.total, 6);
+    assert_eq!(
+        hit_name(&res.hits[0]),
+        "框架合同.txt",
+        "RT37 FAIL: clean original must rank #1 over all duplicate suffix forms!"
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 38: Deep 6-level Chinese directory tree with long Chinese filenames & spaces/brackets.
+#[test]
+fn redteam_38_deep_nested_chinese_folders_and_long_filenames() {
+    let root = unique_temp_dir("rt38");
+    let deep = root
+        .join("2026年度工作资料")
+        .join("纪检监察室")
+        .join("巡察整改专项")
+        .join("第三轮回头看")
+        .join("台账附件")
+        .join("终审归档");
+    fs::create_dir_all(&deep).expect("mkdir deep");
+
+    let long_name = "关于丹东港口集团有限公司2026年度第三轮巡察整改台账销号审核情况说明（经党委会审议通过终稿）.txt";
+    fs::write(
+        deep.join(long_name),
+        "全部36项巡察反馈问题已完成闭环销号并报集团巡察办备案。",
+    )
+    .expect("write deep");
+
+    let db = root.join("rt38.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let res = store
+        .search("巡察整改台账 闭环销号", 10, 0)
+        .expect("search");
+    assert_eq!(res.total, 1);
+    assert_eq!(hit_name(&res.hits[0]), long_name);
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 39: `name_only: true` strictly matches filenames and ignores body-only keyword spam.
+#[test]
+fn redteam_39_name_only_scope_ignores_body_spam() {
+    let root = unique_temp_dir("rt39");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(corpus.join("2026年度内部审计报告.txt"), "简要目录页。").expect("w1");
+    fs::write(corpus.join("日常备忘录.txt"), "审计报告 ".repeat(100)).expect("w2");
+
+    let db = root.join("rt39.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let filter = SearchFilter {
+        name_only: true,
+        ..SearchFilter::default()
+    };
+    let res = store
+        .search_filtered("审计报告", 10, 0, &filter)
+        .expect("name_only search");
+    assert_eq!(res.total, 1);
+    assert_eq!(hit_name(&res.hits[0]), "2026年度内部审计报告.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 40: Typo / variant tolerance boundary:
+/// - Traditional/Simplified CJK variants (`彙報`/`計劃`/`帳戶`) & fullwidth ASCII (`ＫＰＩ`) MUST recall.
+/// - Single-character Chinese typo (`丹东冈` vs `丹东港`) is NOT fuzzy-matched by exact FTS5
+///   (documented architectural boundary — zero silent false positives).
+#[test]
+fn redteam_40_typo_and_variant_tolerance_boundary() {
+    let root = unique_temp_dir("rt40");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("丹东港年度计划汇报.txt"),
+        "丹东港2026年度经营计划汇报与KPI考核指标及银行账户核对。",
+    )
+    .expect("write");
+
+    let db = root.join("rt40.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    assert_eq!(store.search("計劃 彙報", 5, 0).expect("trad").total, 1);
+    assert_eq!(store.search("ＫＰＩ 帳戶", 5, 0).expect("fw").total, 1);
+
+    let typo_res = store.search("丹东冈", 5, 0).expect("typo query");
+    println!("RT40 exact FTS5 typo `丹东冈` -> total={}", typo_res.total);
+    assert_eq!(
+        typo_res.total, 0,
+        "exact FTS5 does not perform fuzzy CJK edit-distance on single-char typos"
     );
 
     drop(store);
