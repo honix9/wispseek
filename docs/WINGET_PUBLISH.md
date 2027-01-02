@@ -45,52 +45,75 @@ Remove-Item $tmp -Force
 
 ---
 
-## 三、向 `microsoft/winget-pkgs` 提交 PR（两种方式任选其一）
+## 三、向 `microsoft/winget-pkgs` 提交 PR（一键可执行清单）
 
-### 方式 A：使用微软官方 `wingetcreate`（最快，推荐）
+本仓库已提供自动化预检与提交流水线脚本 [`scripts/submit-winget-pr.ps1`](../scripts/submit-winget-pr.ps1)，自动串联 **`winget validate` → 线上安装包实测下载校验 SHA-256 → 生成 PR 标题/描述或直接提交**。
+
+### Step 0：一键预检（随时可跑，零副作用）
+```powershell
+.\scripts\submit-winget-pr.ps1 -Version 0.4.0 -DryRun
+```
+
+### 方式 A：使用微软官方 `wingetcreate` 一键提 PR（推荐，最省事）
 
 1. 安装 `Microsoft.WingetCreate`：
    ```powershell
    winget install Microsoft.WingetCreate
    ```
-2. 准备具备 `public_repo` 权限的 GitHub Personal Access Token，执行一键提交：
+2. 准备具备 `public_repo` 权限的 GitHub Personal Access Token 并执行：
    ```powershell
-   wingetcreate submit --token <YOUR_GITHUB_PAT> packaging\winget\manifests\w\WispSeek\WispSeek\0.4.0
+   $env:GITHUB_TOKEN = "<YOUR_GITHUB_PAT>"
+   .\scripts\submit-winget-pr.ps1 -Version 0.4.0 -UseWingetCreate
    ```
 3. 后续发布新版本（如 `0.4.1`）时，直接更新清单并提 PR：
    ```powershell
    wingetcreate update WispSeek.WispSeek `
      -v 0.4.1 `
      -u https://github.com/honix9/wispseek/releases/download/v0.4.1/WispSeek-Setup-0.4.1-x64-Full.exe `
-     -s --token <YOUR_GITHUB_PAT>
+     -s --token $env:GITHUB_TOKEN
    ```
 
-### 方式 B：手动 Fork + Git PR（不依赖外部 CLI）
+### 方式 B：手动 Fork + 脚本自动建分支推送（不依赖 `wingetcreate`）
 
-1. Fork [`microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs) 到个人 GitHub 账号并克隆到本地：
+1. 浏览器打开 [`https://github.com/microsoft/winget-pkgs`](https://github.com/microsoft/winget-pkgs) 点击右上角 **Fork** 到个人账号（如 `honix9`）。
+2. 执行脚本自动克隆、拷入 4 文件清单、复检 `winget validate`、提交并推送 `wispseek-0.4.0` 分支：
    ```powershell
-   git clone --depth 1 https://github.com/<你的用户名>/winget-pkgs.git
-   cd winget-pkgs
-   git checkout -b wispseek-0.4.0
+   .\scripts\submit-winget-pr.ps1 -Version 0.4.0 -ForkOwner honix9
    ```
-2. 复制本仓库的 4 文件目录到目标路径：
-   ```powershell
-   New-Item -ItemType Directory -Force manifests\w\WispSeek\WispSeek\0.4.0 | Out-Null
-   Copy-Item C:\work\docsift\packaging\winget\manifests\w\WispSeek\WispSeek\0.4.0\* `
-             manifests\w\WispSeek\WispSeek\0.4.0\ -Force
-   ```
-3. 本地复检后提交并推送：
-   ```powershell
-   winget validate --manifest manifests\w\WispSeek\WispSeek\0.4.0
-   git add manifests/w/WispSeek/WispSeek/0.4.0
-   git commit -m "New package: WispSeek.WispSeek version 0.4.0"
-   git push -u origin wispseek-0.4.0
-   ```
-4. 在 GitHub 上向 `microsoft/winget-pkgs` `master` 分支发起 Pull Request，等待 Azure Pipelines 自动沙盒安装验证 + 维护者合并（通常 1–3 个工作日）。
+3. 打开脚本输出的一键 PR 链接（`https://github.com/microsoft/winget-pkgs/compare/master...honix9:wispseek-0.4.0?expand=1`），粘贴下方模板发起 PR。
+4. 首次向 `microsoft/winget-pkgs` 提 PR 时，微软机器人会自动评论一条 CLA 签署链接，点进去用 GitHub 授权一次即可，随后等待 Azure Pipelines 沙盒安装验证 + 维护者合并（通常 1–3 个工作日）。
 
 ---
 
-## 四、常见审核驳回项自检
+## 四、PR 标题与描述模板（直接复制）
+
+**PR Title**：
+```text
+New package: WispSeek.WispSeek version 0.4.0
+```
+
+**PR Description**：
+```markdown
+### Package Summary
+- **PackageIdentifier**: `WispSeek.WispSeek`
+- **PackageVersion**: `0.4.0`
+- **InstallerType**: Inno Setup (`x64`, user scope, silent switches `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`)
+- **InstallerUrl**: https://github.com/honix9/wispseek/releases/download/v0.4.0/WispSeek-Setup-0.4.0-x64-Full.exe
+- **InstallerSha256**: `15383E3E19A9A0F7D2EE0D708F3F2B2BB9AF509868B2D68A9EADF04E137CF41A`
+- **License**: MIT OR Apache-2.0 (open source, Rust + native Win32)
+
+### Pre-Submission Checklist
+- [x] Have you signed the [Contributor License Agreement](https://cla.opensource.microsoft.com/microsoft/winget-pkgs)?
+- [x] Have you checked that there aren't other open [pull requests](https://github.com/microsoft/winget-pkgs/pulls) for the same manifest update/change?
+- [x] This PR only modifies one (1) manifest
+- [x] Have you validated your manifest locally with `winget validate --manifest <path>`?
+- [x] Have you tested your manifest locally with `winget install --manifest <path>`?
+- [x] Does your manifest conform to the [1.6 schema](https://github.com/microsoft/winget-cli/tree/master/schemas/JSON/manifests/v1.6.0)?
+```
+
+---
+
+## 五、常见审核驳回项自检
 
 - **必须用多文件清单**：`microsoft/winget-pkgs` 不再接受单文件 singleton YAML（`packaging/winget/WispSeek.yaml` 仅供本地参考，提 PR 一律用 `manifests/w/WispSeek/WispSeek/<version>/`）。
 - **Installers URL 必须为已公开的正式 Release（非 Draft）** 且与 `InstallerSha256` 完全一致。
