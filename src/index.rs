@@ -849,6 +849,11 @@ impl Store {
         self.worker_exe = Some(exe);
     }
 
+    /// Returns the configured isolated worker executable path, if any.
+    pub fn worker_exe(&self) -> Option<&Path> {
+        self.worker_exe.as_deref()
+    }
+
     /// Overrides the per-file timeout applied to isolated extractor subprocesses.
     pub fn set_subproc_timeout(&mut self, timeout: std::time::Duration) {
         self.subproc_timeout = timeout;
@@ -2196,7 +2201,7 @@ impl Store {
         {
             if (prev_status == STATUS_OK || prev_status == STATUS_SKIPPED)
                 && prev_size == scanned.size as i64
-                && (prev_mtime - scanned.mtime).abs() < 1e-6
+                && (prev_mtime - scanned.mtime).abs() < 1e-7
                 && prev_inode == scanned.inode as i64
             {
                 let routed = route_extractor(&scanned.path);
@@ -2241,6 +2246,34 @@ impl Store {
             );
         }
         Ok(stats)
+    }
+
+    /// Incrementally scans and upserts files under a single newly-created or renamed directory
+    /// subtree (capped at `max_files` so pasting a huge tree never stalls the live watcher).
+    pub fn scan_directory_subtree(
+        &mut self,
+        dir: &Path,
+        max_files: usize,
+    ) -> Result<ScanStats, AppError> {
+        let abs = normalize_path(dir);
+        if !abs.is_dir() {
+            return Ok(ScanStats::default());
+        }
+        let scan_out =
+            scan_roots_with_control(std::slice::from_ref(&abs), &self.scan_config, None, None);
+        let cap = if max_files == 0 { 4_000 } else { max_files };
+        let mut total = ScanStats::default();
+        for file in scan_out.files.into_iter().take(cap) {
+            if let Ok(s) = self.upsert_or_remove_path(&file.path) {
+                total.seen += s.seen;
+                total.indexed += s.indexed;
+                total.updated += s.updated;
+                total.skipped += s.skipped;
+                total.removed += s.removed;
+                total.errors += s.errors;
+            }
+        }
+        Ok(total)
     }
 
     /// Executes a boolean/phrase search query with filename boost, BM25 ranking, and snippets.

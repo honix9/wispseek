@@ -5,7 +5,7 @@
 //! and skips noisy metadata-only flags (`ATTRIBUTES`/`SECURITY`), eliminating the `notify 6.x`
 //! `handle_event` APC spin-loop bug. On Unix/macOS, delegates to `notify::RecommendedWatcher`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -77,13 +77,14 @@ pub struct WatchHandle {
 impl WatchHandle {
     /// Starts watching all configured roots in `store` and spawns the debounced flush worker.
     pub fn start(store: Arc<Mutex<Store>>, config: WatchConfig) -> Result<Self, AppError> {
-        let (roots, scan_cfg) = {
+        let (roots, scan_cfg, inherited_worker) = {
             let mut guard = store.lock().map_err(|_| {
                 AppError::new(ErrorKind::Internal, "store mutex poisoned before watch")
             })?;
             let roots = guard.roots()?;
             let cfg = guard.scan_config_mut().clone();
-            (roots, cfg)
+            let worker = guard.worker_exe().map(|p| p.to_path_buf());
+            (roots, cfg, worker)
         };
 
         let mut watch_targets: Vec<(PathBuf, bool, bool)> = Vec::new();
@@ -106,7 +107,7 @@ impl WatchHandle {
         let worker = thread::Builder::new()
             .name("wispseek-watch-flusher".to_string())
             .spawn(move || {
-                watch_loop(store, rx, stop_bg, paused_bg, config);
+                watch_loop(store, rx, stop_bg, paused_bg, config, inherited_worker);
             })
             .map_err(|err| {
                 AppError::with_source(ErrorKind::Internal, "spawn watcher worker thread", err)
@@ -790,12 +791,23 @@ fn is_transient_temp_path(path: &Path) -> bool {
     )
 }
 
+fn retry_backoff(attempt: u8) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(500),
+        1 => Duration::from_millis(1_100),
+        _ => Duration::from_millis(2_000),
+    }
+}
+
+const MAX_WATCH_RETRIES: u8 = 3;
+
 fn watch_loop(
     store: Arc<Mutex<Store>>,
     rx: mpsc::Receiver<PathBuf>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     config: WatchConfig,
+    inherited_worker: Option<PathBuf>,
 ) {
     #[cfg(windows)]
     unsafe {
@@ -806,6 +818,8 @@ fn watch_loop(
     }
 
     let mut pending: HashSet<PathBuf> = HashSet::new();
+    // Bounded delayed retry map for transient Office/WPS sharing locks & SQLITE_BUSY contention.
+    let mut retry_queue: HashMap<PathBuf, (u8, Instant)> = HashMap::new();
     let mut first_event_at: Option<Instant> = None;
     let mut last_event_at: Option<Instant> = None;
     let mut last_reconcile = Instant::now();
@@ -824,10 +838,11 @@ fn watch_loop(
         .ok()
         .map(|g| g.db_path().to_string())
         .unwrap_or_default();
+    let eff_worker = inherited_worker.or_else(worker_exe_for_watcher);
     let mut bg_store = if !db_path.is_empty() && db_path != ":memory:" {
         Store::open(&db_path).ok().map(|mut s| {
-            if let Some(w) = worker_exe_for_watcher() {
-                s.set_worker_exe(w);
+            if let Some(ref w) = eff_worker {
+                s.set_worker_exe(w.clone());
             }
             s.set_cache_size_kb(1024);
             s.shrink_memory();
@@ -839,6 +854,15 @@ fn watch_loop(
 
     while !stop.load(Ordering::Relaxed) {
         let is_paused = paused.load(Ordering::Relaxed);
+        let next_retry_wait = if !retry_queue.is_empty() && !is_paused {
+            let now = Instant::now();
+            retry_queue
+                .values()
+                .map(|(_, due)| due.saturating_duration_since(now))
+                .min()
+        } else {
+            None
+        };
         let wait_timeout = if !pending.is_empty() && !is_paused {
             let rem_debounce = last_event_at
                 .map(|t| config.debounce.saturating_sub(t.elapsed()))
@@ -847,6 +871,8 @@ fn watch_loop(
                 .map(|t| max_coalesce.saturating_sub(t.elapsed()))
                 .unwrap_or(Duration::ZERO);
             rem_debounce.min(rem_max).min(Duration::from_millis(200))
+        } else if let Some(rw) = next_retry_wait {
+            rw.min(Duration::from_millis(250))
         } else if !pending.is_empty() && is_paused {
             Duration::from_millis(500)
         } else if let Some(interval) = config.reconcile_interval {
@@ -873,6 +899,7 @@ fn watch_loop(
                     continue;
                 }
                 if !is_transient_temp_path(&path) && pending.len() < MAX_PENDING_WATCH_PATHS {
+                    retry_queue.remove(&path);
                     pending.insert(path);
                     let now = Instant::now();
                     if first_event_at.is_none() {
@@ -889,6 +916,21 @@ fn watch_loop(
             continue;
         }
 
+        // Promote any due retries into the batch immediately.
+        let mut due_retries: Vec<(PathBuf, u8)> = Vec::new();
+        if !retry_queue.is_empty() {
+            let now = Instant::now();
+            let ready_keys: Vec<PathBuf> = retry_queue
+                .iter()
+                .filter_map(|(p, (_, due))| if *due <= now { Some(p.clone()) } else { None })
+                .collect();
+            for p in ready_keys {
+                if let Some((attempt, _)) = retry_queue.remove(&p) {
+                    due_retries.push((p, attempt));
+                }
+            }
+        }
+
         let debounce_elapsed = last_event_at
             .map(|t| t.elapsed() >= config.debounce)
             .unwrap_or(false);
@@ -896,15 +938,38 @@ fn watch_loop(
             .map(|t| t.elapsed() >= max_coalesce)
             .unwrap_or(false);
 
-        if !pending.is_empty() && (debounce_elapsed || max_wait_elapsed) {
-            let batch: Vec<PathBuf> = pending.drain().collect();
-            first_event_at = None;
-            last_event_at = None;
-            if let Some(ref mut s) = bg_store {
-                let _ = apply_changed_paths(s, &batch);
+        if (!pending.is_empty() && (debounce_elapsed || max_wait_elapsed))
+            || !due_retries.is_empty()
+        {
+            let mut batch: Vec<(PathBuf, u8)> = Vec::new();
+            if !pending.is_empty() && (debounce_elapsed || max_wait_elapsed) {
+                for p in pending.drain() {
+                    batch.push((p, 0));
+                }
+                first_event_at = None;
+                last_event_at = None;
+            }
+            batch.extend(due_retries);
+
+            let paths_only: Vec<PathBuf> = batch.iter().map(|(p, _)| p.clone()).collect();
+            let attempt_map: HashMap<PathBuf, u8> = batch.into_iter().collect();
+
+            let failed_paths = if let Some(ref mut s) = bg_store {
+                let res = apply_changed_paths_tracking_failures(s, &paths_only);
                 s.shrink_memory();
+                res
             } else if let Ok(mut guard) = store.lock() {
-                let _ = apply_changed_paths(&mut guard, &batch);
+                apply_changed_paths_tracking_failures(&mut guard, &paths_only)
+            } else {
+                paths_only
+            };
+
+            let now = Instant::now();
+            for fp in failed_paths {
+                let prev_attempt = attempt_map.get(&fp).copied().unwrap_or(0);
+                if prev_attempt < MAX_WATCH_RETRIES && retry_queue.len() < 1_000 {
+                    retry_queue.insert(fp, (prev_attempt + 1, now + retry_backoff(prev_attempt)));
+                }
             }
         }
 
@@ -963,23 +1028,17 @@ pub fn is_drive_root(path: &Path) -> bool {
 /// Applies a deduplicated batch of changed/deleted filesystem paths to `store`.
 pub fn apply_changed_paths(store: &mut Store, paths: &[PathBuf]) -> Result<ScanStats, AppError> {
     let mut total = ScanStats::default();
-    let mut need_full_reconcile = false;
-    let has_drive_root = store
-        .roots()
-        .unwrap_or_default()
-        .iter()
-        .any(|r| is_drive_root(r));
+    let mut dir_subtrees: Vec<PathBuf> = Vec::new();
 
     for path in paths {
         if is_transient_temp_path(path) || is_under_excluded_dir(path, store) {
             continue;
         }
-        // Directory renames/deletes can affect many children; trigger a targeted reconcile
-        // for small folder roots, but NEVER trigger a full-drive scan from a single dir tick!
+        // Directory renames/copies/creations: scan ONLY the affected subtree (bounded at 4,000
+        // files) so even full-drive roots (`D:\`) index pasted/renamed folders within seconds
+        // without ever triggering a multi-minute full-drive rescan!
         if path.is_dir() {
-            if !has_drive_root {
-                need_full_reconcile = true;
-            }
+            dir_subtrees.push(path.clone());
             continue;
         }
         let s = store.upsert_or_remove_path(path)?;
@@ -991,8 +1050,8 @@ pub fn apply_changed_paths(store: &mut Store, paths: &[PathBuf]) -> Result<ScanS
         total.errors += s.errors;
     }
 
-    if need_full_reconcile {
-        let s = store.scan()?;
+    for dir in dir_subtrees {
+        let s = store.scan_directory_subtree(&dir, 4_000)?;
         total.seen += s.seen;
         total.indexed += s.indexed;
         total.updated += s.updated;
@@ -1002,6 +1061,39 @@ pub fn apply_changed_paths(store: &mut Store, paths: &[PathBuf]) -> Result<ScanS
     }
 
     Ok(total)
+}
+
+/// Applies changed paths one-by-one and returns any paths that failed transiently (e.g. due to
+/// Office/WPS exclusive sharing locks or SQLITE_BUSY) so `watch_loop` can retry them within 5s.
+fn apply_changed_paths_tracking_failures(store: &mut Store, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut retry = Vec::new();
+    for path in paths {
+        if is_transient_temp_path(path) || is_under_excluded_dir(path, store) {
+            continue;
+        }
+        if path.is_dir() {
+            if store.scan_directory_subtree(path, 4_000).is_err() {
+                retry.push(path.clone());
+            }
+            continue;
+        }
+        match store.upsert_or_remove_path(path) {
+            Ok(stats) => {
+                // If the file still exists on disk but extraction reported an error (common when
+                // Word/Excel/WPS briefly holds an exclusive write lock right after rename/save),
+                // schedule a short delayed retry so the freshly saved document becomes searchable.
+                if stats.errors > 0 && path.is_file() {
+                    retry.push(path.clone());
+                }
+            }
+            Err(_) => {
+                if path.exists() {
+                    retry.push(path.clone());
+                }
+            }
+        }
+    }
+    retry
 }
 
 fn is_under_excluded_dir(path: &Path, store: &mut Store) -> bool {
