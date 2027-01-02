@@ -245,7 +245,30 @@ jobs:
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           github-artifact-id: ${{ needs.build-windows.outputs.windows_artifact_id }}
           wait-for-completion: true
-          output-artifact-directory: release-assets
+          output-artifact-directory: signed-win-out
+
+      - name: Stage & verify Authenticode-signed Windows installers
+        if: steps.sp_cfg.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path signed-win-out)) { throw "SignPath output directory missing" }
+          $outItems = @(Get-ChildItem signed-win-out -File)
+          if ($outItems.Count -eq 1 -and $outItems[0].Extension -eq '.zip' -and $outItems[0].Name -notlike 'WispSeek-*') {
+            Expand-Archive -Path $outItems[0].FullName -DestinationPath signed-win-extracted -Force
+            Copy-Item signed-win-extracted\* release-assets\ -Force
+          } else {
+            Copy-Item signed-win-out\* release-assets\ -Force
+          }
+          $exes = @(Get-ChildItem release-assets -Filter "WispSeek-Setup-*.exe" -File)
+          if ($exes.Count -lt 2) { throw "Expected both Full and Lite installers after SignPath signing" }
+          foreach ($exe in $exes) {
+            $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+            Write-Output "Authenticode [$($exe.Name)]: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature invalid for $($exe.Name): $($sig.Status)"
+            }
+          }
 
       - name: Download Linux release assets (optional)
         continue-on-error: true
