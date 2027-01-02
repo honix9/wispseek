@@ -837,7 +837,7 @@ fn run_scan<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut imp
                 json_mode = true;
                 i += 1;
             }
-            "--roots" => {
+            "--root" | "--roots" => {
                 i += 1;
                 while i < args.len() && !args[i].as_ref().starts_with("--") {
                     roots.push(PathBuf::from(args[i].as_ref()));
@@ -921,7 +921,7 @@ fn run_index<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
                 db_path = Some(PathBuf::from(args[i + 1].as_ref()));
                 i += 2;
             }
-            "--roots" => {
+            "--root" | "--roots" => {
                 i += 1;
                 while i < args.len() && !args[i].as_ref().starts_with("--") {
                     roots.push(PathBuf::from(args[i].as_ref()));
