@@ -801,9 +801,92 @@ pub fn check_for_update(
     check_for_update_with_source(current_version, exe_dir, UpdateSourcePref::Auto)
 }
 
+/// Enforces strict SemVer upgrade monotonicity, blocking version downgrade or replay attacks.
+pub fn verify_version_upgrade(target_version: &str, current_version: &str) -> Result<(), String> {
+    let cur = SemVer::parse(current_version)
+        .ok_or_else(|| format!("当前版本号格式异常：{current_version}"))?;
+    let tgt = SemVer::parse(target_version)
+        .ok_or_else(|| format!("目标版本号格式异常：{target_version}"))?;
+    if !tgt.is_newer_than(&cur) {
+        return Err(format!(
+            "拒绝版本回退或重复安装：目标版本 v{} 不高于当前版本 v{}",
+            target_version.trim_start_matches(['v', 'V']),
+            current_version.trim_start_matches(['v', 'V'])
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies downloaded release artifacts (anti-downgrade, mandatory Ed25519 signature on mirror,
+/// and strict SHA-256 package digest) using `pubkey`. Deletes `part_path` on any verification failure.
+pub fn verify_update_artifacts(
+    info: &ReleaseInfo,
+    current_version: &str,
+    sums_bytes: &[u8],
+    sig_bytes: Option<&[u8]>,
+    part_path: &Path,
+    pubkey: &[u8; 32],
+) -> Result<String, String> {
+    if let Err(err) = verify_version_upgrade(&info.version, current_version) {
+        let _ = fs::remove_file(part_path);
+        return Err(err);
+    }
+
+    let must_verify_sig =
+        info.source == ReleaseSource::GitCode || info.sha256sums_sig_url.is_some();
+    if must_verify_sig {
+        let Some(raw_sig) = sig_bytes else {
+            let _ = fs::remove_file(part_path);
+            return Err(
+                "国内镜像缺少 Ed25519 签名文件（SHA256SUMS.txt.sig），出于安全策略已拒绝更新。"
+                    .to_string(),
+            );
+        };
+        let sig_text = String::from_utf8_lossy(raw_sig);
+        let sig_raw = match parse_sig_hex(&sig_text) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fs::remove_file(part_path);
+                return Err(e);
+            }
+        };
+        if let Err(e) = ed25519_verify_bytes(pubkey, sums_bytes, &sig_raw) {
+            let _ = fs::remove_file(part_path);
+            return Err(e);
+        }
+    }
+
+    let sums_text = String::from_utf8_lossy(sums_bytes);
+    let sums = parse_sha256sums(&sums_text);
+    let expected_hash = match sums
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&info.asset_name))
+        .map(|(_, v)| v.clone())
+    {
+        Some(h) => h,
+        None => {
+            let _ = fs::remove_file(part_path);
+            return Err(format!(
+                "SHA256SUMS.txt 中未找到 {} 的校验值，已中止自动更新。",
+                info.asset_name
+            ));
+        }
+    };
+
+    let actual_hash = sha256_file(part_path)?;
+    if actual_hash != expected_hash {
+        let _ = fs::remove_file(part_path);
+        return Err(format!(
+            "安装包 SHA-256 校验失败，文件可能损坏或被篡改，已自动删除。\n预期：{expected_hash}\n实际：{actual_hash}"
+        ));
+    }
+
+    Ok(actual_hash)
+}
+
 /// Downloads `info.sha256sums_url` (and `SHA256SUMS.txt.sig` for Ed25519 offline verification)
-/// plus `info.asset_url`, verifies signature & SHA-256 strictly, and returns the verified
-/// local package path in `%TEMP%\WispSeek-Update`.
+/// plus `info.asset_url`, verifies anti-downgrade, signature & SHA-256 strictly, and returns
+/// the verified local package path in `%TEMP%\WispSeek-Update`.
 pub fn download_and_verify_update<F>(
     info: &ReleaseInfo,
     current_version: &str,
@@ -813,6 +896,8 @@ pub fn download_and_verify_update<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
+    verify_version_upgrade(&info.version, current_version)?;
+
     let sha_url = info.sha256sums_url.as_deref().ok_or_else(|| {
         "该 Release 缺少 SHA256SUMS.txt 校验文件，为确保安全已中止自动更新，请前往官网手动确认。"
             .to_string()
@@ -827,29 +912,20 @@ where
     // Mandatory Ed25519 signature verification for domestic mirror (and whenever `.sig` is present on GitHub).
     let must_verify_sig =
         info.source == ReleaseSource::GitCode || info.sha256sums_sig_url.is_some();
-    if must_verify_sig {
+    let sig_bytes = if must_verify_sig {
         let sig_url = info.sha256sums_sig_url.as_deref().ok_or_else(|| {
             "国内镜像缺少 Ed25519 签名文件（SHA256SUMS.txt.sig），出于安全策略已拒绝更新。"
                 .to_string()
         })?;
-        let sig_bytes = http_get_bytes(sig_url, "text/plain", current_version, 10_000)?;
-        let sig_text = String::from_utf8_lossy(&sig_bytes);
+        let raw = http_get_bytes(sig_url, "text/plain", current_version, 10_000)?;
+        let sig_text = String::from_utf8_lossy(&raw);
         let sig_raw = parse_sig_hex(&sig_text)?;
+        // Verify signature BEFORE downloading the multi-MB installer binary!
         ed25519_verify_bytes(&RELEASE_VERIFY_PUBKEY, &sums_bytes, &sig_raw)?;
-    }
-
-    let sums_text = String::from_utf8_lossy(&sums_bytes);
-    let sums = parse_sha256sums(&sums_text);
-    let expected_hash = sums
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(&info.asset_name))
-        .map(|(_, v)| v.clone())
-        .ok_or_else(|| {
-            format!(
-                "SHA256SUMS.txt 中未找到 {} 的校验值，已中止自动更新。",
-                info.asset_name
-            )
-        })?;
+        Some(raw)
+    } else {
+        None
+    };
 
     let update_dir = std::env::temp_dir().join("WispSeek-Update");
     fs::create_dir_all(&update_dir).map_err(|e| format!("创建临时更新目录失败：{e}"))?;
@@ -874,13 +950,14 @@ where
         return Err(err);
     }
 
-    let actual_hash = sha256_file(&part_path)?;
-    if actual_hash != expected_hash {
-        let _ = fs::remove_file(&part_path);
-        return Err(format!(
-            "安装包 SHA-256 校验失败，文件可能损坏或被篡改，已自动删除。\n预期：{expected_hash}\n实际：{actual_hash}"
-        ));
-    }
+    let actual_hash = verify_update_artifacts(
+        info,
+        current_version,
+        &sums_bytes,
+        sig_bytes.as_deref(),
+        &part_path,
+        &RELEASE_VERIFY_PUBKEY,
+    )?;
 
     fs::rename(&part_path, &final_path).map_err(|e| format!("保存已校验安装包失败：{e}"))?;
 
@@ -894,7 +971,8 @@ where
 
 /// Applies a SHA-256 verified package:
 /// - Installed editions launch Inno Setup silently (`/VERYSILENT /WISPSEEK_AUTOUPDATE=1`).
-/// - Portable editions atomically swap binaries via `.old` rename and launch the new GUI.
+/// - Portable editions atomically swap binaries via `.old` rename and launch the new GUI,
+///   automatically rolling back from `.old` backups if launching the new executable fails.
 pub fn apply_verified_update(
     pkg: &VerifiedPackage,
     exe_dir: &Path,
@@ -904,9 +982,51 @@ pub fn apply_verified_update(
         Ok(ApplyOutcome::InstallerLaunched)
     } else {
         apply_portable_zip_swap(&pkg.path, exe_dir)?;
-        launch_restarted_portable_gui(exe_dir)?;
+        if let Err(err) = launch_restarted_portable_gui(exe_dir) {
+            let _ = restore_portable_from_old(exe_dir);
+            return Err(format!("{err}（已自动恢复旧版程序）"));
+        }
         Ok(ApplyOutcome::PortableSwapped)
     }
+}
+
+/// Restores all `*.old` backup files in `exe_dir` back to their original paths (atomic rollback)
+/// without ever touching SQLite index databases (`*.db`, `*.db-wal`, `*.db-shm`).
+pub fn restore_portable_from_old(exe_dir: &Path) -> Result<usize, String> {
+    let mut restored = 0usize;
+    let rd = fs::read_dir(exe_dir).map_err(|e| format!("读取安装目录失败：{e}"))?;
+    for entry in rd.flatten() {
+        let old_path = entry.path();
+        if !old_path.is_file() {
+            continue;
+        }
+        let Some(name) = old_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(orig_name) = name
+            .strip_suffix(".old")
+            .or_else(|| name.strip_suffix(".OLD"))
+        else {
+            continue;
+        };
+        if orig_name.is_empty() || is_protected_index_filename(orig_name) {
+            continue;
+        }
+        let dst = exe_dir.join(orig_name);
+        let _ = fs::remove_file(&dst);
+        fs::rename(&old_path, &dst).map_err(|e| format!("回滚恢复 {} 失败：{e}", dst.display()))?;
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+fn is_protected_index_filename(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".db")
+        || low.ends_with(".db-wal")
+        || low.ends_with(".db-shm")
+        || low.ends_with(".sqlite")
+        || low.ends_with(".sqlite3")
 }
 
 /// Cleans up leftover `*.old` files from a prior portable swap and stale temp files.
@@ -997,6 +1117,18 @@ pub fn apply_portable_zip_swap(zip_path: &Path, exe_dir: &Path) -> Result<(), St
 
     let mut files = Vec::new();
     collect_relative_files(&source_root, &source_root, &mut files)?;
+
+    // Never allow a portable update package to overwrite SQLite index databases.
+    for rel in &files {
+        if let Some(fname) = rel.file_name().and_then(|n| n.to_str()) {
+            if is_protected_index_filename(fname) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(format!(
+                    "拒绝覆盖受保护的索引库文件（{fname}），已中止便携版更新。"
+                ));
+            }
+        }
+    }
 
     // Track (target_path, backup_old_path_if_existed) for rollback on error.
     let mut swapped: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
@@ -1638,6 +1770,14 @@ mod transport {
                     writer(&buf[..read_now as usize])?;
                     downloaded = downloaded.saturating_add(read_now as u64);
                     on_progress(downloaded, total_len);
+                }
+
+                if let Some(expected_len) = total_len {
+                    if downloaded < expected_len {
+                        return Err(format!(
+                            "下载不完整：预期 {expected_len} 字节，实际仅接收 {downloaded} 字节（网络中断）"
+                        ));
+                    }
                 }
 
                 return Ok(downloaded);
