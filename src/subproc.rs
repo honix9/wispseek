@@ -3743,7 +3743,7 @@ const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 /// Sanitizes an archive member path against Zip Slip / path traversal (`..`, leading `/` or `\`,
 /// Windows drive prefixes like `C:\...`, UNC paths, and NUL bytes). Returns `None` if unsafe.
 pub fn sanitize_archive_entry_path(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw.contains('\0') {
+    if raw.trim().is_empty() || raw.contains('\0') {
         return None;
     }
     let norm = raw.replace('\\', "/");
@@ -3759,7 +3759,8 @@ pub fn sanitize_archive_entry_path(raw: &str) -> Option<String> {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if seg == ".." || seg.contains(':') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() || trimmed == ".." || seg.contains(':') {
             return None;
         }
         parts.push(seg);
