@@ -10,6 +10,7 @@ pub mod diag;
 pub mod diff;
 pub mod disks;
 pub mod errkind;
+pub mod events;
 pub mod extractor;
 pub mod index;
 pub mod mcp;

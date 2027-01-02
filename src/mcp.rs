@@ -1189,6 +1189,19 @@ fn tool_definitions() -> Value {
                     "error_kind": { "type": "string", "description": "Optional exact error_kind filter (e.g. parse, encrypted, io, ocr_disabled, empty_file, lock_file, unsupported)." }
                 }
             }
+        },
+        {
+            "name": "wispseek_watch_changes",
+            "description": "Resumable read-only file-change subscription stream backed by monotonic cursor (<mtime_ms>:<id>). Pass next_cursor from the previous call to resume seamlessly after reconnects without missing changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_cursor": { "type": "string", "description": "Optional opaque cursor '<mtime_ms>:<id>' returned by a previous call (omit to start from beginning)." },
+                    "limit": { "type": "integer", "description": "Maximum change events per call (1..500, default 50)." },
+                    "ext": { "type": "string", "description": "Optional extension filter (e.g. '.docx')." },
+                    "path_contains": { "type": "string", "description": "Optional case-insensitive path substring filter." }
+                }
+            }
         }
     ])
 }
@@ -1541,10 +1554,34 @@ fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
                 )),
             }
         }
+        "wispseek_watch_changes" => {
+            let since_cursor = args.get("since_cursor").and_then(Value::as_str);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 500))
+                .unwrap_or(50);
+            let ext = args.get("ext").and_then(Value::as_str);
+            let path_contains = args.get("path_contains").and_then(Value::as_str);
+            match crate::events::poll_db_changes_since(
+                store,
+                since_cursor,
+                limit,
+                ext,
+                path_contains,
+            ) {
+                Ok(resp) => tool_ok(json!(resp)),
+                Err(err) => tool_err_structured(StructuredError::new(
+                    "BAD_CURSOR",
+                    err.to_string(),
+                    "请传入上一次 wispseek_watch_changes 返回的 next_cursor（格式 '<mtime_ms>:<id>'），或省略 since_cursor 从头读取。",
+                )),
+            }
+        }
         other => tool_err_structured(StructuredError::new(
             "UNKNOWN_TOOL",
             format!("unknown tool: {other}"),
-            "可用只读工具：wispseek_search、wispseek_search_batch、wispseek_read_excerpt、wispseek_recent_files、wispseek_index_status、wispseek_issue_files。",
+            "可用只读工具：wispseek_search、wispseek_search_batch、wispseek_read_excerpt、wispseek_recent_files、wispseek_index_status、wispseek_issue_files、wispseek_watch_changes。",
         )),
     }
 }
@@ -1593,7 +1630,7 @@ mod tests {
         // 4 responses (notification produces no response)
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "wispseek");
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
         let search_val: Value =
             serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .expect("search json");

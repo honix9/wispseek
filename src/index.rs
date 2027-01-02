@@ -4137,6 +4137,70 @@ impl Store {
         Ok(())
     }
 
+    /// Lists indexed files ordered monotonically by `(CAST(ROUND(mtime * 1000.0) AS INTEGER), id)`
+    /// strictly after `(since_mtime_ms, since_id)` for resumable MCP/Agent change subscriptions.
+    #[allow(clippy::type_complexity)]
+    pub fn list_files_changed_since(
+        &self,
+        since_mtime_ms: i64,
+        since_id: i64,
+        limit: usize,
+        ext: Option<&str>,
+        path_contains: Option<&str>,
+    ) -> Result<Vec<(i64, String, f64, u64, i64)>, AppError> {
+        let mut clauses: Vec<String> = vec![
+            "(CAST(ROUND(mtime * 1000.0) AS INTEGER) > ? OR (CAST(ROUND(mtime * 1000.0) AS INTEGER) = ? AND id > ?))".to_string(),
+        ];
+        let mut params_vec: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(since_mtime_ms),
+            rusqlite::types::Value::Integer(since_mtime_ms),
+            rusqlite::types::Value::Integer(since_id),
+        ];
+        if let Some(e) = ext.map(str::trim).filter(|s| !s.is_empty()) {
+            let dot_ext = if e.starts_with('.') {
+                e.to_ascii_lowercase()
+            } else {
+                format!(".{}", e.to_ascii_lowercase())
+            };
+            clauses.push("LOWER(path) LIKE ?".to_string());
+            params_vec.push(rusqlite::types::Value::Text(format!("%{dot_ext}")));
+        }
+        if let Some(sub) = path_contains.map(str::trim).filter(|s| !s.is_empty()) {
+            clauses.push("INSTR(LOWER(path), ?) > 0".to_string());
+            params_vec.push(rusqlite::types::Value::Text(sub.to_ascii_lowercase()));
+        }
+        params_vec.push(rusqlite::types::Value::Integer(limit.clamp(1, 501) as i64));
+
+        let sql = format!(
+            "SELECT id, path, mtime, size, status FROM files \
+             WHERE {} \
+             ORDER BY CAST(ROUND(mtime * 1000.0) AS INTEGER) ASC, id ASC \
+             LIMIT ?",
+            clauses.join(" AND ")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|err| {
+            AppError::with_source(ErrorKind::Internal, "prepare list_files_changed_since", err)
+        })?;
+        let rows = stmt
+            .query_map(params_from_iter(params_vec.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|err| {
+                AppError::with_source(ErrorKind::Internal, "query list_files_changed_since", err)
+            })?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            out.push(r);
+        }
+        Ok(out)
+    }
+
     /// Lists skipped (`status = 1`) and failed (`status = 2`) files with diagnostic reasons.
     pub fn list_issue_files(&self, limit: usize) -> Result<Vec<IssueFileInfo>, AppError> {
         self.list_issue_files_filtered(limit, None)

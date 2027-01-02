@@ -365,6 +365,31 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
                 Err(err) => (500, error_body("internal", &err.to_string())),
             }
         }
+        ("GET", "/api/events") => {
+            let since_cursor = req.query.get("since_cursor").map(String::as_str);
+            let limit = req
+                .query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|v| v.clamp(1, 500))
+                .unwrap_or(50);
+            let ext = req.query.get("ext").map(String::as_str);
+            let path_contains = req.query.get("path_contains").map(String::as_str);
+            let guard = match store.lock() {
+                Ok(g) => g,
+                Err(_) => return (500, error_body("internal", "store lock poisoned")),
+            };
+            match crate::events::poll_db_changes_since(
+                &guard,
+                since_cursor,
+                limit,
+                ext,
+                path_contains,
+            ) {
+                Ok(resp) => (200, json!(resp)),
+                Err(err) => (400, error_body("bad_cursor", &err.to_string())),
+            }
+        }
         ("GET", "/api/views") => {
             let guard = match store.lock() {
                 Ok(g) => g,
