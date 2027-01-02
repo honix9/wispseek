@@ -11,9 +11,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC,
-    DeleteObject, FillRect, LineTo, MoveToEx, Rectangle, RoundRect, SelectObject, HBITMAP, HDC,
-    HGDIOBJ, PS_SOLID, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, FillRect, LineTo,
+    MoveToEx, Rectangle, RoundRect, SelectObject, HBITMAP, HDC, HGDIOBJ, PS_SOLID, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -498,48 +497,47 @@ impl Drop for Gdip {
     }
 }
 
-/// Fallback rounded rectangle using standard GDI when GDI+ is unavailable.
+use crate::gdi_raii::{OwnedGdiObj, ScopedSelect};
+
+/// Fallback rounded rectangle using standard GDI when GDI+ is unavailable (RAII GDI handles).
 pub unsafe fn gdi_round_rect(hdc: HDC, rc: &RECT, radius: i32, fill_clr: u32, stroke_clr: u32) {
-    let brush = CreateSolidBrush(fill_clr);
-    let pen = CreatePen(PS_SOLID, 1, stroke_clr);
-    let old_b = SelectObject(hdc, brush as HGDIOBJ);
-    let old_p = SelectObject(hdc, pen as HGDIOBJ);
+    let Some(brush) = OwnedGdiObj::solid_brush(fill_clr) else {
+        return;
+    };
+    let Some(pen) = OwnedGdiObj::pen(PS_SOLID, 1, stroke_clr) else {
+        return;
+    };
+    let _sel_b = ScopedSelect::new(hdc, brush.raw());
+    let _sel_p = ScopedSelect::new(hdc, pen.raw());
     RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, old_b);
-    SelectObject(hdc, old_p);
-    DeleteObject(brush as HGDIOBJ);
-    DeleteObject(pen as HGDIOBJ);
 }
 
-/// Fills an exact rectangle with a solid `COLORREF`.
+/// Fills an exact rectangle with a solid `COLORREF` (RAII brush).
 pub unsafe fn fill_solid(hdc: HDC, rc: &RECT, clr: u32) {
-    let b = CreateSolidBrush(clr);
-    FillRect(hdc, rc, b);
-    DeleteObject(b as HGDIOBJ);
+    if let Some(b) = OwnedGdiObj::solid_brush(clr) {
+        FillRect(hdc, rc, b.as_brush());
+    }
 }
 
-/// Draws a crisp 1px line in standard GDI.
+/// Draws a crisp 1px line in standard GDI (RAII pen & selection).
 pub unsafe fn draw_hairline(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, clr: u32) {
-    let pen = CreatePen(PS_SOLID, 1, clr);
-    let old = SelectObject(hdc, pen as HGDIOBJ);
-    MoveToEx(hdc, x1, y1, null_mut());
-    LineTo(hdc, x2, y2);
-    SelectObject(hdc, old);
-    DeleteObject(pen as HGDIOBJ);
+    if let Some(pen) = OwnedGdiObj::pen(PS_SOLID, 1, clr) {
+        let _sel = ScopedSelect::new(hdc, pen.raw());
+        MoveToEx(hdc, x1, y1, null_mut());
+        LineTo(hdc, x2, y2);
+    }
 }
 
-/// Draws an exact solid rectangle frame (for focus rings or crisp borders).
+/// Draws an exact solid rectangle frame (for focus rings or crisp borders, RAII pen & selection).
 pub unsafe fn draw_rect_outline(hdc: HDC, rc: &RECT, clr: u32) {
-    let pen = CreatePen(PS_SOLID, 1, clr);
-    let old_p = SelectObject(hdc, pen as HGDIOBJ);
-    let null_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(
-        windows_sys::Win32::Graphics::Gdi::NULL_BRUSH,
-    );
-    let old_b = SelectObject(hdc, null_brush);
-    Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-    SelectObject(hdc, old_b);
-    SelectObject(hdc, old_p);
-    DeleteObject(pen as HGDIOBJ);
+    if let Some(pen) = OwnedGdiObj::pen(PS_SOLID, 1, clr) {
+        let _sel_p = ScopedSelect::new(hdc, pen.raw());
+        let null_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(
+            windows_sys::Win32::Graphics::Gdi::NULL_BRUSH,
+        );
+        let _sel_b = ScopedSelect::new(hdc, null_brush);
+        Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+    }
 }
 
 /// RAII double-buffered offscreen canvas to eliminate paint flicker.
