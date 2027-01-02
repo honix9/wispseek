@@ -19,7 +19,7 @@
   <a href="THIRD_PARTY.md">Third-Party Licenses</a>
 </p>
 
-> **Current Release (`v0.3.15`)**: Pure-local Windows desktop document search workbench + AI-Agent-ready read-only CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`) with native multi-term `NEAR` proximity, version-maturity & filename-boost ranking, read-only WAL concurrency & zero-spin Windows IOCP directory watching, zero UI-thread SQLite blocking, MS-DOC PieceTable + GBK RTF + PDFium/OCR extraction, persistent isolated worker pool, 4-lane priority indexing, multi-version folding + one-click cross-format Diff, full archive inner-document preview, token-budgeted / content-deduplicated / parallel-batch MCP & CLI, and zero-rate-limit Ed25519-verified domestic CDN updates.
+> **Current Release (`v0.4.0`)**: Pure-local Windows desktop document search workbench + AI-Agent-ready read-only CLI/MCP. Built on true contentless FTS5 (`content='', contentless_delete=1`) with native multi-term `NEAR` proximity, version-maturity & filename-boost ranking, **PDFium multi-page high-DPI visual rendering with normalized in-page match highlight boxes**, **end-to-end cloud-only placeholder download protection (OneDrive / Nutstore / WPS Cloud / iCloud)**, read-only WAL concurrency & zero-spin Windows IOCP directory watching, zero UI-thread SQLite blocking, MS-DOC PieceTable + GBK RTF + PDFium/OCR extraction, persistent isolated worker pool, 4-lane priority indexing, multi-version folding + one-click cross-format Diff, full archive inner-document preview, token-budgeted / content-deduplicated / parallel-batch MCP & CLI, and zero-rate-limit Ed25519-verified domestic CDN updates.
 
 ---
 
@@ -54,7 +54,7 @@
 
 ---
 
-## Lite vs Full Edition (Windows, `v0.3.15`)
+## Lite vs Full Edition (Windows, `v0.4.0`)
 
 | Edition | Installer | Portable Zip | PDF Engine & Preview |
 |---|---:|---:|---|
@@ -85,7 +85,7 @@ WispSeek release binaries are **currently unsigned** (Authenticode certificate a
 
 1. **Verify integrity before running** against `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` from the release:
    ```powershell
-   Get-FileHash .\WispSeek-Setup-0.3.15-x64-Full.exe -Algorithm SHA256
+   Get-FileHash .\WispSeek-Setup-0.4.0-x64-Full.exe -Algorithm SHA256
    ```
 2. **Proceed in SmartScreen**: click **More info** → **Run anyway**.
 3. **Prefer building yourself?** Compile directly from source: `cargo build --release`.

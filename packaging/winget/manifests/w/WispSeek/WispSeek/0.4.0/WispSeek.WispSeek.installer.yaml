@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: WispSeek.WispSeek
+PackageVersion: 0.4.0
+InstallerLocale: en-US
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+Commands:
+  - wispseek
+  - wispseek-gui
+ReleaseDate: 2027-01-02
+AppsAndFeaturesEntries:
+  - DisplayName: WispSeek (Full PDFium Edition) version 0.4.0
+    DisplayVersion: 0.4.0
+    Publisher: WispSeek Open Source
+    ProductCode: '{B7F4D8C1-92A4-4E6B-8D1E-5A9F2C4E1088}_is1'
+    InstallerType: inno
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/honix9/wispseek/releases/download/v0.4.0/WispSeek-Setup-0.4.0-x64-Full.exe
+    InstallerSha256: 15383E3E19A9A0F7D2EE0D708F3F2B2BB9AF509868B2D68A9EADF04E137CF41A
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+ManifestType: installer
+ManifestVersion: 1.6.0

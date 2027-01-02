@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [0.4.0] — 2027-01-02 (PDFium Multi-Page High-DPI Highlight Rendering & End-to-End Cloud-Only Placeholder Download Protection)
+
+### Added
+- **PDFium Multi-Page High-DPI Visual Preview & Normalized In-Page Highlight Boxes (`src/bin/wispseek-gui/pdf_visual.rs`, `src/bin/wispseek-gui/main.rs`)**:
+  - Replaced the static fixed-size `SS_BITMAP` thumbnail preview with an Apple Preview–style custom double-buffered scrollable/zoomable/pannable canvas featuring Fit-Width × zoom high-DPI rendering (`FPDF_ANNOT | FPDF_LCD_TEXT` for crisp CJK text & PDF annotations/stamps), subtle paper drop-shadow, overlay scrollbar, smooth wheel scroll with automatic page turn at top/bottom, `Ctrl + Wheel` zoom (`50%–250%`, `Ctrl+0` reset), drag-to-pan, and `PageUp`/`PageDown` navigation.
+  - Added full-page UTF-16 normalized highlight span locator (`find_pdf_page_match_spans`) supporting line-wrapped/spaced CJK terms (`提 醒\r\n函`), Traditional↔Simplified equivalence, case-insensitive Western phrases, regex `/pattern/` matches, and `FPDFText_GetCharBox` fallback, rendered with a multiply highlighter-pen blend so dark text stays sharp.
+  - Added automatic jump to the first hit page & auto-scroll to the first highlight box when opening Visual Page mode, plus a clickable amber `Hit Pg X/Y · N matches` pill (left-click next hit page, right-click previous, synced with `F3` / `Shift+F3`) and instant `HBITMAP` release on hide-to-tray (`WM_CLOSE`) to keep idle memory low.
+- **End-to-End Cloud-Only Placeholder Download Protection (`src/scanner.rs`, `src/index.rs`, `src/diff.rs`, `src/mcp.rs`, `src/cli.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v160_pdf_visual_and_cloud_guard.rs`)**:
+  - Closed all downstream body-reading entry points for Windows cloud-only placeholders (`FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS`, including virtual archive paths `archive.zip!/inner`) across `compute_fast_hash`, `extract_snippet_source_text`, `hydrate_hit_snippet`, `read_excerpt_for_embedding`, `read_file_text_by_path`, `search_regex_filtered`, `diff::extract_document_for_diff`, MCP `wispseek_read_excerpt` (structured `CLOUD_PLACEHOLDER` error) & `deduplicate_hits`, CLI `direct` (`cloud_skipped`), and GUI text/visual previews.
+  - Added zero-extra-scan `cloud_placeholders` count to `IndexStatus` (zero DB schema or tokenizer rebuild required).
+
+---
+
 ## [0.3.15] — 2027-01-02 (Deep Stability Audit, Zero UI-Thread SQLite Blocking & 19-Case Red-Team Relevance Ranking Hardening)
 
 ### Improved

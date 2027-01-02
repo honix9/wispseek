@@ -17,6 +17,7 @@ mod facets;
 mod gfx;
 #[cfg(windows)]
 mod launcher;
+mod pdf_visual;
 #[cfg(windows)]
 mod preview_find;
 #[cfg(windows)]
@@ -57,13 +58,14 @@ mod win_gui {
         LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW,
-        EndPaint, FillRect, GetDeviceCaps, GetStockObject, GetTextExtentPoint32W, InvalidateRect,
-        RedrawWindow, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC,
-        HFONT, HGDIOBJ, LOGPIXELSX, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
-        RDW_UPDATENOW, TRANSPARENT, WHITE_BRUSH,
+        BeginPaint, BitBlt, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC,
+        DeleteObject, DrawTextW, EndPaint, FillRect, GetDeviceCaps, GetStockObject,
+        GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, RedrawWindow, RestoreDC, SaveDC,
+        ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor,
+        StretchBlt, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
+        DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+        LOGPIXELSX, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+        SRCCOPY, TRANSPARENT, WHITE_BRUSH,
     };
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
@@ -97,7 +99,7 @@ mod win_gui {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
         TrackMouseEvent, UnregisterHotKey, MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
-        VK_DOWN, VK_ESCAPE, VK_F3, VK_RETURN, VK_SHIFT, VK_UP,
+        VK_DOWN, VK_ESCAPE, VK_F3, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
         SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, Shell_NotifyIconW,
@@ -196,8 +198,6 @@ mod win_gui {
     const SS_BITMAP_VAL: u32 = 0x000E;
     const SS_REALSIZECONTROL_VAL: u32 = 0x0040;
     const SS_CENTERIMAGE_VAL: u32 = 0x0200;
-    const STM_SETIMAGE_VAL: u32 = 0x0172;
-    const IMAGE_BITMAP_VAL: usize = 0;
     const EM_SETCUEBANNER_VAL: u32 = 0x1501;
     const EM_SETMARGINS_VAL: u32 = 0x00D3;
     const EC_LR_MARGINS: usize = 0x0003;
@@ -437,6 +437,22 @@ mod win_gui {
     const HOTKEY_ALT_Q: i32 = 1;
     const TIMER_DEBOUNCE: usize = 1;
     const TIMER_WAKE_RECONCILE: usize = 2;
+    const TIMER_VISUAL_ZOOM: usize = 3;
+
+    struct VisualPayload {
+        req_id: u64,
+        hbitmap: usize,
+        bmp_w: i32,
+        bmp_h: i32,
+        page_count: i32,
+        rendered_page: i32,
+        page_hits: usize,
+        first_hit_y: Option<i32>,
+        hit_pages: Vec<i32>,
+        is_cloud_notice: bool,
+        scroll_to_bottom: bool,
+        rendered_zoom: f32,
+    }
     const WM_POWERBROADCAST_VAL: u32 = 0x0218;
     const PBT_APMRESUMESUSPEND_VAL: usize = 0x0007;
     const PBT_APMRESUMEAUTOMATIC_VAL: usize = 0x0012;
@@ -638,12 +654,25 @@ mod win_gui {
         dpi: i32,
         thumb_visible: bool,
         thumb_hbitmap: HBITMAP,
+        visual_bmp_w: i32,
+        visual_bmp_h: i32,
+        visual_scroll_x: i32,
+        visual_scroll_y: i32,
+        visual_zoom: f32,
+        visual_rendered_zoom: f32,
+        visual_rendering: bool,
+        visual_cloud_notice: bool,
+        visual_panning: bool,
+        visual_pan_start: (i32, i32),
+        visual_pan_origin: (i32, i32),
+        pdf_hit_pages: Vec<i32>,
+        pdf_page_hits: usize,
         gdip: Option<Rc<Gdip>>,
         pdfium_mod: HMODULE,
         pdfium_inited: bool,
         counts_pending: Arc<Mutex<Option<(usize, usize, usize)>>>,
         visual_req_id: u64,
-        visual_pending: Arc<Mutex<Option<(u64, usize, i32)>>>,
+        visual_pending: Arc<Mutex<Option<VisualPayload>>>,
         sem_probe_pending: Arc<Mutex<Option<(String, String, u32)>>>,
         archive_pending: Arc<Mutex<Option<String>>>,
         issues_pending: Arc<Mutex<Option<(String, String, String)>>>,
@@ -2318,6 +2347,19 @@ mod win_gui {
                     dpi,
                     thumb_visible: false,
                     thumb_hbitmap: null_mut(),
+                    visual_bmp_w: 0,
+                    visual_bmp_h: 0,
+                    visual_scroll_x: 0,
+                    visual_scroll_y: 0,
+                    visual_zoom: 1.0,
+                    visual_rendered_zoom: 1.0,
+                    visual_rendering: false,
+                    visual_cloud_notice: false,
+                    visual_panning: false,
+                    visual_pan_start: (0, 0),
+                    visual_pan_origin: (0, 0),
+                    pdf_hit_pages: Vec::new(),
+                    pdf_page_hits: 0,
                     gdip,
                     pdfium_mod: null_mut(),
                     pdfium_inited: false,
@@ -5120,15 +5162,9 @@ mod win_gui {
                 if is_visual {
                     st.rc_thumb_area = st.rc_preview_area;
                     shows.push((st.hwnd_preview, SW_HIDE));
-                    let tpad = dip(16, d);
-                    moves.push((
-                        st.hwnd_thumb,
-                        preview_left + tpad,
-                        prev_top + tpad,
-                        (prev_w - tpad * 2).max(40),
-                        (prev_h - tpad * 2).max(40),
-                    ));
-                    shows.push((st.hwnd_thumb, SW_SHOW));
+                    // Visual Page canvas is custom double-buffered painted directly into
+                    // `st.rc_preview_area` for crisp Fit-Width high-DPI PDF scroll, zoom & pan.
+                    shows.push((st.hwnd_thumb, SW_HIDE));
                 } else {
                     st.rc_thumb_area = zeroed();
                     shows.push((st.hwnd_thumb, SW_HIDE));
@@ -5680,42 +5716,114 @@ mod win_gui {
                     pal.hairline,
                 );
 
-                // Draw PDF page indicator between Prev/Next buttons when in Visual Page mode
-                if st.preview_mode == PreviewMode::VisualPage
-                    && st.current_has_visual
-                    && st.current_pdf_page_count > 1
-                {
-                    let pg_txt = if st.lang.is_en() {
-                        format!(
-                            "Page {} / {}",
-                            st.current_pdf_page + 1,
-                            st.current_pdf_page_count
-                        )
-                    } else {
-                        format!(
-                            "第 {} / {} 页",
-                            st.current_pdf_page + 1,
-                            st.current_pdf_page_count
-                        )
-                    };
+                // Draw PDF page indicator, zoom badge, and clickable Hit-Pages pill in Visual Page mode
+                if st.preview_mode == PreviewMode::VisualPage && st.current_has_visual {
                     let rpad = dip(16, d);
                     let w_nav = dip(68, d);
-                    let mut pgrc = RECT {
-                        left: mb.right - rpad - w_nav - dip(76, d),
-                        top: mb.top,
-                        right: mb.right - rpad - w_nav - dip(2, d),
-                        bottom: mb.bottom - 1,
-                    };
-                    SelectObject(hdc, st.font_small_bold as HGDIOBJ);
-                    SetTextColor(hdc, pal.ink_secondary);
-                    let wpg = to_wide(&pg_txt);
-                    DrawTextW(
-                        hdc,
-                        wpg.as_ptr(),
-                        (wpg.len() - 1) as i32,
-                        &mut pgrc,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
+                    let mut right_edge = mb.right - rpad;
+                    if st.current_pdf_page_count > 1 {
+                        let pg_txt = if st.lang.is_en() {
+                            format!(
+                                "Page {} / {}",
+                                st.current_pdf_page + 1,
+                                st.current_pdf_page_count
+                            )
+                        } else {
+                            format!(
+                                "第 {} / {} 页",
+                                st.current_pdf_page + 1,
+                                st.current_pdf_page_count
+                            )
+                        };
+                        let mut pgrc = RECT {
+                            left: mb.right - rpad - w_nav - dip(76, d),
+                            top: mb.top,
+                            right: mb.right - rpad - w_nav - dip(2, d),
+                            bottom: mb.bottom - 1,
+                        };
+                        SelectObject(hdc, st.font_small_bold as HGDIOBJ);
+                        SetTextColor(hdc, pal.ink_secondary);
+                        let wpg = to_wide(&pg_txt);
+                        DrawTextW(
+                            hdc,
+                            wpg.as_ptr(),
+                            (wpg.len() - 1) as i32,
+                            &mut pgrc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        right_edge = mb.right - rpad - w_nav - dip(78, d) - w_nav - dip(8, d);
+                    }
+
+                    // Clickable Hit-Page jump pill (left-click: next hit page, right-click: prev)
+                    if let Some(pill_rc) = compute_pdf_hit_pill_rect(st, right_edge) {
+                        if pill_rc.left > st.rc_mode_track.right + dip(8, d) {
+                            let label = format_pdf_hit_pill_label(st);
+                            let bg = if st.dark_mode {
+                                rgb(58, 49, 22)
+                            } else {
+                                rgb(255, 246, 209)
+                            };
+                            let border = if st.dark_mode {
+                                rgb(180, 140, 40)
+                            } else {
+                                rgb(232, 185, 58)
+                            };
+                            let fg = if st.dark_mode {
+                                rgb(255, 226, 130)
+                            } else {
+                                rgb(125, 84, 6)
+                            };
+                            if let Some(gp) = gdip {
+                                gp.round_rect(
+                                    hdc,
+                                    &pill_rc,
+                                    dip(7, d) as f32,
+                                    Some(bg),
+                                    Some((border, 1.0)),
+                                );
+                            } else {
+                                fill_solid(hdc, &pill_rc, bg);
+                            }
+                            SelectObject(hdc, st.font_small_bold as HGDIOBJ);
+                            SetTextColor(hdc, fg);
+                            let wl = to_wide(&label);
+                            let mut tr = pill_rc;
+                            DrawTextW(
+                                hdc,
+                                wl.as_ptr(),
+                                (wl.len() - 1) as i32,
+                                &mut tr,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                            right_edge = pill_rc.left - dip(8, d);
+                        }
+                    }
+
+                    // Subtle zoom readout when zoomed != 100% (or single-page PDF)
+                    let zoom_pct = (st.visual_zoom * 100.0).round() as i32;
+                    if zoom_pct != 100 || st.current_pdf_page_count == 1 {
+                        let ztxt = format!("{zoom_pct}%");
+                        let zw = dip(44, d);
+                        let zleft = right_edge - zw;
+                        if zleft > st.rc_mode_track.right + dip(6, d) {
+                            let mut zrc = RECT {
+                                left: zleft,
+                                top: mb.top,
+                                right: right_edge,
+                                bottom: mb.bottom - 1,
+                            };
+                            SelectObject(hdc, st.font_small as HGDIOBJ);
+                            SetTextColor(hdc, pal.ink_muted);
+                            let wz = to_wide(&ztxt);
+                            DrawTextW(
+                                hdc,
+                                wz.as_ptr(),
+                                (wz.len() - 1) as i32,
+                                &mut zrc,
+                                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                    }
                 }
 
                 // 6b. Preview In-Document Find Bar (when open in text modes)
@@ -5736,9 +5844,9 @@ mod win_gui {
                     );
                 }
 
-                // 7. Optical Reader Top Breathing Strip OR Full-Pane Visual Proof Mat
+                // 7. Optical Reader Top Breathing Strip OR High-DPI Scrollable Visual Page Canvas
                 if st.preview_mode == PreviewMode::VisualPage && st.current_has_visual {
-                    fill_solid(hdc, &st.rc_preview_area, pal.thumb_mat);
+                    paint_visual_page_canvas(hdc, gdip, st, pal);
                 } else {
                     let top_strip = RECT {
                         left: st.rc_preview_area.left,
@@ -6879,8 +6987,53 @@ mod win_gui {
         }
         if vk == VK_F3 {
             let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
-            jump_preview_match(!shift);
+            let visual_pdf_hits = STATE.with(|c| {
+                c.borrow().as_ref().is_some_and(|st| {
+                    st.preview_mode == PreviewMode::VisualPage
+                        && st.current_has_visual
+                        && !st.pdf_hit_pages.is_empty()
+                })
+            });
+            if visual_pdf_hits {
+                step_pdf_hit_page(!shift);
+            } else {
+                jump_preview_match(!shift);
+            }
             return true;
+        }
+        if vk == VK_PRIOR || vk == VK_NEXT {
+            let is_visual_multi = STATE.with(|c| {
+                c.borrow().as_ref().is_some_and(|st| {
+                    msg.hwnd != st.hwnd_search
+                        && st.preview_mode == PreviewMode::VisualPage
+                        && st.current_has_visual
+                        && st.current_pdf_page_count > 1
+                })
+            });
+            if is_visual_multi {
+                step_pdf_page(if vk == VK_NEXT { 1 } else { -1 });
+                return true;
+            }
+        }
+        if vk == b'0' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
+            let reset_zoom = STATE.with(|c| {
+                let mut b = c.borrow_mut();
+                let Some(st) = b.as_mut() else {
+                    return false;
+                };
+                if st.preview_mode == PreviewMode::VisualPage && st.current_has_visual {
+                    st.visual_zoom = 1.0;
+                    st.visual_scroll_x = 0;
+                    st.visual_scroll_y = 0;
+                    true
+                } else {
+                    false
+                }
+            });
+            if reset_zoom {
+                render_visual_for_current();
+                return true;
+            }
         }
         if vk == b'A' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
             let list_opt = STATE.with(|c| {
@@ -7095,9 +7248,9 @@ mod win_gui {
         path: &Path,
         max_w: u32,
         max_h: u32,
-    ) -> HBITMAP {
-        if m.is_null() {
-            return null_mut();
+    ) -> (HBITMAP, i32, i32) {
+        if m.is_null() || wispseek::scanner::is_cloud_placeholder_path(path) {
+            return (null_mut(), 0, 0);
         }
         let (Some(f_load), Some(f_w), Some(f_h), Some(f_thumb), Some(f_hbm), Some(f_disp)) = (
             GetProcAddress(m, c"GdipCreateBitmapFromFile".as_ptr().cast()),
@@ -7107,7 +7260,7 @@ mod win_gui {
             GetProcAddress(m, c"GdipCreateHBITMAPFromBitmap".as_ptr().cast()),
             GetProcAddress(m, c"GdipDisposeImage".as_ptr().cast()),
         ) else {
-            return null_mut();
+            return (null_mut(), 0, 0);
         };
         type LoadFn = unsafe extern "system" fn(*const u16, *mut *mut core::ffi::c_void) -> i32;
         type DimFn = unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> i32;
@@ -7132,13 +7285,13 @@ mod win_gui {
         let wpath = to_wide(&path.to_string_lossy());
         let mut img: *mut core::ffi::c_void = null_mut();
         if load_fn(wpath.as_ptr(), &mut img) != 0 || img.is_null() {
-            return null_mut();
+            return (null_mut(), 0, 0);
         }
         let (mut iw, mut ih) = (0u32, 0u32);
         let _ = w_fn(img, &mut iw);
         let _ = h_fn(img, &mut ih);
-        let mw = max_w.clamp(160, 1200) as f64;
-        let mh = max_h.clamp(160, 1200) as f64;
+        let mw = max_w.clamp(160, 1800) as f64;
+        let mh = max_h.clamp(160, 1800) as f64;
         let (tw, th) = if iw > 0 && ih > 0 {
             let scale = (mw / iw as f64).min(mh / ih as f64).min(1.0);
             (
@@ -7156,7 +7309,11 @@ mod win_gui {
             let _ = disp_fn(thumb);
         }
         let _ = disp_fn(img);
-        hbm
+        if hbm.is_null() {
+            (null_mut(), 0, 0)
+        } else {
+            (hbm, tw as i32, th as i32)
+        }
     }
 
     unsafe fn ensure_pdfium_loaded(st: &mut AppState) -> bool {
@@ -7198,320 +7355,365 @@ mod win_gui {
         true
     }
 
-    unsafe fn paint_pdf_highlight_boxes(
-        m: HMODULE,
-        page: *mut core::ffi::c_void,
-        tw: i32,
-        th: i32,
-        dib_bits: *mut u8,
-        terms: &[String],
-        pal: &Palette,
-    ) {
-        if terms.is_empty() || dib_bits.is_null() || tw <= 0 || th <= 0 {
-            return;
-        }
-        let (
-            Some(f_text_load),
-            Some(f_text_close),
-            Some(f_find_start),
-            Some(f_find_next),
-            Some(f_find_close),
-            Some(f_sch_idx),
-            Some(f_sch_cnt),
-            Some(f_cnt_rects),
-            Some(f_get_rect),
-            Some(f_page_to_dev),
-        ) = (
-            GetProcAddress(m, c"FPDFText_LoadPage".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFText_ClosePage".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFText_FindStart".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFText_FindNext".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFText_FindClose".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFText_GetSchResultIndex".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFText_GetSchCount".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFText_CountRects".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFText_GetRect".as_ptr().cast()),
-            GetProcAddress(m, c"FPDF_PageToDevice".as_ptr().cast()),
-        )
-        else {
-            return;
-        };
-
-        type TextLoadFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void;
-        type TextCloseFn = unsafe extern "C" fn(*mut core::ffi::c_void);
-        type FindStartFn = unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            *const u16,
-            u32,
-            i32,
-        ) -> *mut core::ffi::c_void;
-        type FindNextFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
-        type SchIntFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
-        type CountRectsFn = unsafe extern "C" fn(*mut core::ffi::c_void, i32, i32) -> i32;
-        type GetRectFn = unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            i32,
-            *mut f64,
-            *mut f64,
-            *mut f64,
-            *mut f64,
-        ) -> i32;
-        type PageToDevFn = unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            i32,
-            i32,
-            i32,
-            i32,
-            i32,
-            f64,
-            f64,
-            *mut i32,
-            *mut i32,
-        ) -> i32;
-
-        let text_load: TextLoadFn = std::mem::transmute(f_text_load);
-        let text_close: TextCloseFn = std::mem::transmute(f_text_close);
-        let find_start: FindStartFn = std::mem::transmute(f_find_start);
-        let find_next: FindNextFn = std::mem::transmute(f_find_next);
-        let find_close: TextCloseFn = std::mem::transmute(f_find_close);
-        let sch_idx: SchIntFn = std::mem::transmute(f_sch_idx);
-        let sch_cnt: SchIntFn = std::mem::transmute(f_sch_cnt);
-        let cnt_rects: CountRectsFn = std::mem::transmute(f_cnt_rects);
-        let get_rect: GetRectFn = std::mem::transmute(f_get_rect);
-        let page_to_dev: PageToDevFn = std::mem::transmute(f_page_to_dev);
-
-        let text_page = text_load(page);
-        if text_page.is_null() {
-            return;
-        }
-
-        for (t_idx, raw_term) in terms.iter().enumerate() {
-            let needle = raw_term.trim_end_matches('*').trim();
-            if needle.is_empty() {
-                continue;
-            }
-            let (hr, hg, hb) = pal.pdf_highlight_rgb(t_idx);
-            let wide: Vec<u16> = needle.encode_utf16().chain(Some(0)).collect();
-            let handle = find_start(text_page, wide.as_ptr(), 0, 0);
-            if handle.is_null() {
-                continue;
-            }
-            let mut hits_drawn = 0usize;
-            while find_next(handle) != 0 && hits_drawn < 80 {
-                let start_idx = sch_idx(handle);
-                let count = sch_cnt(handle);
-                if start_idx >= 0 && count > 0 {
-                    let rc_n = cnt_rects(text_page, start_idx, count);
-                    for ri in 0..rc_n.min(8) {
-                        let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
-                        if get_rect(text_page, ri, &mut l, &mut t, &mut r, &mut b) != 0 {
-                            let (mut x0, mut y0, mut x1, mut y1) = (0, 0, 0, 0);
-                            page_to_dev(page, 0, 0, tw, th, 0, l, t, &mut x0, &mut y0);
-                            page_to_dev(page, 0, 0, tw, th, 0, r, b, &mut x1, &mut y1);
-                            let rx0 = (x0.min(x1) - 2).clamp(0, tw - 1);
-                            let rx1 = (x0.max(x1) + 2).clamp(0, tw - 1);
-                            let ry0 = (y0.min(y1) - 2).clamp(0, th - 1);
-                            let ry1 = (y0.max(y1) + 2).clamp(0, th - 1);
-                            if rx1 <= rx0 || ry1 <= ry0 {
-                                continue;
-                            }
-                            for py in ry0..=ry1 {
-                                let is_border_y = py == ry0 || py == ry1;
-                                for px in rx0..=rx1 {
-                                    let is_border = is_border_y || px == rx0 || px == rx1;
-                                    let alpha: u32 = if is_border { 190 } else { 96 };
-                                    let inv: u32 = 255 - alpha;
-                                    let off = ((py as usize) * (tw as usize) + (px as usize)) * 4;
-                                    let dst_b = *dib_bits.add(off) as u32;
-                                    let dst_g = *dib_bits.add(off + 1) as u32;
-                                    let dst_r = *dib_bits.add(off + 2) as u32;
-                                    *dib_bits.add(off) =
-                                        ((dst_b * inv + (hb as u32) * alpha) / 255) as u8;
-                                    *dib_bits.add(off + 1) =
-                                        ((dst_g * inv + (hg as u32) * alpha) / 255) as u8;
-                                    *dib_bits.add(off + 2) =
-                                        ((dst_r * inv + (hr as u32) * alpha) / 255) as u8;
-                                }
-                            }
-                        }
+    fn format_pdf_hit_pill_label(st: &AppState) -> String {
+        let en = st.lang.is_en();
+        let total_hp = st.pdf_hit_pages.len();
+        if total_hp > 0 {
+            let cur_pos = st
+                .pdf_hit_pages
+                .iter()
+                .position(|&p| p == st.current_pdf_page)
+                .map(|i| i + 1);
+            if let Some(pos) = cur_pos {
+                if st.pdf_page_hits > 0 {
+                    if en {
+                        format!("Hit Pg {pos}/{total_hp} · {}", st.pdf_page_hits)
+                    } else {
+                        format!("命中页 {pos}/{total_hp} · 本页{}处", st.pdf_page_hits)
                     }
+                } else if en {
+                    format!("Hit Pg {pos}/{total_hp}")
+                } else {
+                    format!("命中页 {pos}/{total_hp}")
                 }
-                hits_drawn += 1;
+            } else if en {
+                format!("Jump Hit ({total_hp} pg)")
+            } else {
+                format!("跳至命中页 ({total_hp}页)")
             }
-            find_close(handle);
+        } else if st.pdf_page_hits > 0 {
+            if en {
+                format!("{} matches", st.pdf_page_hits)
+            } else {
+                format!("本页 {} 处命中", st.pdf_page_hits)
+            }
+        } else {
+            String::new()
         }
-        text_close(text_page);
     }
 
-    unsafe fn render_pdf_page_hbitmap_from_mod(
-        m: HMODULE,
-        dark_mode: bool,
-        path: &Path,
-        page_idx: i32,
-        max_w: i32,
-        max_h: i32,
-        terms: &[String],
-    ) -> (HBITMAP, i32) {
-        if m.is_null() {
-            return (null_mut(), 0);
+    fn compute_pdf_hit_pill_rect(st: &AppState, right_edge: i32) -> Option<RECT> {
+        if st.preview_mode != PreviewMode::VisualPage
+            || !st.current_has_visual
+            || st.visual_cloud_notice
+        {
+            return None;
         }
-        let Ok(meta) = fs::metadata(path) else {
-            return (null_mut(), 0);
+        let label = format_pdf_hit_pill_label(st);
+        if label.is_empty() {
+            return None;
+        }
+        let d = st.dpi;
+        let units: i32 = label
+            .chars()
+            .map(|c| if c.is_ascii() { dip(7, d) } else { dip(12, d) })
+            .sum();
+        let est_w = (units + dip(24, d)).clamp(dip(92, d), dip(210, d));
+        let pill_h = dip(24, d);
+        let mb = st.rc_inspector_bar;
+        let top = mb.top + ((mb.bottom - mb.top) - pill_h) / 2;
+        Some(RECT {
+            left: right_edge - est_w,
+            top,
+            right: right_edge,
+            bottom: top + pill_h,
+        })
+    }
+
+    fn visual_hit_pill_rect_for_state(st: &AppState) -> Option<RECT> {
+        let d = st.dpi;
+        let mb = st.rc_inspector_bar;
+        let rpad = dip(16, d);
+        let w_nav = dip(68, d);
+        let right_edge = if st.current_pdf_page_count > 1 {
+            mb.right - rpad - w_nav - dip(78, d) - w_nav - dip(8, d)
+        } else {
+            mb.right - rpad
         };
-        if meta.len() > 64 * 1024 * 1024 {
-            return (null_mut(), 0);
+        let rc = compute_pdf_hit_pill_rect(st, right_edge)?;
+        if rc.left > st.rc_mode_track.right + dip(8, d) {
+            Some(rc)
+        } else {
+            None
         }
-        let Ok(bytes) = fs::read(path) else {
-            return (null_mut(), 0);
+    }
+
+    fn visual_scaled_dims(st: &AppState) -> (i32, i32) {
+        if st.visual_bmp_w <= 0 || st.visual_bmp_h <= 0 {
+            return (0, 0);
+        }
+        let base_z = if st.visual_rendered_zoom > 0.1 {
+            st.visual_rendered_zoom
+        } else {
+            1.0
         };
-        let _pdf_guard = PDFIUM_RENDER_LOCK.lock().ok();
-        let (
-            Some(f_load_mem),
-            Some(f_close_doc),
-            Some(f_page_cnt),
-            Some(f_load_page),
-            Some(f_close_page),
-            Some(f_page_w),
-            Some(f_page_h),
-            Some(f_bmp_create),
-            Some(f_bmp_fill),
-            Some(f_render),
-            Some(f_bmp_buf),
-            Some(f_bmp_stride),
-            Some(f_bmp_destroy),
-        ) = (
-            GetProcAddress(m, c"FPDF_LoadMemDocument".as_ptr().cast()),
-            GetProcAddress(m, c"FPDF_CloseDocument".as_ptr().cast()),
-            GetProcAddress(m, c"FPDF_GetPageCount".as_ptr().cast()),
-            GetProcAddress(m, c"FPDF_LoadPage".as_ptr().cast()),
-            GetProcAddress(m, c"FPDF_ClosePage".as_ptr().cast()),
-            GetProcAddress(m, c"FPDF_GetPageWidth".as_ptr().cast()),
-            GetProcAddress(m, c"FPDF_GetPageHeight".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFBitmap_Create".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFBitmap_FillRect".as_ptr().cast()),
-            GetProcAddress(m, c"FPDF_RenderPageBitmap".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFBitmap_GetBuffer".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFBitmap_GetStride".as_ptr().cast()),
-            GetProcAddress(m, c"FPDFBitmap_Destroy".as_ptr().cast()),
-        )
-        else {
-            return (null_mut(), 0);
-        };
-
-        type LoadMemFn = unsafe extern "C" fn(
-            *const core::ffi::c_void,
-            i32,
-            *const i8,
-        ) -> *mut core::ffi::c_void;
-        type CloseFn = unsafe extern "C" fn(*mut core::ffi::c_void);
-        type PageCntFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
-        type LoadPageFn =
-            unsafe extern "C" fn(*mut core::ffi::c_void, i32) -> *mut core::ffi::c_void;
-        type PageDimFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> f64;
-        type BmpCreateFn = unsafe extern "C" fn(i32, i32, i32) -> *mut core::ffi::c_void;
-        type BmpFillFn = unsafe extern "C" fn(*mut core::ffi::c_void, i32, i32, i32, i32, u32);
-        type RenderFn = unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            *mut core::ffi::c_void,
-            i32,
-            i32,
-            i32,
-            i32,
-            i32,
-            i32,
-        );
-        type BmpBufFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> *const u8;
-        type BmpStrideFn = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
-
-        let load_mem: LoadMemFn = std::mem::transmute(f_load_mem);
-        let close_doc: CloseFn = std::mem::transmute(f_close_doc);
-        let page_cnt_fn: PageCntFn = std::mem::transmute(f_page_cnt);
-        let load_page: LoadPageFn = std::mem::transmute(f_load_page);
-        let close_page: CloseFn = std::mem::transmute(f_close_page);
-        let page_w_fn: PageDimFn = std::mem::transmute(f_page_w);
-        let page_h_fn: PageDimFn = std::mem::transmute(f_page_h);
-        let bmp_create: BmpCreateFn = std::mem::transmute(f_bmp_create);
-        let bmp_fill: BmpFillFn = std::mem::transmute(f_bmp_fill);
-        let render_fn: RenderFn = std::mem::transmute(f_render);
-        let bmp_buf: BmpBufFn = std::mem::transmute(f_bmp_buf);
-        let bmp_stride: BmpStrideFn = std::mem::transmute(f_bmp_stride);
-        let bmp_destroy: CloseFn = std::mem::transmute(f_bmp_destroy);
-
-        let doc = load_mem(bytes.as_ptr().cast(), bytes.len() as i32, null());
-        if doc.is_null() {
-            return (null_mut(), 0);
+        let ratio = (st.visual_zoom / base_z).clamp(0.4, 2.5);
+        if (ratio - 1.0).abs() < 0.01 {
+            (st.visual_bmp_w, st.visual_bmp_h)
+        } else {
+            (
+                ((st.visual_bmp_w as f32) * ratio).round().max(64.0) as i32,
+                ((st.visual_bmp_h as f32) * ratio).round().max(64.0) as i32,
+            )
         }
-        let total_pages = page_cnt_fn(doc).max(0);
-        if total_pages == 0 {
-            close_doc(doc);
-            return (null_mut(), 0);
-        }
-        let clamped_page = page_idx.clamp(0, total_pages - 1);
-        let page = load_page(doc, clamped_page);
-        if page.is_null() {
-            close_doc(doc);
-            return (null_mut(), total_pages);
-        }
-        let pw = page_w_fn(page).max(1.0);
-        let ph = page_h_fn(page).max(1.0);
-        let mw = max_w.clamp(200, 1200) as f64;
-        let mh = max_h.clamp(200, 1200) as f64;
-        let scale = (mw / pw).min(mh / ph);
-        let tw = ((pw * scale).round() as i32).clamp(48, 1200);
-        let th = ((ph * scale).round() as i32).clamp(48, 1200);
+    }
 
-        let mut hbm: HBITMAP = null_mut();
-        let bmp = bmp_create(tw, th, 0);
-        if !bmp.is_null() {
-            bmp_fill(bmp, 0, 0, tw, th, 0xFFFF_FFFF);
-            render_fn(bmp, page, 0, 0, tw, th, 0, 0);
-            let src_ptr = bmp_buf(bmp);
-            let stride = bmp_stride(bmp) as usize;
-            if !src_ptr.is_null() && stride >= (tw as usize * 4) {
-                let mut bi: BITMAPINFO = zeroed();
-                bi.bmiHeader = BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: tw,
-                    biHeight: -th,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                };
-                let mut bits: *mut core::ffi::c_void = null_mut();
-                let dib =
-                    CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-                if !dib.is_null() && !bits.is_null() {
-                    let row_bytes = tw as usize * 4;
-                    for y in 0..(th as usize) {
-                        std::ptr::copy_nonoverlapping(
-                            src_ptr.add(y * stride),
-                            (bits as *mut u8).add(y * row_bytes),
-                            row_bytes,
-                        );
-                    }
-                    // Paint translucent color-coded match bounding boxes directly onto rendered page
-                    paint_pdf_highlight_boxes(
-                        m,
-                        page,
-                        tw,
-                        th,
-                        bits as *mut u8,
-                        terms,
-                        palette(dark_mode),
+    fn clamp_visual_scroll(st: &mut AppState) {
+        let d = st.dpi;
+        let pad = dip(18, d);
+        let vw = (st.rc_preview_area.right - st.rc_preview_area.left).max(1);
+        let vh = (st.rc_preview_area.bottom - st.rc_preview_area.top).max(1);
+        let (dw, dh) = visual_scaled_dims(st);
+        let max_sx = (dw + pad * 2 - vw).max(0);
+        let max_sy = (dh + pad * 2 - vh).max(0);
+        st.visual_scroll_x = st.visual_scroll_x.clamp(0, max_sx);
+        st.visual_scroll_y = st.visual_scroll_y.clamp(0, max_sy);
+    }
+
+    unsafe fn paint_visual_page_canvas(
+        hdc: HDC,
+        gdip: Option<&Gdip>,
+        st: &AppState,
+        pal: &Palette,
+    ) {
+        let area = st.rc_preview_area;
+        fill_solid(hdc, &area, pal.thumb_mat);
+        let d = st.dpi;
+        let vw = area.right - area.left;
+        let vh = area.bottom - area.top;
+        if vw <= 20 || vh <= 20 {
+            return;
+        }
+
+        if st.visual_cloud_notice {
+            let cw = dip(380, d).min(vw - dip(32, d));
+            let ch = dip(126, d);
+            let cx = area.left + (vw - cw) / 2;
+            let cy = area.top + (vh - ch) / 2;
+            let card = RECT {
+                left: cx,
+                top: cy,
+                right: cx + cw,
+                bottom: cy + ch,
+            };
+            if let Some(gp) = gdip {
+                gp.round_rect(
+                    hdc,
+                    &card,
+                    dip(12, d) as f32,
+                    Some(pal.surface),
+                    Some((pal.hairline, 1.0)),
+                );
+            } else {
+                fill_solid(hdc, &card, pal.surface);
+            }
+            let title = if st.lang.is_en() {
+                "Cloud-Only Placeholder (Download Protected)"
+            } else {
+                "云端按需文件（已开启防自动下载保护）"
+            };
+            let body = if st.lang.is_en() {
+                "Only the filename is indexed so browsing won't trigger cloud downloads. Click \"Open\" above to download on demand."
+            } else {
+                "为防止预览静默触发 OneDrive / 坚果云 / WPS 云盘批量下载，此处不读取云端正文。\n如需查看完整内容，请点击上方「打开文件」按需下载。"
+            };
+            let mut tr = RECT {
+                left: card.left + dip(18, d),
+                top: card.top + dip(18, d),
+                right: card.right - dip(18, d),
+                bottom: card.top + dip(44, d),
+            };
+            SelectObject(hdc, st.font_bold as HGDIOBJ);
+            SetTextColor(hdc, pal.ink_primary);
+            let wt = to_wide(title);
+            DrawTextW(
+                hdc,
+                wt.as_ptr(),
+                (wt.len() - 1) as i32,
+                &mut tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let mut br = RECT {
+                left: card.left + dip(20, d),
+                top: card.top + dip(50, d),
+                right: card.right - dip(20, d),
+                bottom: card.bottom - dip(14, d),
+            };
+            SelectObject(hdc, st.font_small as HGDIOBJ);
+            SetTextColor(hdc, pal.ink_secondary);
+            let wb = to_wide(body);
+            DrawTextW(
+                hdc,
+                wb.as_ptr(),
+                (wb.len() - 1) as i32,
+                &mut br,
+                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            return;
+        }
+
+        let saved = SaveDC(hdc);
+        IntersectClipRect(hdc, area.left, area.top, area.right, area.bottom);
+
+        if !st.thumb_hbitmap.is_null() && st.visual_bmp_w > 0 && st.visual_bmp_h > 0 {
+            let pad = dip(18, d);
+            let (dw, dh) = visual_scaled_dims(st);
+            let max_sx = (dw + pad * 2 - vw).max(0);
+            let max_sy = (dh + pad * 2 - vh).max(0);
+            let sx = st.visual_scroll_x.clamp(0, max_sx);
+            let sy = st.visual_scroll_y.clamp(0, max_sy);
+
+            let dst_x = if dw + pad * 2 <= vw {
+                area.left + (vw - dw) / 2
+            } else {
+                area.left + pad - sx
+            };
+            let dst_y = if dh + pad * 2 <= vh {
+                area.top + (vh - dh) / 2
+            } else {
+                area.top + pad - sy
+            };
+
+            // Subtle Apple Preview paper drop-shadow & hairline border
+            let shadow_rc = RECT {
+                left: dst_x + dip(2, d),
+                top: dst_y + dip(4, d),
+                right: dst_x + dw + dip(4, d),
+                bottom: dst_y + dh + dip(6, d),
+            };
+            let shadow_clr = if st.dark_mode {
+                rgb(8, 10, 14)
+            } else {
+                rgb(212, 217, 224)
+            };
+            fill_solid(hdc, &shadow_rc, shadow_clr);
+
+            let border_rc = RECT {
+                left: dst_x - 1,
+                top: dst_y - 1,
+                right: dst_x + dw + 1,
+                bottom: dst_y + dh + 1,
+            };
+            fill_solid(hdc, &border_rc, pal.hairline);
+
+            let mem_dc = CreateCompatibleDC(hdc);
+            if !mem_dc.is_null() {
+                let old_obj = SelectObject(mem_dc, st.thumb_hbitmap as HGDIOBJ);
+                if dw == st.visual_bmp_w && dh == st.visual_bmp_h {
+                    BitBlt(hdc, dst_x, dst_y, dw, dh, mem_dc, 0, 0, SRCCOPY);
+                } else {
+                    SetStretchBltMode(hdc, HALFTONE);
+                    StretchBlt(
+                        hdc,
+                        dst_x,
+                        dst_y,
+                        dw,
+                        dh,
+                        mem_dc,
+                        0,
+                        0,
+                        st.visual_bmp_w,
+                        st.visual_bmp_h,
+                        SRCCOPY,
                     );
-                    hbm = dib;
+                }
+                SelectObject(mem_dc, old_obj);
+                DeleteDC(mem_dc);
+            }
+
+            // Minimalist Apple overlay scrollbar indicator when page overflows vertically
+            if max_sy > 0 {
+                let track_h = (vh - dip(16, d)).max(24);
+                let total_h = (dh + pad * 2).max(vh);
+                let thumb_h = ((track_h as i64 * vh as i64) / total_h as i64)
+                    .clamp(dip(28, d) as i64, track_h as i64) as i32;
+                let thumb_y = area.top
+                    + dip(8, d)
+                    + ((track_h - thumb_h) as i64 * sy as i64 / max_sy as i64) as i32;
+                let sb_w = dip(6, d);
+                let sb_rc = RECT {
+                    left: area.right - sb_w - dip(4, d),
+                    top: thumb_y,
+                    right: area.right - dip(4, d),
+                    bottom: thumb_y + thumb_h,
+                };
+                let sb_clr = if st.dark_mode {
+                    rgb(110, 118, 130)
+                } else {
+                    rgb(174, 180, 190)
+                };
+                if let Some(gp) = gdip {
+                    gp.round_rect(hdc, &sb_rc, (sb_w / 2) as f32, Some(sb_clr), None);
+                } else {
+                    fill_solid(hdc, &sb_rc, sb_clr);
                 }
             }
-            bmp_destroy(bmp);
+        } else if !st.visual_rendering {
+            let msg = if st.lang.is_en() {
+                "Visual preview unavailable (place pdfium.dll next to wispseek-gui.exe for PDF page rendering)"
+            } else {
+                "当前文件暂无原页预览（Full 版内置 pdfium.dll，支持 PDF 多页高清渲染与荧光高亮）"
+            };
+            let mut mrc = RECT {
+                left: area.left + dip(24, d),
+                top: area.top + vh / 2 - dip(20, d),
+                right: area.right - dip(24, d),
+                bottom: area.top + vh / 2 + dip(28, d),
+            };
+            SelectObject(hdc, st.font_small as HGDIOBJ);
+            SetTextColor(hdc, pal.ink_muted);
+            let wm = to_wide(msg);
+            DrawTextW(
+                hdc,
+                wm.as_ptr(),
+                (wm.len() - 1) as i32,
+                &mut mrc,
+                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+            );
         }
-        close_page(page);
-        close_doc(doc);
-        (hbm, total_pages)
+
+        // Non-jarring rendering badge (keeps prior page visible while next page renders)
+        if st.visual_rendering {
+            let badge_txt = if st.lang.is_en() {
+                format!("Rendering page {}...", st.current_pdf_page + 1)
+            } else {
+                format!("正在渲染第 {} 页…", st.current_pdf_page + 1)
+            };
+            let bw = dip(144, d);
+            let bh = dip(26, d);
+            let brc = RECT {
+                left: area.right - bw - dip(16, d),
+                top: area.bottom - bh - dip(14, d),
+                right: area.right - dip(16, d),
+                bottom: area.bottom - dip(14, d),
+            };
+            if let Some(gp) = gdip {
+                gp.round_rect(
+                    hdc,
+                    &brc,
+                    dip(13, d) as f32,
+                    Some(pal.surface),
+                    Some((pal.hairline, 1.0)),
+                );
+            } else {
+                fill_solid(hdc, &brc, pal.surface);
+            }
+            SelectObject(hdc, st.font_small as HGDIOBJ);
+            SetTextColor(hdc, pal.ink_secondary);
+            let wb = to_wide(&badge_txt);
+            let mut tr = brc;
+            DrawTextW(
+                hdc,
+                wb.as_ptr(),
+                (wb.len() - 1) as i32,
+                &mut tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        if saved != 0 {
+            RestoreDC(hdc, saved);
+        }
     }
 
     unsafe fn clear_thumbnail() {
@@ -7522,11 +7724,18 @@ mod win_gui {
             let hbm = st.thumb_hbitmap;
             st.thumb_hbitmap = null_mut();
             st.thumb_visible = false;
-            Some((st.hwnd_thumb, hbm))
+            st.visual_bmp_w = 0;
+            st.visual_bmp_h = 0;
+            st.visual_scroll_x = 0;
+            st.visual_scroll_y = 0;
+            st.visual_rendering = false;
+            st.visual_cloud_notice = false;
+            st.visual_panning = false;
+            st.pdf_page_hits = 0;
+            Some(hbm)
         });
-        if let Some((h_thumb, old_hbm)) = old {
+        if let Some(old_hbm) = old {
             if !old_hbm.is_null() {
-                SendMessageW(h_thumb, STM_SETIMAGE_VAL, IMAGE_BITMAP_VAL, 0);
                 DeleteObject(old_hbm as HGDIOBJ);
             }
         }
@@ -7550,6 +7759,10 @@ mod win_gui {
     }
 
     unsafe fn render_visual_for_current() {
+        render_visual_for_current_ex(false, false);
+    }
+
+    unsafe fn render_visual_for_current_ex(auto_jump_first_hit: bool, scroll_to_bottom: bool) {
         let job = STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let st = borrow.as_mut()?;
@@ -7560,10 +7773,17 @@ mod win_gui {
                 .unwrap_or(&raw_path)
                 .to_string();
             let kind = path_visual_kind(&raw_path);
-            let max_w = (st.rc_preview_area.right - st.rc_preview_area.left - dip(36, st.dpi))
-                .clamp(240, 1000);
-            let max_h = (st.rc_preview_area.bottom - st.rc_preview_area.top - dip(36, st.dpi))
-                .clamp(240, 1000);
+            let viewport_w = (st.rc_preview_area.right - st.rc_preview_area.left - dip(36, st.dpi))
+                .clamp(320, 1800);
+            let viewport_h = (st.rc_preview_area.bottom - st.rc_preview_area.top - dip(36, st.dpi))
+                .clamp(240, 1600);
+            let zoom = st.visual_zoom.clamp(0.5, 2.5);
+            let (eff_terms, eff_regex) =
+                if st.preview_find_open && !st.preview_find_query.trim().is_empty() {
+                    (vec![st.preview_find_query.trim().to_string()], None)
+                } else {
+                    (st.highlight_terms.clone(), st.active_regex.clone())
+                };
             let gdip_mod = st.gdip.as_ref().map(|g| g.module as usize).unwrap_or(0);
             let pdfium_mod = if kind == 2 && ensure_pdfium_loaded(st) {
                 st.pdfium_mod as usize
@@ -7572,18 +7792,24 @@ mod win_gui {
             };
             st.visual_req_id = st.visual_req_id.wrapping_add(1);
             let req_id = st.visual_req_id;
+            st.visual_rendering = kind != 0;
+            st.visual_cloud_notice = false;
             Some((
                 req_id,
                 kind,
                 real,
                 st.dark_mode,
                 st.current_pdf_page,
-                max_w,
-                max_h,
-                st.highlight_terms.clone(),
+                viewport_w,
+                viewport_h,
+                zoom,
+                eff_terms,
+                eff_regex,
+                st.pdf_hit_pages.clone(),
                 gdip_mod,
                 pdfium_mod,
                 st.hwnd_main as usize,
+                st.rc_preview_area,
                 Arc::clone(&st.visual_pending),
             ))
         });
@@ -7594,12 +7820,16 @@ mod win_gui {
             real,
             dark_mode,
             page_idx,
-            max_w,
-            max_h,
+            viewport_w,
+            viewport_h,
+            zoom,
             hl_terms,
+            active_regex,
+            known_hit_pages,
             gdip_mod,
             pdfium_mod,
             hm_raw,
+            rc_area,
             slot,
         )) = job
         else {
@@ -7613,39 +7843,96 @@ mod win_gui {
             return;
         }
 
+        // Show subtle "Rendering..." indicator without blanking the existing page.
+        InvalidateRect(hm_raw as HWND, &rc_area, 0);
+
         thread::spawn(move || {
             let p = Path::new(&real);
-            let (new_hbm, page_cnt) = if kind == 1 {
-                (
-                    load_image_hbitmap_from_mod(
-                        gdip_mod as HMODULE,
-                        dark_mode,
-                        p,
-                        max_w as u32,
-                        max_h as u32,
-                    ),
-                    1,
-                )
+            let payload = if wispseek::scanner::is_cloud_placeholder_path(p) {
+                VisualPayload {
+                    req_id,
+                    hbitmap: 0,
+                    bmp_w: 0,
+                    bmp_h: 0,
+                    page_count: 0,
+                    rendered_page: 0,
+                    page_hits: 0,
+                    first_hit_y: None,
+                    hit_pages: Vec::new(),
+                    is_cloud_notice: true,
+                    scroll_to_bottom: false,
+                    rendered_zoom: zoom,
+                }
+            } else if kind == 1 {
+                let (hbm, bw, bh) = load_image_hbitmap_from_mod(
+                    gdip_mod as HMODULE,
+                    dark_mode,
+                    p,
+                    ((viewport_w as f32 * zoom).round() as u32).clamp(240, 1800),
+                    ((viewport_h as f32 * zoom).round() as u32).clamp(240, 1800),
+                );
+                VisualPayload {
+                    req_id,
+                    hbitmap: hbm as usize,
+                    bmp_w: bw,
+                    bmp_h: bh,
+                    page_count: 1,
+                    rendered_page: 0,
+                    page_hits: 0,
+                    first_hit_y: None,
+                    hit_pages: Vec::new(),
+                    is_cloud_notice: false,
+                    scroll_to_bottom: false,
+                    rendered_zoom: zoom,
+                }
             } else if kind == 2 {
-                render_pdf_page_hbitmap_from_mod(
+                let rendered = crate::pdf_visual::win_render::render_pdf_page_highres(
                     pdfium_mod as HMODULE,
+                    &PDFIUM_RENDER_LOCK,
                     dark_mode,
                     p,
                     page_idx,
-                    max_w,
-                    max_h,
+                    viewport_w,
+                    zoom,
                     &hl_terms,
-                )
+                    active_regex.as_deref(),
+                    &known_hit_pages,
+                    auto_jump_first_hit,
+                );
+                VisualPayload {
+                    req_id,
+                    hbitmap: rendered.hbitmap as usize,
+                    bmp_w: rendered.bmp_w,
+                    bmp_h: rendered.bmp_h,
+                    page_count: rendered.total_pages,
+                    rendered_page: rendered.rendered_page,
+                    page_hits: rendered.page_hits,
+                    first_hit_y: rendered.first_hit_y,
+                    hit_pages: rendered.hit_pages,
+                    is_cloud_notice: false,
+                    scroll_to_bottom,
+                    rendered_zoom: zoom,
+                }
             } else {
-                (null_mut(), 0)
+                VisualPayload {
+                    req_id,
+                    hbitmap: 0,
+                    bmp_w: 0,
+                    bmp_h: 0,
+                    page_count: 0,
+                    rendered_page: 0,
+                    page_hits: 0,
+                    first_hit_y: None,
+                    hit_pages: Vec::new(),
+                    is_cloud_notice: false,
+                    scroll_to_bottom: false,
+                    rendered_zoom: zoom,
+                }
             };
-            let prev = slot
-                .lock()
-                .ok()
-                .and_then(|mut g| g.replace((req_id, new_hbm as usize, page_cnt)));
-            if let Some((_, stale_hbm, _)) = prev {
-                if stale_hbm != 0 {
-                    DeleteObject(stale_hbm as HGDIOBJ);
+            let prev = slot.lock().ok().and_then(|mut g| g.replace(payload));
+            if let Some(stale) = prev {
+                if stale.hbitmap != 0 {
+                    DeleteObject(stale.hbitmap as HGDIOBJ);
                 }
             }
             PostMessageW(hm_raw as HWND, WM_VISUAL_READY, 0, 0);
@@ -7656,40 +7943,62 @@ mod win_gui {
         let applied = STATE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let st = borrow.as_mut()?;
-            let (req_id, new_hbm_raw, page_cnt) =
-                st.visual_pending.lock().ok().and_then(|mut g| g.take())?;
-            if req_id != st.visual_req_id {
-                if new_hbm_raw != 0 {
-                    DeleteObject(new_hbm_raw as HGDIOBJ);
+            let payload = st.visual_pending.lock().ok().and_then(|mut g| g.take())?;
+            if payload.req_id != st.visual_req_id {
+                if payload.hbitmap != 0 {
+                    DeleteObject(payload.hbitmap as HGDIOBJ);
                 }
                 return None;
             }
-            let new_hbm = new_hbm_raw as HBITMAP;
+            let new_hbm = payload.hbitmap as HBITMAP;
             let old_hbm = st.thumb_hbitmap;
             st.thumb_hbitmap = new_hbm;
             st.thumb_visible = !new_hbm.is_null();
-            st.current_pdf_page_count = page_cnt;
-            if page_cnt > 0 && st.current_pdf_page >= page_cnt {
-                st.current_pdf_page = page_cnt - 1;
+            st.visual_bmp_w = payload.bmp_w;
+            st.visual_bmp_h = payload.bmp_h;
+            st.visual_rendered_zoom = payload.rendered_zoom;
+            st.visual_rendering = false;
+            st.visual_cloud_notice = payload.is_cloud_notice;
+            st.current_pdf_page_count = payload.page_count;
+            if payload.page_count > 0 {
+                st.current_pdf_page = payload.rendered_page.clamp(0, payload.page_count - 1);
             }
-            Some((st.hwnd_main, st.hwnd_thumb, new_hbm, old_hbm))
+            st.pdf_page_hits = payload.page_hits;
+            if !payload.hit_pages.is_empty() {
+                st.pdf_hit_pages = payload.hit_pages;
+            }
+
+            let pad = dip(18, st.dpi);
+            let vh = (st.rc_preview_area.bottom - st.rc_preview_area.top).max(1);
+            let total_h = st.visual_bmp_h + pad * 2;
+            st.visual_scroll_x = 0;
+            if payload.scroll_to_bottom {
+                st.visual_scroll_y = (total_h - vh).max(0);
+            } else {
+                st.visual_scroll_y = crate::pdf_visual::auto_scroll_y_for_hit(
+                    payload.first_hit_y.map(|y| y + pad),
+                    total_h,
+                    vh,
+                );
+            }
+            clamp_visual_scroll(st);
+            Some((st.hwnd_main, old_hbm))
         });
-        if let Some((hm, h_thumb, new_hbm, old_hbm)) = applied {
-            SendMessageW(
-                h_thumb,
-                STM_SETIMAGE_VAL,
-                IMAGE_BITMAP_VAL,
-                new_hbm as isize,
-            );
+        if let Some((hm, old_hbm)) = applied {
             if !old_hbm.is_null() {
                 DeleteObject(old_hbm as HGDIOBJ);
             }
             layout_controls(hm);
             update_action_enabled_states();
+            InvalidateRect(hm, null(), 0);
         }
     }
 
     unsafe fn step_pdf_page(delta: i32) {
+        step_pdf_page_ex(delta, false);
+    }
+
+    unsafe fn step_pdf_page_ex(delta: i32, scroll_to_bottom: bool) {
         let changed = STATE.with(|c| {
             let mut b = c.borrow_mut();
             let Some(st) = b.as_mut() else {
@@ -7707,7 +8016,30 @@ mod win_gui {
             }
         });
         if changed {
-            render_visual_for_current();
+            render_visual_for_current_ex(false, scroll_to_bottom);
+        }
+    }
+
+    unsafe fn step_pdf_hit_page(forward: bool) {
+        let changed = STATE.with(|c| {
+            let mut b = c.borrow_mut();
+            let Some(st) = b.as_mut() else {
+                return false;
+            };
+            let Some(target) =
+                crate::pdf_visual::step_hit_page(&st.pdf_hit_pages, st.current_pdf_page, forward)
+            else {
+                return false;
+            };
+            if target != st.current_pdf_page || st.thumb_hbitmap.is_null() {
+                st.current_pdf_page = target;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            render_visual_for_current_ex(false, false);
         }
     }
 
@@ -9327,6 +9659,11 @@ mod win_gui {
                 st.current_has_visual = has_visual;
                 st.current_pdf_page = 0;
                 st.current_pdf_page_count = 0;
+                st.pdf_hit_pages.clear();
+                st.pdf_page_hits = 0;
+                st.visual_scroll_x = 0;
+                st.visual_scroll_y = 0;
+                st.visual_cloud_notice = false;
                 st.hovered_header_tip = false;
                 st.inspector_title = fname;
                 st.inspector_path = hit.path.clone();
@@ -9464,28 +9801,44 @@ mod win_gui {
         }
         InvalidateRect(hwnd_preview, null(), 1);
 
-        let first_pg = entries
-            .first()
-            .and_then(|e| e.page_num)
-            .map(|p| (p - 1).max(0));
+        let pdf_hit_pages = if has_visual
+            && path_visual_kind(&hit.path) == 2
+            && !wispseek::scanner::is_cloud_placeholder_path(Path::new(&hit.path))
+        {
+            crate::pdf_visual::extract_pdf_hit_pages(&full_text, &terms, active_regex.as_deref())
+        } else {
+            Vec::new()
+        };
+        let first_pg = pdf_hit_pages.first().copied().or_else(|| {
+            entries
+                .first()
+                .and_then(|e| e.page_num)
+                .map(|p| (p - 1).max(0))
+        });
         let meta = format_inspector_meta(&hit, &entries, 0, char_cnt, en);
 
-        STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                st.match_entries = entries;
-                st.summary_jump_map = summary_jumps;
-                st.current_match_idx = 0;
-                st.inspector_meta = meta;
-                if let Some(pg0) = first_pg {
-                    if st.current_pdf_page_count == 0 {
-                        st.current_pdf_page = pg0;
-                    }
+        let auto_jump = STATE.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let Some(st) = b.as_mut() else {
+                return false;
+            };
+            st.match_entries = entries;
+            st.summary_jump_map = summary_jumps;
+            st.current_match_idx = 0;
+            st.inspector_meta = meta;
+            st.pdf_hit_pages = pdf_hit_pages;
+            let first_load = st.current_pdf_page_count == 0;
+            if let Some(pg0) = first_pg {
+                if first_load {
+                    st.current_pdf_page = pg0;
                 }
             }
+            first_load
         });
 
         if mode == PreviewMode::VisualPage && has_visual {
-            render_visual_for_current();
+            layout_controls(hwnd_main);
+            render_visual_for_current_ex(auto_jump, false);
         } else {
             update_action_enabled_states();
             InvalidateRect(hwnd_main, null(), 0);
@@ -10475,6 +10828,39 @@ mod win_gui {
     fn load_preview_text(hit: &SearchHit, terms: &[String], en: bool) -> String {
         let path = hit.path.as_str();
         let fallback_snippet = hit.snippet.as_str();
+        if wispseek::scanner::is_cloud_placeholder_path(Path::new(path)) {
+            let fname = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path);
+            return if en {
+                format!(
+                    "--- [Cloud-Only Placeholder · Download Protected] ---\n\n\
+                     File: {fname}\n\
+                     Size: {}\n\
+                     Modified: {}\n\
+                     Path: {path}\n\n\
+                     WispSeek skipped reading this cloud-only placeholder (OneDrive / Nutstore / WPS Cloud / iCloud) \
+                     to avoid triggering silent background downloads.\n\
+                     Click \"Open\" above to download and open it on demand.",
+                    format_size(hit.size),
+                    format_unix_mtime(hit.mtime),
+                )
+            } else {
+                format!(
+                    "--- [云端按需文件 · 已开启防自动下载保护] ---\n\n\
+                     文件：{fname}\n\
+                     大小：{}\n\
+                     修改时间：{}\n\
+                     路径：{path}\n\n\
+                     该文件目前仅保存在云端（OneDrive / 坚果云 / WPS 云盘等按需占位符），WispSeek 仅检索其文件名，\
+                     未读取正文以避免静默拉取下载占用磁盘与流量。\n\
+                     如需查阅完整正文，请点击上方「打开文件」按需下载到本地。",
+                    format_size(hit.size),
+                    format_unix_mtime(hit.mtime),
+                )
+            };
+        }
         if let Some((archive, inner)) = path.split_once("!/") {
             let worker = worker_exe_for_gui();
             if let Some(inner_text) = extract_archive_inner_preview(
@@ -14057,6 +14443,39 @@ mod win_gui {
                     }
                     None => {}
                 }
+                let visual_click = STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let Some(st) = b.as_mut() else {
+                        return 0u8;
+                    };
+                    if st.preview_mode == PreviewMode::VisualPage && st.current_has_visual {
+                        if let Some(prc) = visual_hit_pill_rect_for_state(st) {
+                            if x >= prc.left && x <= prc.right && y >= prc.top && y <= prc.bottom {
+                                return 1;
+                            }
+                        }
+                        let a = st.rc_preview_area;
+                        if x >= a.left
+                            && x <= a.right
+                            && y >= a.top
+                            && y <= a.bottom
+                            && !st.thumb_hbitmap.is_null()
+                        {
+                            st.visual_panning = true;
+                            st.visual_pan_start = (x, y);
+                            st.visual_pan_origin = (st.visual_scroll_x, st.visual_scroll_y);
+                            return 2;
+                        }
+                    }
+                    0
+                });
+                if visual_click == 1 {
+                    step_pdf_hit_page(true);
+                    return 0;
+                } else if visual_click == 2 {
+                    SetCapture(hwnd);
+                    return 0;
+                }
                 let hit_split = STATE.with(|c| {
                     let mut b = c.borrow_mut();
                     let Some(st) = b.as_mut() else {
@@ -14088,11 +14507,19 @@ mod win_gui {
             WM_MOUSEMOVE => {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let (updated, hover_changed, tip_change) = STATE.with(|c| {
+                let (updated, visual_panned, hover_changed, tip_change) = STATE.with(|c| {
                     let mut b = c.borrow_mut();
                     let Some(st) = b.as_mut() else {
-                        return (false, false, None);
+                        return (false, false, false, None);
                     };
+                    if st.visual_panning {
+                        let dx = x - st.visual_pan_start.0;
+                        let dy = y - st.visual_pan_start.1;
+                        st.visual_scroll_x = st.visual_pan_origin.0 - dx;
+                        st.visual_scroll_y = st.visual_pan_origin.1 - dy;
+                        clamp_visual_scroll(st);
+                        return (false, true, false, None);
+                    }
                     if st.dragging_splitter {
                         let mut rc: RECT = zeroed();
                         GetClientRect(hwnd, &mut rc);
@@ -14104,7 +14531,7 @@ mod win_gui {
                             let body_h = (st.footer_y - list_top - dip(88, st.dpi)).max(160);
                             st.splitter_pct = (((y - list_top) * 100) / body_h).clamp(22, 74);
                         }
-                        return (true, false, None);
+                        return (true, false, false, None);
                     }
                     let over_split = if st.hits.is_empty() {
                         false
@@ -14147,7 +14574,7 @@ mod win_gui {
                     } else {
                         None
                     };
-                    (false, hc, tip_change)
+                    (false, false, hc, tip_change)
                 });
                 if let Some((h_tt, tip_txt)) = tip_change {
                     if !tip_txt.is_empty() {
@@ -14163,6 +14590,15 @@ mod win_gui {
                 }
                 if updated {
                     layout_controls(hwnd);
+                    0
+                } else if visual_panned {
+                    let rc_vis = STATE.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .map(|s| s.rc_preview_area)
+                            .unwrap_or_else(|| zeroed())
+                    });
+                    InvalidateRect(hwnd, &rc_vis, 0);
                     0
                 } else if hover_changed {
                     InvalidateRect(hwnd, null(), 0);
@@ -14190,25 +14626,143 @@ mod win_gui {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONUP => {
-                let was_drag = STATE.with(|c| {
+                let (was_split, was_pan) = STATE.with(|c| {
                     let mut b = c.borrow_mut();
                     let Some(st) = b.as_mut() else {
-                        return false;
+                        return (false, false);
                     };
-                    if st.dragging_splitter {
+                    let sp = if st.dragging_splitter {
                         st.dragging_splitter = false;
                         true
                     } else {
                         false
-                    }
+                    };
+                    let pn = if st.visual_panning {
+                        st.visual_panning = false;
+                        true
+                    } else {
+                        false
+                    };
+                    (sp, pn)
                 });
-                if was_drag {
+                if was_split {
                     ReleaseCapture();
                     save_window_layout(hwnd);
                     InvalidateRect(hwnd, null(), 0);
                     0
+                } else if was_pan {
+                    ReleaseCapture();
+                    0
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_RBUTTONUP => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let hit_pill = STATE.with(|c| {
+                    let b = c.borrow();
+                    let st = b.as_ref()?;
+                    let prc = visual_hit_pill_rect_for_state(st)?;
+                    Some(x >= prc.left && x <= prc.right && y >= prc.top && y <= prc.bottom)
+                });
+                if hit_pill == Some(true) {
+                    step_pdf_hit_page(false);
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_MOUSEWHEEL_MSG => {
+                let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+                let ctrl = (wparam & MK_CONTROL_FLAG) != 0;
+                let mut pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut pt);
+                enum WheelAct {
+                    None,
+                    Zoom(RECT),
+                    Scroll(RECT),
+                    StepPage(i32, bool),
+                }
+                let act = STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let Some(st) = b.as_mut() else {
+                        return WheelAct::None;
+                    };
+                    if st.preview_mode != PreviewMode::VisualPage || !st.current_has_visual {
+                        return WheelAct::None;
+                    }
+                    let a = st.rc_preview_area;
+                    if pt.x < a.left || pt.x > a.right || pt.y < a.top || pt.y > a.bottom {
+                        return WheelAct::None;
+                    }
+                    if ctrl {
+                        let step = if delta > 0 { 0.15f32 } else { -0.15f32 };
+                        let next_z = (st.visual_zoom + step).clamp(0.5, 2.5);
+                        if (next_z - st.visual_zoom).abs() > 0.001 {
+                            st.visual_zoom = (next_z * 20.0).round() / 20.0;
+                            clamp_visual_scroll(st);
+                            return WheelAct::Zoom(a);
+                        }
+                        return WheelAct::None;
+                    }
+                    let pad = dip(18, st.dpi);
+                    let vh = (a.bottom - a.top).max(1);
+                    let (_, dh) = visual_scaled_dims(st);
+                    let max_sy = (dh + pad * 2 - vh).max(0);
+                    let step_px = dip(96, st.dpi);
+                    if max_sy == 0 {
+                        if st.current_pdf_page_count > 1 {
+                            return WheelAct::StepPage(if delta < 0 { 1 } else { -1 }, delta > 0);
+                        }
+                        return WheelAct::None;
+                    }
+                    let old_sy = st.visual_scroll_y;
+                    let target =
+                        (old_sy + if delta < 0 { step_px } else { -step_px }).clamp(0, max_sy);
+                    if target != old_sy {
+                        st.visual_scroll_y = target;
+                        WheelAct::Scroll(a)
+                    } else if st.current_pdf_page_count > 1 {
+                        if delta < 0
+                            && old_sy >= max_sy
+                            && st.current_pdf_page + 1 < st.current_pdf_page_count
+                        {
+                            WheelAct::StepPage(1, false)
+                        } else if delta > 0 && old_sy <= 0 && st.current_pdf_page > 0 {
+                            WheelAct::StepPage(-1, true)
+                        } else {
+                            WheelAct::None
+                        }
+                    } else {
+                        WheelAct::None
+                    }
+                });
+                match act {
+                    WheelAct::Zoom(rc_vis) => {
+                        SetTimer(hwnd, TIMER_VISUAL_ZOOM, 110, None);
+                        InvalidateRect(hwnd, &rc_vis, 0);
+                        let mb = STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .map(|s| s.rc_inspector_bar)
+                                .unwrap_or_else(|| zeroed())
+                        });
+                        InvalidateRect(hwnd, &mb, 0);
+                        0
+                    }
+                    WheelAct::Scroll(rc_vis) => {
+                        InvalidateRect(hwnd, &rc_vis, 0);
+                        0
+                    }
+                    WheelAct::StepPage(dir, to_bot) => {
+                        step_pdf_page_ex(dir, to_bot);
+                        0
+                    }
+                    WheelAct::None => DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
             }
             WM_SIZE => {
@@ -14490,6 +15044,9 @@ mod win_gui {
                 if wparam == TIMER_DEBOUNCE {
                     KillTimer(hwnd, TIMER_DEBOUNCE);
                     perform_search();
+                } else if wparam == TIMER_VISUAL_ZOOM {
+                    KillTimer(hwnd, TIMER_VISUAL_ZOOM);
+                    render_visual_for_current_ex(false, false);
                 } else if wparam == TIMER_WAKE_RECONCILE {
                     KillTimer(hwnd, TIMER_WAKE_RECONCILE);
                     restart_watcher_async();
@@ -15091,6 +15648,7 @@ mod win_gui {
                 if let Some(dlg_hwnd) = open_dlg {
                     DestroyWindow(dlg_hwnd);
                 }
+                clear_thumbnail();
                 ShowWindow(hwnd, SW_HIDE);
                 save_window_layout(hwnd);
                 trim_idle_memory();

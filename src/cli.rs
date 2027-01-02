@@ -1863,9 +1863,14 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
     let needle_low = needle.to_lowercase();
     let hl = vec![needle.clone()];
     let mut hits = 0usize;
+    let mut cloud_skipped = 0usize;
     let mut json_hits: Vec<Value> = Vec::new();
 
     for file in &scan.files {
+        if file.is_cloud {
+            cloud_skipped += 1;
+            continue;
+        }
         if !is_text_like(&file.path) {
             continue;
         }
@@ -1900,6 +1905,7 @@ fn run_direct<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut i
             "total": hits,
             "returned": json_hits.len(),
             "truncated": truncated,
+            "cloud_skipped": cloud_skipped,
             "zero_index_writes": true,
             "hits": json_hits
         });

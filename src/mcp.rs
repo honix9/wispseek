@@ -396,7 +396,9 @@ fn deduplicate_hits(store: &Store, hits: Vec<SearchHit>) -> (Vec<DedupGroup>, us
     let mut buckets: Vec<Vec<SearchHit>> = Vec::with_capacity(hits.len());
 
     for hit in hits {
-        let key = if size_counts.get(&hit.size).copied().unwrap_or(0) <= 1 {
+        let key = if size_counts.get(&hit.size).copied().unwrap_or(0) <= 1
+            || crate::scanner::is_cloud_placeholder_path(Path::new(&hit.path))
+        {
             format!("uniq:{}", hit.id)
         } else {
             let is_archive_member = hit.path.contains("!/") || hit.path.contains("!\\");
@@ -1369,6 +1371,15 @@ fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
                         "blocked by Secret Firewall ({reason}): refusing to expose credential file to MCP client"
                     ),
                     "敏感凭据/密钥文件受本地安全防火墙保护，不可经由 MCP 读取。",
+                ));
+            }
+            if crate::scanner::is_cloud_placeholder_path(Path::new(path)) {
+                return tool_err_structured(StructuredError::new(
+                    "CLOUD_PLACEHOLDER",
+                    format!(
+                        "cloud-only placeholder file protected from automatic download: {path}"
+                    ),
+                    "该文件为云端按需占位符（OneDrive/坚果云/WPS云盘等），为避免静默拉取下载已拦截正文读取；如需读取，请先在本地资源管理器中将其下载脱机可用。",
                 ));
             }
             let offset_chars = args

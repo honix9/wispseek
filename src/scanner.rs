@@ -295,6 +295,23 @@ pub fn is_cloud_placeholder_meta(_meta: &fs::Metadata) -> bool {
     false
 }
 
+/// Prefix used in `files.error_msg` to mark cloud-only placeholder files whose body was skipped
+/// to avoid triggering automatic cloud downloads (OneDrive / Nutstore / WPS Cloud / iCloud).
+pub const CLOUD_PLACEHOLDER_ERR_PREFIX: &str = "cloud_placeholder:";
+
+/// Reports whether `path` (including virtual archive member paths `archive.zip!/inner`) refers to
+/// a Windows cloud-only placeholder whose body read would trigger an automatic cloud download.
+pub fn is_cloud_placeholder_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if let Some((host, _)) = raw.split_once("!/") {
+        is_cloud_placeholder(Path::new(host))
+    } else if let Some((host, _)) = raw.split_once("!\\") {
+        is_cloud_placeholder(Path::new(host))
+    } else {
+        is_cloud_placeholder(path)
+    }
+}
+
 /// Reports whether `path` is a Windows cloud-only placeholder (e.g. OneDrive Files On-Demand)
 /// whose body read would stall indexing by triggering an internet download.
 #[cfg(windows)]

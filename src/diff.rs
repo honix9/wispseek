@@ -173,6 +173,12 @@ pub fn extract_document_for_diff(
                 .to_string(),
         );
     }
+    if crate::scanner::is_cloud_placeholder_path(path) {
+        return Err(format!(
+            "云端按需文件已受保护，不自动触发下载（请先在资源管理器/云盘客户端将其下载到本地再对比）: {}",
+            path.display()
+        ));
+    }
     if !path.exists() {
         return Err(format!("文件不存在: {}", path.display()));
     }

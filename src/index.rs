@@ -284,6 +284,8 @@ pub struct IndexStatus {
     pub indexed: usize,
     /// Count of files with `status = 1` (skipped).
     pub skipped: usize,
+    /// Count of cloud-only placeholder files protected from automatic cloud download (filename-only).
+    pub cloud_placeholders: usize,
     /// Count of files with `status = 2` (error).
     pub errors: usize,
     /// Count of rows in the FTS5 `docs` table.
@@ -3195,7 +3197,10 @@ impl Store {
                 .and_then(|n| n.to_str())
                 .unwrap_or(&path);
             let name_hit = re.is_match(fname);
-            if filter.name_only || status != STATUS_OK {
+            if filter.name_only
+                || status != STATUS_OK
+                || crate::scanner::is_cloud_placeholder_path(Path::new(&path))
+            {
                 if name_hit {
                     matched.push(SearchHit {
                         id,
@@ -3205,6 +3210,8 @@ impl Store {
                         score: -1.0,
                         snippet: if filter.name_only {
                             fname.to_string()
+                        } else if crate::scanner::is_cloud_placeholder_path(Path::new(&path)) {
+                            format!("[云端按需文件·仅文件名] {fname}")
                         } else {
                             format!("[文件名匹配] {fname}")
                         },
@@ -3477,6 +3484,15 @@ impl Store {
                 format!("blocked by Secret Firewall ({reason})"),
             ));
         }
+        if crate::scanner::is_cloud_placeholder_path(Path::new(path_str)) {
+            return Err(AppError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "{} cloud-only placeholder protected from automatic download",
+                    crate::scanner::CLOUD_PLACEHOLDER_ERR_PREFIX
+                ),
+            ));
+        }
         if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
             if let Some(exe) = self.worker_exe.as_deref() {
                 if let Ok(resp) = run_subprocess_extract(
@@ -3717,12 +3733,13 @@ impl Store {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
 
-        let (files, indexed, skipped, errors) = self
+        let (files, indexed, skipped, cloud_placeholders, errors) = self
             .conn
             .query_row(
                 "SELECT COUNT(*), \
                  COALESCE(SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END), 0), \
                  COALESCE(SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END), 0), \
+                 COALESCE(SUM(CASE WHEN status = 1 AND (error_msg LIKE 'cloud_placeholder%' OR error_msg LIKE 'cloud placeholder%') THEN 1 ELSE 0 END), 0), \
                  COALESCE(SUM(CASE WHEN status = 2 THEN 1 ELSE 0 END), 0) \
                  FROM files",
                 [],
@@ -3732,6 +3749,7 @@ impl Store {
                         row.get::<_, i64>(1)?.max(0) as usize,
                         row.get::<_, i64>(2)?.max(0) as usize,
                         row.get::<_, i64>(3)?.max(0) as usize,
+                        row.get::<_, i64>(4)?.max(0) as usize,
                     ))
                 },
             )
@@ -3763,6 +3781,7 @@ impl Store {
             files,
             indexed,
             skipped,
+            cloud_placeholders,
             errors,
             docs,
             tokenizer_version,
@@ -4580,6 +4599,9 @@ pub fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
 }
 
 fn compute_fast_hash(path: &Path) -> Option<String> {
+    if crate::scanner::is_cloud_placeholder_path(path) {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -4627,7 +4649,10 @@ fn prepare_single(
     let outcome = if is_cloud {
         DocOutcome::Skipped {
             error_kind: ErrorKind::Unsupported.as_str(),
-            error_msg: "cloud placeholder file (filename indexed only)".to_string(),
+            error_msg: format!(
+                "{} cloud-only file (filename indexed only, body skipped to avoid download)",
+                crate::scanner::CLOUD_PLACEHOLDER_ERR_PREFIX
+            ),
             image_meta: None,
         }
     } else {
@@ -4830,6 +4855,9 @@ fn read_excerpt_for_embedding(
     worker_exe: Option<&Path>,
     subproc_timeout: std::time::Duration,
 ) -> String {
+    if crate::scanner::is_cloud_placeholder_path(path) {
+        return String::new();
+    }
     const EMBED_CHARS: usize = 1600;
     let path_str = path.to_string_lossy();
     if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
@@ -4891,6 +4919,9 @@ pub fn extract_snippet_source_text(
     worker_exe: Option<&Path>,
     subproc_timeout: std::time::Duration,
 ) -> Option<(String, bool)> {
+    if crate::scanner::is_cloud_placeholder_path(path) {
+        return None;
+    }
     let path_str = path.to_string_lossy();
     if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
         let exe = worker_exe?;
@@ -5010,6 +5041,13 @@ pub fn hydrate_hit_snippet(
     worker_exe: Option<&Path>,
     subproc_timeout: std::time::Duration,
 ) -> SnippetHydration {
+    if crate::scanner::is_cloud_placeholder_path(path) {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        return SnippetHydration::FilenameOnly(format!("[云端按需文件·仅文件名] {fname}"));
+    }
     let Some((clean, truncated)) = extract_snippet_source_text(path, worker_exe, subproc_timeout)
     else {
         let fname = path
