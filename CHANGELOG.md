@@ -7,6 +7,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ## [Unreleased]
 
+### Added
+- **800k-Row Semantic Scaling (`185×` Speedup) & Non-Blocking Embedding Progress (`src/index.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v230_semantic_scale_800k.rs`, `docs/BENCHMARK.md`)**:
+  - Replaced full-table SQLite vector scans on large corpora (`> 2,048` vectors) with a lazy-loaded, mean-centered **1-bit Binary Quantization (POPCNT Hamming) → Top-M Exact `f32` Rerank** engine keyed by O(1) `PRAGMA data_version` + `VECTOR_WRITE_GEN`, cutting 800,000-row (160,000 × 512-dim) vector search from **P50 `870.70 ms` / Max `1,030.13 ms`** down to **P50 `4.71 ms` / P95 `7.25 ms` / Max `7.46 ms`** (auto-unloaded on hide-to-tray via `clear_vector_cache()`).
+  - Batched vector writes per transaction and wired live progress percentage (`done/total (%)`) to the GUI status bar while concurrent read-only keyword search stays completely unblocked.
+- **One-Click Index Backup, Integrity-Verified Restore & Cross-PC Migration Wizard (`src/backup.rs`, `src/cli.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v235_backup_restore_migrate.rs`)**:
+  - Added WAL-consistent `VACUUM INTO` snapshot packaging (`wispseek backup` / GUI `...` → *Backup Index Archive*), SHA-256 + `PRAGMA integrity_check` verification, machine-local token isolation, and interactive cross-PC root prefix remapping (`wispseek restore --remap old=new` / GUI Migration Wizard) enabling immediate search on a new PC with zero FTS5 rebuild (`indexed = 0, updated = 0`).
+- **One-Click Sanitized Diagnostic Bundle (`src/diag.rs`, `src/cli.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v240_diagnostic_bundle.rs`)**:
+  - Added `wispseek diag --db ... --out ... [--json]` and GUI `...` → *Export Sanitized Diagnostic Bundle* exporting `summary.json`, `issues_sanitized.json`, `config_sanitized.json`, `logs_tail.txt`, and `README_DIAGNOSTICS.txt` with verified zero leakage of usernames, hostnames, raw filenames, document contents, or credentials.
+- **First-Run Onboarding & Uninstall Data Safety (`src/disks.rs`, `src/bin/wispseek-gui/main.rs`, `installer/wispseek.iss`, `installer/wispseek-full.iss`, `scripts/verify-install-uninstall.ps1`)**:
+  - Resolved redirected Windows Shell Known Folders (`SHGetKnownFolderPath` for Desktop/Documents/Downloads moved to `D:\` or enterprise OneDrive), added live initial-scan empty-state messaging, enabled `DisableReadyPage=yes`, and switched uninstallers to preserve `%LOCALAPPDATA%\WispSeek` by default (interactive prompt or explicit `/PURGEDATA=1`).
+- **Code Signing Reputation Matrix, Gated SignPath CI Hook, MCP Examples & Plugin Architecture Evaluation (`CODE_SIGNING.md`, `.github/workflows/release.yml`, `docs/MCP_EXAMPLES.md`, `docs/PLUGIN_DESIGN.md`)**:
+  - Documented OV / EV / Azure Artifact Signing / SignPath OSS cost & post-2024 SmartScreen reputation comparison and wired an opt-in `signpath/github-action-submit-signing-request@v3` stage into `release.yml`.
+  - Added 3 copy-paste, live-tested MCP client recipes (`Claude Desktop`, `Cursor/VS Code/Antigravity`, `Claude Code CLI`) in `docs/MCP_EXAMPLES.md` and the explicit No-Go / future subprocess contract evaluation in `docs/PLUGIN_DESIGN.md`.
+
 ---
 
 ## [0.4.1] - 2027-01-02
