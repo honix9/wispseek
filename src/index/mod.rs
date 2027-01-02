@@ -23,8 +23,8 @@ use crate::rerank::{
 };
 use crate::scanner::{scan_roots_with_control, ScanConfig, ScannedFile};
 use crate::subproc::{
-    current_worker_executable, run_subprocess_extract, ArchiveEntry, PersistentWorker,
-    DEFAULT_SUBPROC_TIMEOUT,
+    current_worker_executable, run_cached_snippet_extract, shutdown_shared_snippet_worker,
+    ArchiveEntry, PersistentWorker, DEFAULT_SUBPROC_TIMEOUT,
 };
 use crate::tokenizer::{
     contains_any_whole_term, filename_fts_tokens, fts_tokens, highlight_regex_span, highlight_span,
@@ -436,9 +436,12 @@ impl Store {
         self.migrated_needs_rebuild
     }
 
-    /// Releases idle SQLite page-cache memory back to the OS (called when hiding GUI to tray).
+    /// Releases idle SQLite page-cache memory, shared snippet worker, and vector caches back to
+    /// the OS (called when hiding GUI to tray so idle RAM stays `< 10 MB` and CPU `0%`).
     pub fn shrink_memory(&self) {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+        clear_vector_cache();
+        shutdown_shared_snippet_worker();
     }
 
     /// Touches the FTS5 B-tree index directory (`docs_idx`) so the OS page cache is pre-warmed
@@ -4081,7 +4084,7 @@ impl Store {
         }
         if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
             if let Some(exe) = self.worker_exe.as_deref() {
-                if let Ok(resp) = run_subprocess_extract(
+                if let Ok(resp) = run_cached_snippet_extract(
                     exe,
                     Path::new(archive_path),
                     max_bytes,
@@ -4106,7 +4109,7 @@ impl Store {
             Some(ExtractorKind::Text) => extract_text_file(p, max_bytes)?.text,
             Some(ExtractorKind::Office | ExtractorKind::Pdf | ExtractorKind::Image) => {
                 if let Some(exe) = self.worker_exe.as_deref() {
-                    let resp = run_subprocess_extract(exe, p, max_bytes, self.subproc_timeout)?;
+                    let resp = run_cached_snippet_extract(exe, p, max_bytes, self.subproc_timeout)?;
                     if resp.ok {
                         resp.text
                     } else {
@@ -4216,7 +4219,7 @@ impl Store {
 
         if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
             if let Some(exe) = self.worker_exe.as_deref() {
-                if let Ok(resp) = run_subprocess_extract(
+                if let Ok(resp) = run_cached_snippet_extract(
                     exe,
                     Path::new(archive_path),
                     max_bytes,
@@ -4245,7 +4248,7 @@ impl Store {
             }
             Some(ExtractorKind::Office | ExtractorKind::Pdf | ExtractorKind::Image) => {
                 if let Some(exe) = self.worker_exe.as_deref() {
-                    let resp = run_subprocess_extract(exe, p, max_bytes, self.subproc_timeout)?;
+                    let resp = run_cached_snippet_extract(exe, p, max_bytes, self.subproc_timeout)?;
                     if resp.ok {
                         let (clean, _) = crate::secrets::redact_secrets(&resp.text);
                         return Ok(Some((path_str, clean)));
@@ -5633,7 +5636,7 @@ fn read_excerpt_for_embedding(
     let path_str = path.to_string_lossy();
     if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
         if let Some(exe) = worker_exe {
-            if let Ok(resp) = run_subprocess_extract(
+            if let Ok(resp) = run_cached_snippet_extract(
                 exe,
                 Path::new(archive_path),
                 SNIPPET_READ_LIMIT,
@@ -5657,7 +5660,8 @@ fn read_excerpt_for_embedding(
             .unwrap_or_default(),
         Some(ExtractorKind::Office | ExtractorKind::Pdf | ExtractorKind::Image) => {
             if let Some(exe) = worker_exe {
-                if let Ok(resp) = run_subprocess_extract(exe, path, 64 * 1024, subproc_timeout) {
+                if let Ok(resp) = run_cached_snippet_extract(exe, path, 64 * 1024, subproc_timeout)
+                {
                     if resp.ok {
                         return resp.text.chars().take(EMBED_CHARS).collect();
                     }
@@ -5696,7 +5700,7 @@ pub fn extract_snippet_source_text(
     let path_str = path.to_string_lossy();
     if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
         let exe = worker_exe?;
-        let resp = run_subprocess_extract(
+        let resp = run_cached_snippet_extract(
             exe,
             Path::new(archive_path),
             SNIPPET_READ_LIMIT,
@@ -5722,7 +5726,7 @@ pub fn extract_snippet_source_text(
         Some(ExtractorKind::Office | ExtractorKind::Pdf) => {
             let exe = worker_exe?;
             let resp =
-                run_subprocess_extract(exe, path, SNIPPET_READ_LIMIT, subproc_timeout).ok()?;
+                run_cached_snippet_extract(exe, path, SNIPPET_READ_LIMIT, subproc_timeout).ok()?;
             if !resp.ok {
                 return None;
             }
