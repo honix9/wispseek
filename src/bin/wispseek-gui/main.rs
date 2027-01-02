@@ -14402,14 +14402,43 @@ mod win_gui {
                                                         let pct = (p.done * 100)
                                                             .checked_div(p.total)
                                                             .unwrap_or(100);
+                                                        let eta_s = match p.eta_secs {
+                                                            Some(s) if s >= 3600.0 => {
+                                                                let h = (s / 3600.0).floor() as u64;
+                                                                let m = ((s % 3600.0) / 60.0).round() as u64;
+                                                                if en_vec {
+                                                                    format!(" · ETA {h}h {m}m")
+                                                                } else {
+                                                                    format!(" · 预计剩余 {h}小时{m}分")
+                                                                }
+                                                            }
+                                                            Some(s) if s >= 60.0 => {
+                                                                let m = (s / 60.0).floor() as u64;
+                                                                let sec = (s % 60.0).round() as u64;
+                                                                if en_vec {
+                                                                    format!(" · ETA {m}m {sec}s")
+                                                                } else {
+                                                                    format!(" · 预计剩余 {m}分{sec}秒")
+                                                                }
+                                                            }
+                                                            Some(s) if s > 0.5 => {
+                                                                let sec = s.round() as u64;
+                                                                if en_vec {
+                                                                    format!(" · ETA {sec}s")
+                                                                } else {
+                                                                    format!(" · 预计剩余 {sec}秒")
+                                                                }
+                                                            }
+                                                            _ => String::new(),
+                                                        };
                                                         let line = if en_vec {
                                                             format!(
-                                                                "Embedding ({prog_mdl}): {}/{} ({pct}%) · keyword search ready",
+                                                                "Embedding ({prog_mdl}): {}/{} ({pct}%){eta_s} · keyword search ready",
                                                                 p.done, p.total
                                                             )
                                                         } else {
                                                             format!(
-                                                                "向量构建中（{prog_mdl}）：{}/{} ({pct}%) · 关键词搜索随时可用",
+                                                                "向量构建中（{prog_mdl}）：{}/{} ({pct}%){eta_s} · 关键词搜索随时可用",
                                                                 p.done, p.total
                                                             )
                                                         };

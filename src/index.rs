@@ -592,11 +592,14 @@ pub struct VectorBuildStats {
 }
 
 /// Live progress snapshot emitted while building local persistent document vectors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VectorBuildProgress {
     pub done: usize,
     pub total: usize,
     pub embedded: usize,
+    pub elapsed_secs: f64,
+    pub docs_per_sec: f64,
+    pub eta_secs: Option<f64>,
 }
 
 /// Wrapper around a SQLite connection backing full-text search and persisted local config.
@@ -1468,7 +1471,12 @@ impl Store {
                 .map_err(|msg| AppError::new(ErrorKind::Internal, msg))?;
         }
 
-        let cap = if max_docs == 0 { 5000 } else { max_docs };
+        let t_start = Instant::now();
+        let cap: i64 = if max_docs == 0 {
+            i64::MAX
+        } else {
+            max_docs as i64
+        };
         let mut candidates: Vec<(i64, String, f64)> = Vec::new();
         {
             let mut stmt = self
@@ -1483,7 +1491,7 @@ impl Store {
                     AppError::with_source(ErrorKind::Internal, "query vector candidates", err)
                 })?;
             let rows = stmt
-                .query_map(params![&cfg.model, STATUS_OK, cap as i64], |r| {
+                .query_map(params![&cfg.model, STATUS_OK, cap], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
@@ -1562,10 +1570,26 @@ impl Store {
 
             done += batch.len();
             if let Some(cb) = on_progress.as_deref_mut() {
+                let elapsed_secs = t_start.elapsed().as_secs_f64();
+                let docs_per_sec = if elapsed_secs > 0.001 {
+                    (done as f64) / elapsed_secs
+                } else {
+                    0.0
+                };
+                let eta_secs = if done >= total {
+                    Some(0.0)
+                } else if docs_per_sec > 0.0 {
+                    Some(((total - done) as f64) / docs_per_sec)
+                } else {
+                    None
+                };
                 cb(VectorBuildProgress {
                     done,
                     total,
                     embedded: stats.embedded,
+                    elapsed_secs,
+                    docs_per_sec,
+                    eta_secs,
                 });
             }
         }
