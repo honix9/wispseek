@@ -1,17 +1,34 @@
-//! Optional, strictly loopback-only Hybrid BM25 + Local Embedding semantic reranker (RRF).
+//! Optional local Hybrid BM25 + Embedding semantic reranker (RRF).
 //!
-//! Connects ONLY to local services (`127.0.0.1` / `localhost` / `[::1]`) such as Ollama
-//! (`/api/embed`) or `llama.cpp` (`/v1/embeddings`) using stdlib HTTP/1.1 with zero extra
-//! dependencies and zero outbound internet access.
+//! Supports two strictly offline/local modes with zero outbound internet access:
+//! 1. **Built-in lightweight Chinese office semantic encoder** (`endpoint = "builtin"`,
+//!    `model = "builtin:zh-office-v1"`, 256-dim L2-normalized vectors, optional `< 100 MB`
+//!    SHA-256-verified `.wsem` quantized word-vector pack) — works out of the box with zero
+//!    external services and zero resident tray RAM.
+//! 2. **Local loopback embedding server** (`127.0.0.1` / `localhost` / `[::1]`) such as Ollama
+//!    (`/api/embed`) or `llama.cpp` (`/v1/embeddings`).
 
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::index::SearchHit;
+use crate::tokenizer::{is_cjk, normalize_cjk_char};
+
+/// Special endpoint identifier for the built-in zero-dependency offline Chinese semantic encoder.
+pub const BUILTIN_ENDPOINT: &str = "builtin";
+/// Default built-in Chinese office semantic model name recorded in `doc_vectors.model`.
+pub const BUILTIN_ZH_MODEL: &str = "builtin:zh-office-v1";
+/// Vector dimensionality of the built-in semantic encoder (256 × 4 B = 1 KiB/doc).
+pub const BUILTIN_DIM: usize = 256;
+/// Hard ceiling for optional downloadable `.wsem` semantic model packs (< 100 MB).
+pub const MAX_MODEL_PACKAGE_BYTES: u64 = 100 * 1024 * 1024;
+const WSEM_MAGIC: &[u8; 4] = b"WSEM";
 
 /// Default local embedding timeout so unresponsive local servers never stall search UX.
 const RERANK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -22,10 +39,549 @@ const MAX_RERANK_CANDIDATES: usize = 30;
 /// Configuration for optional local semantic reranking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemanticConfig {
-    /// Local loopback base URL (e.g. `http://127.0.0.1:11434` for Ollama or `http://127.0.0.1:8080/v1/embeddings`).
+    /// Either `"builtin"` for the out-of-the-box offline Chinese model, or a strictly loopback
+    /// base URL (e.g. `http://127.0.0.1:11434` for Ollama or `http://127.0.0.1:8080/v1/embeddings`).
     pub endpoint: String,
-    /// Embedding model name (e.g. `bge-m3`, `nomic-embed-text`).
+    /// Embedding model name (e.g. `builtin:zh-office-v1`, `bge-m3`, `nomic-embed-text`).
     pub model: String,
+}
+
+impl SemanticConfig {
+    /// Returns the out-of-the-box offline built-in Chinese semantic model configuration.
+    pub fn builtin() -> Self {
+        Self {
+            endpoint: BUILTIN_ENDPOINT.to_string(),
+            model: BUILTIN_ZH_MODEL.to_string(),
+        }
+    }
+}
+
+/// Reports whether `endpoint` selects the built-in zero-server offline semantic encoder.
+pub fn is_builtin_endpoint(endpoint: &str) -> bool {
+    let low = endpoint.trim().to_ascii_lowercase();
+    low == BUILTIN_ENDPOINT || low.starts_with("builtin://")
+}
+
+/// Curated Chinese office / enterprise / finance / legal / IT semantic concept clusters.
+/// Terms within the same cluster project into a shared orthogonal semantic subspace so queries
+/// with zero literal character overlap (e.g. `员工工资福利` vs `职工薪酬绩效待遇`) retrieve cleanly.
+const ZH_CONCEPT_CLUSTERS: &[&[&str]] = &[
+    &[
+        "工资",
+        "薪酬",
+        "薪资",
+        "待遇",
+        "绩效",
+        "奖金",
+        "津贴",
+        "补贴",
+        "五险一金",
+        "发薪",
+        "社保",
+        "公积金",
+        "年终奖",
+    ],
+    &[
+        "员工", "职工", "人员", "干部", "雇员", "职员", "同仁", "团队", "在职", "入职", "离职",
+        "人事",
+    ],
+    &[
+        "福利",
+        "关怀",
+        "体检",
+        "休假",
+        "年假",
+        "工会",
+        "慰问",
+        "补助",
+        "餐补",
+        "交通补",
+    ],
+    &[
+        "廉洁",
+        "廉政",
+        "反腐",
+        "反腐败",
+        "纪检",
+        "监察",
+        "党风",
+        "巡察",
+        "巡视",
+        "警示",
+        "违纪",
+        "违规",
+        "执纪",
+        "问责",
+    ],
+    &[
+        "风险",
+        "隐患",
+        "漏洞",
+        "薄弱环节",
+        "苗头",
+        "防控",
+        "预警",
+        "排查",
+        "自查",
+        "红线",
+        "底线",
+    ],
+    &[
+        "整改",
+        "纠偏",
+        "落实",
+        "闭环",
+        "销号",
+        "督办",
+        "台账",
+        "回头看",
+        "推进",
+        "举措",
+        "措施",
+    ],
+    &[
+        "采购",
+        "招标",
+        "投标",
+        "招投标",
+        "比价",
+        "询价",
+        "供应商",
+        "竞标",
+        "招采",
+        "中标",
+        "评标",
+        "集采",
+    ],
+    &[
+        "预算", "经费", "财务", "报销", "成本", "费用", "开支", "资金", "结算", "决算", "核算",
+        "收支", "降本", "增效",
+    ],
+    &[
+        "审计", "核查", "稽核", "抽查", "内审", "财审", "对账", "盘点", "清查", "账目",
+    ],
+    &[
+        "合同",
+        "协议",
+        "契约",
+        "甲方",
+        "乙方",
+        "违约",
+        "履约",
+        "签章",
+        "盖章",
+        "补充协议",
+        "标的",
+        "法务",
+        "条款",
+    ],
+    &[
+        "党建",
+        "党委",
+        "支部",
+        "党支部",
+        "党员",
+        "党群",
+        "主题党日",
+        "三会一课",
+        "民主生活会",
+        "组织生活会",
+        "党课",
+    ],
+    &[
+        "会议",
+        "纪要",
+        "办公会",
+        "座谈会",
+        "推进会",
+        "动员会",
+        "部署会",
+        "议题",
+        "决议",
+        "议定",
+        "三重一大",
+    ],
+    &[
+        "通知",
+        "通报",
+        "公告",
+        "通告",
+        "请示",
+        "批复",
+        "函",
+        "提醒函",
+        "签报",
+        "公文",
+        "红头",
+        "印发",
+        "转发",
+    ],
+    &[
+        "安全",
+        "安全生产",
+        "应急",
+        "消防",
+        "演练",
+        "事故",
+        "值班",
+        "隐患排查",
+        "防汛",
+        "环保",
+        "危化",
+    ],
+    &[
+        "工程", "项目", "施工", "建设", "竣工", "验收", "监理", "工期", "进度", "滞后", "延期",
+        "图纸", "造价",
+    ],
+    &[
+        "考核",
+        "绩效考核",
+        "kpi",
+        "指标",
+        "评分",
+        "考评",
+        "测评",
+        "述职",
+        "评优",
+        "奖惩",
+        "目标责任",
+    ],
+    &[
+        "培训", "学习", "赋能", "授课", "考试", "宣贯", "教育", "讲义", "课件", "研讨", "交流",
+    ],
+    &[
+        "制度", "办法", "规定", "细则", "章程", "规范", "手册", "指引", "流程", "标准", "sop",
+        "合规",
+    ],
+    &[
+        "客户", "市场", "营销", "销售", "业务", "订单", "营收", "利润", "增长", "拓展", "合作",
+        "伙伴",
+    ],
+    &[
+        "数据", "报表", "统计", "汇总", "台账", "清单", "明细", "同比", "环比", "指标", "分析",
+        "年报", "月报",
+    ],
+    &[
+        "系统",
+        "软件",
+        "平台",
+        "网络",
+        "服务器",
+        "数据库",
+        "信息",
+        "数字化",
+        "运维",
+        "账号",
+        "权限",
+        "密码",
+    ],
+    &[
+        "故障",
+        "崩溃",
+        "卡顿",
+        "未响应",
+        "死机",
+        "闪退",
+        "报错",
+        "异常",
+        "延迟",
+        "慢",
+        "阻塞",
+        "修复",
+        "排查",
+        "bug",
+    ],
+    &[
+        "港口",
+        "码头",
+        "泊位",
+        "集装箱",
+        "散杂货",
+        "吞吐量",
+        "船舶",
+        "航线",
+        "物流",
+        "堆场",
+        "装卸",
+        "海运",
+    ],
+    &[
+        "资产",
+        "设备",
+        "物资",
+        "固定资产",
+        "折旧",
+        "报废",
+        "维保",
+        "检修",
+        "租赁",
+        "房产",
+        "车辆",
+    ],
+    &[
+        "信访", "投诉", "举报", "线索", "谈话", "函询", "初核", "立案", "审理", "处分", "诫勉",
+        "案卷",
+    ],
+    &[
+        "计划", "规划", "方案", "要点", "总结", "汇报", "报告", "调研", "意见", "建议", "思路",
+        "安排",
+    ],
+    &[
+        "档案", "归档", "卷宗", "目录", "凭证", "备份", "保管", "销毁", "借阅", "机密", "保密",
+        "涉密",
+    ],
+    &[
+        "审批", "审核", "核准", "签字", "会签", "流转", "oa", "待办", "流程", "请假", "出差",
+        "用车",
+    ],
+    &[
+        "税务",
+        "发票",
+        "增值税",
+        "所得税",
+        "抵扣",
+        "纳税",
+        "开票",
+        "税率",
+        "汇算",
+        "退税",
+    ],
+    &[
+        "贷款",
+        "融资",
+        "授信",
+        "利率",
+        "担保",
+        "抵押",
+        "银行",
+        "现金流",
+        "回款",
+        "应收",
+        "应付",
+        "账款",
+    ],
+];
+
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Verification summary for an optional downloadable `.wsem` quantized semantic model package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelPackageVerification {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub entry_count: usize,
+    pub dim: usize,
+}
+
+/// Writes a compact `WSEM` v1 int8-quantized semantic word-vector package and returns its SHA-256.
+pub fn write_wsem_model_package(
+    path: &Path,
+    dim: usize,
+    entries: &[(&str, &[f32])],
+) -> Result<String, String> {
+    if dim == 0 || dim > 1024 {
+        return Err(format!("invalid WSEM dimension: {dim}"));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create model dir failed: {e}"))?;
+    }
+    let mut f = File::create(path).map_err(|e| format!("create model file failed: {e}"))?;
+    f.write_all(WSEM_MAGIC)
+        .map_err(|e| format!("write magic failed: {e}"))?;
+    f.write_all(&1u16.to_le_bytes())
+        .map_err(|e| format!("write version failed: {e}"))?;
+    f.write_all(&(dim as u16).to_le_bytes())
+        .map_err(|e| format!("write dim failed: {e}"))?;
+    f.write_all(&(entries.len() as u32).to_le_bytes())
+        .map_err(|e| format!("write count failed: {e}"))?;
+
+    for &(token, vec) in entries {
+        if vec.len() != dim {
+            return Err(format!(
+                "vector dim mismatch for '{token}': {} != {dim}",
+                vec.len()
+            ));
+        }
+        let tb = token.as_bytes();
+        let tlen = u16::try_from(tb.len()).map_err(|_| "token too long".to_string())?;
+        let max_abs = vec.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-6);
+        let scale = max_abs / 127.0;
+        f.write_all(&tlen.to_le_bytes())
+            .map_err(|e| format!("write token len failed: {e}"))?;
+        f.write_all(tb)
+            .map_err(|e| format!("write token failed: {e}"))?;
+        f.write_all(&scale.to_le_bytes())
+            .map_err(|e| format!("write scale failed: {e}"))?;
+        let q: Vec<u8> = vec
+            .iter()
+            .map(|&v| ((v / scale).round().clamp(-127.0, 127.0) as i8) as u8)
+            .collect();
+        f.write_all(&q)
+            .map_err(|e| format!("write quantized vec failed: {e}"))?;
+    }
+    f.flush().map_err(|e| format!("flush model failed: {e}"))?;
+    drop(f);
+
+    let sha = crate::updater::sha256_file(path)?;
+    Ok(sha)
+}
+
+/// Validates an external `.wsem` model package: enforces `< 100 MB` size ceiling, `WSEM` header
+/// integrity, and optional SHA-256 verification.
+pub fn verify_model_package(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<ModelPackageVerification, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("read model metadata failed: {e}"))?;
+    let size_bytes = meta.len();
+    if size_bytes == 0 || size_bytes >= MAX_MODEL_PACKAGE_BYTES {
+        return Err(format!(
+            "model package size {size_bytes} bytes exceeds strict <100 MB limit ({MAX_MODEL_PACKAGE_BYTES} bytes)"
+        ));
+    }
+
+    let mut reader =
+        BufReader::new(File::open(path).map_err(|e| format!("open model failed: {e}"))?);
+    let mut hdr = [0u8; 12];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("truncated WSEM header: {e}"))?;
+    if &hdr[0..4] != WSEM_MAGIC {
+        return Err("invalid WSEM model package magic".to_string());
+    }
+    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let dim = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+    let entry_count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if ver != 1 || dim == 0 || dim > 1024 {
+        return Err(format!("unsupported WSEM version={ver} dim={dim}"));
+    }
+    drop(reader);
+
+    let sha256 = crate::updater::sha256_file(path)?;
+    if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        if !sha256.eq_ignore_ascii_case(exp) {
+            return Err(format!(
+                "model SHA-256 mismatch: expected {exp}, got {sha256}"
+            ));
+        }
+    }
+
+    Ok(ModelPackageVerification {
+        path: path.to_path_buf(),
+        size_bytes,
+        sha256,
+        entry_count,
+        dim,
+    })
+}
+
+/// Computes a 256-dimensional L2-normalized semantic vector for a single Chinese/English text
+/// using the built-in zero-dependency concept + subword projection engine.
+pub fn embed_text_builtin(text: &str) -> Vec<f32> {
+    let mut vec = vec![0.0f32; BUILTIN_DIM];
+    if text.trim().is_empty() {
+        return vec;
+    }
+
+    // Normalize CJK Traditional->Simplified & ASCII lowercase for uniform projection.
+    let norm: String = text
+        .chars()
+        .take(2400)
+        .map(|c| {
+            if is_cjk(c) {
+                normalize_cjk_char(c)
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+
+    // Layer 1 (dims 0..192): Curated Chinese office semantic concept subspace.
+    // Every cluster projects onto 3 orthogonal basis axes so related concepts share high cosine
+    // similarity even with zero literal character overlap.
+    const CONCEPT_DIMS: usize = 192;
+    for (cluster_idx, terms) in ZH_CONCEPT_CLUSTERS.iter().enumerate() {
+        let mut hits = 0u32;
+        for &term in *terms {
+            if norm.contains(term) {
+                hits += 1;
+            }
+        }
+        if hits > 0 {
+            let weight = 3.2 * (1.0 + (hits as f32).ln());
+            for k in 0..3u64 {
+                let h = fnv1a_64_bytes(&format!("concept:{cluster_idx}:{k}").into_bytes());
+                let axis = (h as usize) % CONCEPT_DIMS;
+                let sign = if ((h >> 63) & 1) == 0 { 1.0 } else { -1.0 };
+                vec[axis] += sign * weight;
+            }
+        }
+    }
+
+    // Layer 2 (dims 192..256): Signed feature hashing over CJK bigrams & ASCII tokens so
+    // proper nouns, numbers, and out-of-cluster domain terms remain smoothly represented.
+    const HASH_BASE: usize = CONCEPT_DIMS;
+    const HASH_DIMS: usize = BUILTIN_DIM - CONCEPT_DIMS;
+    let chars: Vec<char> = norm.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if is_cjk(chars[i]) {
+            let mut j = i;
+            while j < chars.len() && is_cjk(chars[j]) {
+                j += 1;
+            }
+            // Project CJK bigrams (and singletons for 1-char runs)
+            if j - i == 1 {
+                let s: String = chars[i..j].iter().collect();
+                let h = fnv1a_64_bytes(s.as_bytes());
+                let axis = HASH_BASE + ((h as usize) % HASH_DIMS);
+                let sign = if ((h >> 63) & 1) == 0 { 1.0 } else { -1.0 };
+                vec[axis] += sign * 0.45;
+            } else {
+                for p in i..(j - 1) {
+                    let mut buf = [0u8; 8];
+                    let n1 = chars[p].encode_utf8(&mut buf[..4]).len();
+                    let n2 = chars[p + 1].encode_utf8(&mut buf[n1..n1 + 4]).len();
+                    let h = fnv1a_64_bytes(&buf[..n1 + n2]);
+                    let axis = HASH_BASE + ((h as usize) % HASH_DIMS);
+                    let sign = if ((h >> 63) & 1) == 0 { 1.0 } else { -1.0 };
+                    vec[axis] += sign * 0.65;
+                }
+            }
+            i = j;
+        } else if chars[i].is_ascii_alphanumeric() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j - i >= 2 {
+                let tok: String = chars[i..j].iter().collect();
+                let h = fnv1a_64_bytes(tok.as_bytes());
+                let axis = HASH_BASE + ((h as usize) % HASH_DIMS);
+                let sign = if ((h >> 63) & 1) == 0 { 1.0 } else { -1.0 };
+                vec[axis] += sign * 0.85;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    l2_normalize(&mut vec);
+    vec
+}
+
+/// Batch-embeds texts with the built-in zero-dependency offline Chinese semantic encoder.
+pub fn embed_texts_builtin(inputs: &[String]) -> Vec<Vec<f32>> {
+    inputs.iter().map(|s| embed_text_builtin(s)).collect()
 }
 
 /// Validates that `url` targets strictly a loopback host (`127.0.0.1`, `localhost`, or `[::1]`)
@@ -150,6 +706,9 @@ pub fn embed_texts_with_timeout(
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
+    if is_builtin_endpoint(&cfg.endpoint) {
+        return Ok(embed_texts_builtin(inputs));
+    }
     let (host_header, addr, req_path) = parse_loopback_endpoint(&cfg.endpoint)?;
     let payload = json!({
         "model": cfg.model,
@@ -203,6 +762,11 @@ pub fn embed_texts(inputs: &[String], cfg: &SemanticConfig) -> Result<Vec<Vec<f3
 /// Probes a strictly loopback-only local embedding server (Ollama `/api/tags` or OpenAI
 /// `/v1/models`) and returns the list of discovered local model names.
 pub fn probe_local_endpoint(url: &str) -> Result<Vec<String>, String> {
+    if url.trim().is_empty() || is_builtin_endpoint(url) {
+        return Ok(vec![format!(
+            "{BUILTIN_ZH_MODEL}（内置离线中文办公语义模型，无需外部服务）"
+        )]);
+    }
     let (host_header, addr, _req_path) = parse_loopback_endpoint(url)?;
     for probe_path in ["/api/tags", "/v1/models"] {
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {

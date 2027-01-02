@@ -432,6 +432,7 @@ mod win_gui {
     const ID_SET_CHK_AUTO_UPDATE: usize = 324;
     const ID_SET_BTN_CHECK_UPDATE: usize = 325;
     const ID_SET_BTN_UPDATE_SOURCE: usize = 326;
+    const ID_SET_CHK_SEMANTIC: usize = 327;
     const ID_SET_DRIVE_BASE: usize = 330;
 
     const HOTKEY_ALT_Q: i32 = 1;
@@ -484,6 +485,7 @@ mod win_gui {
         chk_all_names: HWND,
         chk_quick_launcher: HWND,
         chk_cjk_seg: HWND,
+        chk_semantic: HWND,
         chk_auto_update: HWND,
         btn_update_source: HWND,
         btn_optimize: HWND,
@@ -12184,11 +12186,11 @@ mod win_gui {
                 .unwrap_or((0, 0))
         });
         let s4_title = if en {
-            format!("Advanced · Optional Local Vector Search (loopback Ollama · {vec_done}/{vec_total} embedded)")
+            format!("Enable local semantic search (built-in Chinese model, zero setup · {vec_done}/{vec_total} embedded)")
         } else {
-            format!("高级 · 可选本地向量搜索（需本机 Ollama，普通办公可忽略 · 已向量化 {vec_done}/{vec_total} 份）")
+            format!("启用本地语义检索（内置轻量中文模型，开箱即用 · 已向量化 {vec_done}/{vec_total} 份）")
         };
-        mk_sec(&s4_title, 20, y_s4, 576);
+        let chk_semantic = mk_chk(&s4_title, ID_SET_CHK_SEMANTIC, 20, y_s4 - 2, 576);
         let rc_sem_ep = RECT {
             left: dip(20, d),
             top: dip(y_s4 + 26, d),
@@ -12210,7 +12212,11 @@ mod win_gui {
             null(),
         );
         SendMessageW(edit_sem_endpoint, WM_SETFONT, font_small as usize, 1);
-        let ep_cue = to_wide("http://127.0.0.1:11434");
+        let ep_cue = to_wide(if en {
+            "builtin (or http://127.0.0.1:11434)"
+        } else {
+            "留空=内置中文模型，或填 http://127.0.0.1:11434"
+        });
         SendMessageW(
             edit_sem_endpoint,
             EM_SETCUEBANNER_VAL,
@@ -12391,6 +12397,7 @@ mod win_gui {
                     chk_all_names,
                     chk_quick_launcher,
                     chk_cjk_seg,
+                    chk_semantic,
                     chk_auto_update,
                     btn_update_source,
                     btn_optimize,
@@ -12428,6 +12435,7 @@ mod win_gui {
             chk_batt_defer: (HWND, bool),
             chk_all_names: (HWND, bool),
             chk_cjk_seg: (HWND, bool),
+            chk_semantic: (HWND, bool),
             chk_quick_launcher: (HWND, bool),
             chk_auto_update: (HWND, bool),
             btn_src: HWND,
@@ -12491,9 +12499,16 @@ mod win_gui {
                 })
                 .collect();
 
+            let sem_enabled = sem.is_some();
             let (sem_ep, sem_mdl) = match sem {
+                Some(s) if wispseek::rerank::is_builtin_endpoint(&s.endpoint) => {
+                    (String::new(), s.model)
+                }
                 Some(s) => (s.endpoint, s.model),
-                None => (String::new(), "bge-m3".to_string()),
+                None => (
+                    String::new(),
+                    wispseek::rerank::BUILTIN_ZH_MODEL.to_string(),
+                ),
             };
             Some(SettingsSnapshot {
                 roots_list: dlg.roots_list,
@@ -12507,6 +12522,7 @@ mod win_gui {
                 chk_batt_defer: (dlg.chk_batt_defer, batt_defer),
                 chk_all_names: (dlg.chk_all_names, all_names),
                 chk_cjk_seg: (dlg.chk_cjk_seg, cjk_seg),
+                chk_semantic: (dlg.chk_semantic, sem_enabled),
                 chk_quick_launcher: (dlg.chk_quick_launcher, ql_mode),
                 chk_auto_update: (dlg.chk_auto_update, auto_upd),
                 btn_src: dlg.btn_update_source,
@@ -12543,6 +12559,7 @@ mod win_gui {
             s.chk_batt_defer,
             s.chk_all_names,
             s.chk_cjk_seg,
+            s.chk_semantic,
             s.chk_quick_launcher,
             s.chk_auto_update,
         ] {
@@ -12599,6 +12616,7 @@ mod win_gui {
                 dlg.chk_batt_defer,
                 dlg.chk_all_names,
                 dlg.chk_cjk_seg,
+                dlg.chk_semantic,
                 dlg.chk_quick_launcher,
                 dlg.chk_auto_update,
                 dlg.update_source_pref.as_setting(),
@@ -12626,6 +12644,7 @@ mod win_gui {
             chk_batt_defer,
             chk_all_names,
             chk_cjk_seg,
+            chk_semantic,
             chk_quick_launcher,
             chk_auto_update,
             src_pref_str,
@@ -12662,6 +12681,7 @@ mod win_gui {
         let val_batt = chk(chk_batt_defer);
         let val_all_names = chk(chk_all_names);
         let val_cjk = chk(chk_cjk_seg);
+        let sem_on = SendMessageW(chk_semantic, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL;
         let val_auto_upd = chk(chk_auto_update);
         let ql_on = SendMessageW(chk_quick_launcher, BM_GETCHECK, 0, 0) as usize == BST_CHECKED_VAL;
         let dirs_raw = get_window_text(edit_excl_dirs);
@@ -12689,7 +12709,11 @@ mod win_gui {
                 let _ = g.set_setting("ui.quick_launcher", if ql_on { "1" } else { "0" });
                 let _ = g.set_setting("update.auto_check", val_auto_upd);
                 let _ = g.set_setting("update.source", src_pref_str);
+                let _ = g.set_semantic_enabled(sem_on);
                 let _ = g.set_semantic_config(&sem_ep, &sem_mdl);
+                if !sem_on {
+                    let _ = g.set_semantic_enabled(false);
+                }
 
                 if let Ok((old_dirs, old_exts)) = g.list_exclusions() {
                     for d in old_dirs {
@@ -13186,24 +13210,48 @@ mod win_gui {
                                 );
                             }
                             Some(Ok((h_ep, h_mdl, db_path, main_raw, msg_slot))) => {
-                                let ep = get_window_text(h_ep).trim().to_string();
-                                let mdl = get_window_text(h_mdl).trim().to_string();
-                                let eff_mdl = if mdl.is_empty() {
+                                let raw_ep = get_window_text(h_ep).trim().to_string();
+                                let raw_mdl = get_window_text(h_mdl).trim().to_string();
+                                let use_builtin = raw_ep.is_empty()
+                                    || wispseek::rerank::is_builtin_endpoint(&raw_ep);
+                                let ep = if use_builtin {
+                                    wispseek::rerank::BUILTIN_ENDPOINT.to_string()
+                                } else {
+                                    raw_ep
+                                };
+                                let eff_mdl = if use_builtin {
+                                    if raw_mdl.is_empty() || raw_mdl == "bge-m3" {
+                                        wispseek::rerank::BUILTIN_ZH_MODEL.to_string()
+                                    } else {
+                                        raw_mdl
+                                    }
+                                } else if raw_mdl.is_empty() {
                                     "bge-m3".to_string()
                                 } else {
-                                    mdl
+                                    raw_mdl
                                 };
-                                if let Err(err) = wispseek::rerank::parse_loopback_endpoint(&ep) {
+                                let valid_ep = use_builtin
+                                    || wispseek::rerank::parse_loopback_endpoint(&ep).is_ok();
+                                if !valid_ep {
+                                    let err =
+                                        wispseek::rerank::parse_loopback_endpoint(&ep).unwrap_err();
                                     MessageBoxW(
                                         hwnd,
                                         to_wide(&format!(
-                                            "请先填入有效的本机回环地址（如 http://127.0.0.1:11434）：\n{err}"
+                                            "请留空（使用内置中文模型）或填入有效的本机回环地址（如 http://127.0.0.1:11434）：\n{err}"
                                         ))
                                         .as_ptr(),
                                         to_wide("构建本地向量库").as_ptr(),
                                         MB_OK | MB_ICONWARNING,
                                     );
                                 } else {
+                                    if let Some(h_chk) = STATE.with(|c| {
+                                        c.borrow().as_ref().and_then(|s| {
+                                            s.settings_dlg.as_ref().map(|d| d.chk_semantic)
+                                        })
+                                    }) {
+                                        SendMessageW(h_chk, BM_SETCHECK, BST_CHECKED_VAL, 0);
+                                    }
                                     set_status_override(Some(format!(
                                         "正在后台构建本地向量库（模型：{eff_mdl}）..."
                                     )));
@@ -13215,6 +13263,7 @@ mod win_gui {
                                     thread::spawn(move || {
                                         let summary = match Store::open(&db_path) {
                                             Ok(mut bg_store) => {
+                                                let _ = bg_store.set_semantic_enabled(true);
                                                 let _ = bg_store.set_semantic_config(&ep, &eff_mdl);
                                                 if let Some(w) = worker {
                                                     bg_store.set_worker_exe(w);

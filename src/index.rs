@@ -1245,12 +1245,48 @@ impl Store {
         Ok(out)
     }
 
-    /// Reads the configured local loopback semantic reranker settings, if enabled.
+    /// Enables or disables local semantic search (when enabled with no custom Ollama endpoint,
+    /// automatically uses the out-of-the-box built-in offline Chinese semantic model).
+    pub fn set_semantic_enabled(&mut self, enabled: bool) -> Result<(), AppError> {
+        self.set_setting("semantic.enabled", if enabled { "1" } else { "0" })
+    }
+
+    /// Reports whether local semantic search is currently enabled.
+    pub fn semantic_enabled(&self) -> bool {
+        if let Ok(Some(v)) = self.get_setting("semantic.enabled") {
+            let low = v.trim().to_ascii_lowercase();
+            return matches!(low.as_str(), "1" | "true" | "yes" | "on");
+        }
+        // Backward compatibility: existing configs that explicitly configured an endpoint remain enabled.
+        self.get_setting("semantic.endpoint")
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Reads the active local semantic configuration (either built-in offline Chinese model or
+    /// custom loopback Ollama/llama.cpp server), if enabled.
     pub fn semantic_config(&self) -> Option<SemanticConfig> {
-        let endpoint = self.get_setting("semantic.endpoint").ok()??;
-        let trimmed = endpoint.trim();
-        if trimmed.is_empty() {
+        if !self.semantic_enabled() {
             return None;
+        }
+        let endpoint = self
+            .get_setting("semantic.endpoint")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let trimmed = endpoint.trim();
+        if trimmed.is_empty() || crate::rerank::is_builtin_endpoint(trimmed) {
+            let model = self
+                .get_setting("semantic.model")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| crate::rerank::BUILTIN_ZH_MODEL.to_string());
+            return Some(SemanticConfig {
+                endpoint: crate::rerank::BUILTIN_ENDPOINT.to_string(),
+                model,
+            });
         }
         let model = self
             .get_setting("semantic.model")
@@ -1349,8 +1385,10 @@ impl Store {
         cancel: Option<&AtomicBool>,
         mut on_progress: Option<&mut dyn FnMut(VectorBuildProgress)>,
     ) -> Result<VectorBuildStats, AppError> {
-        parse_loopback_endpoint(&cfg.endpoint)
-            .map_err(|msg| AppError::new(ErrorKind::Internal, msg))?;
+        if !crate::rerank::is_builtin_endpoint(&cfg.endpoint) {
+            parse_loopback_endpoint(&cfg.endpoint)
+                .map_err(|msg| AppError::new(ErrorKind::Internal, msg))?;
+        }
 
         let cap = if max_docs == 0 { 5000 } else { max_docs };
         let mut candidates: Vec<(i64, String, f64)> = Vec::new();
@@ -1541,12 +1579,15 @@ impl Store {
     /// Configures (or clears if `endpoint` is empty) the optional strictly loopback-only local semantic reranker.
     pub fn set_semantic_config(&mut self, endpoint: &str, model: &str) -> Result<(), AppError> {
         let ep = endpoint.trim();
-        if !ep.is_empty() {
+        if !ep.is_empty() && !crate::rerank::is_builtin_endpoint(ep) {
             parse_loopback_endpoint(ep).map_err(|msg| AppError::new(ErrorKind::Parse, msg))?;
         }
         self.set_setting("semantic.endpoint", ep)?;
         if !model.trim().is_empty() {
             self.set_setting("semantic.model", model.trim())?;
+        }
+        if !ep.is_empty() {
+            self.set_setting("semantic.enabled", "1")?;
         }
         Ok(())
     }

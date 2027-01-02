@@ -521,6 +521,9 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
     };
     let mut endpoint_opt: Option<String> = None;
     let mut model_opt: Option<String> = None;
+    let mut verify_model_path: Option<PathBuf> = None;
+    let mut verify_sha256: Option<String> = None;
+    let mut use_builtin = false;
     let mut max_docs: usize = 2000;
     let mut i = 0;
 
@@ -538,6 +541,18 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
                 model_opt = Some(args[i + 1].as_ref().to_string());
                 i += 2;
             }
+            "--builtin" => {
+                use_builtin = true;
+                i += 1;
+            }
+            "--verify-model" if i + 1 < args.len() => {
+                verify_model_path = Some(PathBuf::from(args[i + 1].as_ref()));
+                i += 2;
+            }
+            "--sha256" if i + 1 < args.len() => {
+                verify_sha256 = Some(args[i + 1].as_ref().to_string());
+                i += 2;
+            }
             "--limit" if i + 1 < args.len() => {
                 max_docs = args[i + 1].as_ref().parse::<usize>().unwrap_or(2000);
                 i += 2;
@@ -545,6 +560,29 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
             "--json" => i += 1,
             _ => i += 1,
         }
+    }
+
+    if let Some(mpath) = verify_model_path {
+        return match crate::rerank::verify_model_package(&mpath, verify_sha256.as_deref()) {
+            Ok(info) => {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(&info).unwrap_or_default()
+                );
+                0
+            }
+            Err(err) => {
+                emit_cli_error(
+                    stderr,
+                    true,
+                    "MODEL_VERIFY_FAILED",
+                    err,
+                    "确认模型包为合法 WSEM v1 格式、体积 <100 MB 且 SHA-256 与预期一致。",
+                );
+                2
+            }
+        };
     }
 
     let mut store = match Store::open(&db) {
@@ -560,19 +598,25 @@ fn run_embed<S: AsRef<str>>(args: &[S], stdout: &mut impl Write, stderr: &mut im
             return 2;
         }
     };
-    if let Some(ref ep) = endpoint_opt {
+    if use_builtin {
+        let mdl = model_opt
+            .as_deref()
+            .unwrap_or(crate::rerank::BUILTIN_ZH_MODEL);
+        let _ = store.set_semantic_config(crate::rerank::BUILTIN_ENDPOINT, mdl);
+    } else if let Some(ref ep) = endpoint_opt {
         let mdl = model_opt.as_deref().unwrap_or("bge-m3");
         if let Err(err) = store.set_semantic_config(ep, mdl) {
             let _ = writeln!(stderr, "invalid loopback semantic config: {err}");
             return 2;
         }
     }
-    let Some(cfg) = store.semantic_config() else {
-        let _ = writeln!(
-            stderr,
-            "no local semantic endpoint configured; pass --endpoint http://127.0.0.1:11434 --model bge-m3"
-        );
-        return 2;
+    let cfg = match store.semantic_config() {
+        Some(c) => c,
+        None => {
+            // Out-of-the-box default: use built-in lightweight offline Chinese semantic model.
+            let _ = store.set_semantic_enabled(true);
+            crate::rerank::SemanticConfig::builtin()
+        }
     };
 
     match store.build_vectors(&cfg, max_docs, None, None) {
