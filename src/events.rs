@@ -85,7 +85,10 @@ impl ChangeEventLog {
     /// Records a raw filesystem mutation, applying Secret Firewall and per-path debouncing.
     /// Rapid bursts on the same path coalesce into a single pending entry without CPU churn.
     pub fn record(&mut self, kind: ChangeKind, path: &str, mtime: f64, size: u64) {
-        if sensitive_path_reason(Path::new(path)).is_some() {
+        let norm_slash = path.replace('\\', "/");
+        if sensitive_path_reason(Path::new(path)).is_some()
+            || sensitive_path_reason(Path::new(&norm_slash)).is_some()
+        {
             return;
         }
         let key = normalize_path_key(path);
