@@ -42,16 +42,16 @@
   - 支持任意两份本地文档跨格式离线对比（`.docx` vs `.pdf`、`.wps` vs `.docx`、`.ofd` vs `.pdf`、`.md` vs `.txt` 等），行内字符与完整数字高亮、疑似版本自动匹配与一键复制 Markdown 差异报告。
   - 内置 **重复文件治理窗口**（右上角 `...` →「重复文件治理」）：按文件大小 + 流式 SHA-256 精确识别内容完全一致的重复组，支持实时切换「保留最新修改 / 保留路径最短」建议，一键将冗余副本**仅移至 Windows 回收站（绝不直接永久删除）**并强制二次确认。
 - **面向中文办公场景的格式覆盖**（二进制解析统一运行在带 30 秒超时与 1 GB Windows Job Object 内存上限的 `--extract-worker-batch` 常驻隔离子进程池中）：
-  - 办公与国产格式：`.docx` / `.xlsx` / `.pptx` / `.doc` / `.xls` / `.xlsb` / `.ppt` / `.wps` / `.et` / `.dps` / `.odt` / `.ods` / `.odp` / `.rtf` / `.ofd` / `.xmind`
+  - 办公与国产格式：`.docx`（含正文、页眉页脚、脚注尾注、批注与 SmartArt）/ `.xlsx`（含工作表与单元格批注）/ `.pptx`（含幻灯片、演讲者备注、批注与 SmartArt）/ `.doc` / `.xls` / `.xlsb` / `.ppt` / `.wps` / `.et` / `.dps` / `.odt` / `.ods` / `.odp` / `.rtf` / `.ofd` / `.xmind`
   - PDF 与离线 OCR：Full 版动态加载 Apache-2.0 `pdfium.dll`（支持复杂中文 PDF 与原页可视化预览），Lite 版使用纯 Rust `lopdf`；扫描版 PDF 与图片（`.png`/`.jpg`/`.bmp`/`.tif`/`.gif`/`.webp`）调用 Windows 系统自带离线 WinRT OCR
   - 电子书、邮件与开发数据：`.epub`（含 DRM 加密识别）、`.mobi` / `.azw3` / `.prc` / `.chm` / `.eml`（完整 MIME 多部分、RFC 2047 中文头、Base64/Quoted-Printable 与 GB18030 解码）、`.msg`（Outlook OLE2 Unicode/ANSI 与纯 HTML 正文）、`.ipynb` / `.sqlite`（含防自索引保护）及常见代码/文本（自动探测 UTF-8 / UTF-16 / GB18030）
   - 压缩包：`.zip`（含包内文档）、`.7z`、`.tar`、`.tar.gz`，可自动调用本机 `7z.exe`/`unrar.exe` 解析 `.rar`
-  - 中文检索体验：文件名全拼与拼音首字母召回（如 `gongwen`/`gw` → `公文写作`、`cwbb` → `财务报表.xlsx`，并内置 `银行`/`会计`/`重庆`/`差旅` 等办公高频多音字）、简繁双向互通、标点断句屏障与多词分色整词高亮
+  - 中文与自然语言检索体验：文件名全拼与拼音首字母召回（如 `gongwen`/`gw` → `公文写作`、`cwbb` → `财务报表.xlsx`，内置高频办公多音字）、简繁双向互通、中英自然语言时间筛选（`上周的会议纪要`、`最近7天`、`近三个月`、`invoice from last week`）、零命中编辑距离 1 拼写纠错建议（`did_you_mean`）、标点断句屏障与多词分色整词高亮
 - **极速悬浮条（`Alt+Q`）与 Secret Firewall**：
   - 无边框悬浮搜索条（回车异步检索 → 再回车直开文件），自动联动 Windows 打开/保存文件对话框（保存框防误覆盖）。
   - 扫描与 MCP 读取默认拦截 `.env`、`*.pem`、`*.key`、`id_rsa`、`credentials.json` 等敏感凭证文件，并在入库、摘要与 MCP 输出前自动脱敏内联密钥。
 - **离线 MCP Server（`wispseek mcp`）与纯回环本地服务**：
-  - 通过 stdio JSON-RPC 2.0 向本地 AI 助手暴露 `wispseek_search`、`wispseek_search_batch`、`wispseek_read_excerpt`、`wispseek_recent_files`、`wispseek_index_status`、`wispseek_issue_files` 六个只读工具。开箱即抄的 Claude Desktop / Cursor / Claude Code 配置与提问示例见 [docs/MCP_EXAMPLES.md](docs/MCP_EXAMPLES.md)。
+  - 通过 stdio JSON-RPC 2.0 向本地 AI 助手暴露 7 个只读工具（`wispseek_search`、`wispseek_search_batch`、`wispseek_read_excerpt`、`wispseek_recent_files`、`wispseek_index_status`、`wispseek_issue_files` 与断点续传变更订阅 `wispseek_watch_changes`）。开箱即抄的 Claude Desktop / Cursor / Claude Code 配置与提问示例见 [docs/MCP_EXAMPLES.md](docs/MCP_EXAMPLES.md)。
 
 ---
 
@@ -108,7 +108,9 @@ wispseek bench --files 100000
 - **5 万份合成文本写入/复扫**（`wispseek bench --files 50000`）：首次写入 **`8.41 s`**（`5,943 文件/秒`），零变更复扫 **`0.43 s`**，千次查询 **P50 `7.14 ms` / P95 `45.94 ms`**。
 - **真实 2.69 GB 生产库瘦身（`wispseek optimize`）**：**`2.69 GB → 0.70 GB`（`-73.99%`）**，耗时 `46.39 s`，Top-5 检索 100% 一致。
 - **三轮崩溃与断电恢复实测**（`tests/v225_crash_recovery.rs`）：索引中途强杀（恢复 `3.48 ms`）、杀进程+删 WAL 断电模拟（恢复 `2.70 ms`）、WAL 尾字节撕裂模拟（恢复 `1.87 ms`）——已提交数据 0 丢失、0 全库重建、`PRAGMA integrity_check = ok`。
-- **排序红蓝对抗套件**（[`tests/v150_ranking_redteam.rs`](tests/v150_ranking_redteam.rs)）：**45/45 全过**（19 组核心 + 21 组中文办公场景 + 5 组拼音与误召回审计）。
+- **排序红蓝对抗套件**（[`tests/v150_ranking_redteam.rs`](tests/v150_ranking_redteam.rs)）：**55/55 全过**（19 组核心 + 21 组中文办公场景 + 5 组拼音与误召回审计 + 10 组深度边界与版本族回归）。
+- **80 万行库 Compact `Q8` AVX2 向量规模化实测**（`tests/v230_semantic_scale_800k.rs`）：16 万 × 512 维向量库体积 **`199.6 MiB`**（较 `734.5 MiB` f32 瘦身 `-72.8%`），冷建 BQ 缓存 **`138.71 ms`**，热语义检索 P50 **`5.52 ms`** / P95 **`6.67 ms`**，BGE 嵌入吞吐 **`91.41 docs/s`**（16 万全文约 `29.2 分钟` 断点续嵌）。
+- **解析器 Fuzz 抗崩溃与 8 线程 WAL 并发压测**（`tests/v285_parser_fuzz_hardening.rs`、`tests/v290_concurrent_wal_soak.rs`）：200+ 畸形/炸弹/深层 XML/损坏 OLE2 样本 0 崩溃 0 卡死；8 并发读写/HTTP/向量/`optimize` 压测 0 `SQLITE_BUSY`。
 - **CI 集成黄金回归套件**（[`tests/golden_baseline.rs`](tests/golden_baseline.rs)）：**7/7 全过**。
 - **开源多格式 CLI 黄金基准**（[`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1)，**12/12 条端到端黄金查询**）：`Scale=100`（608 份 DOCX/WPS/XLSX/OFD/MD/代码）：冷建库 **`0.22 s`**（`2,775 份/秒`）、零变更复扫 **`0.04 s`**、索引库 **`0.43 MB`**、**12/12 全过**。
 

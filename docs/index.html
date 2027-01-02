@@ -273,10 +273,10 @@
             </tr>
             <tr>
               <td><strong><span data-lang="zh">离线语义与 OCR</span><span data-lang="en">Offline Semantics &amp; OCR</span></strong></td>
-              <td><span data-lang="zh">Full 版内置 AVX2 INT8 BGE（67 docs/s，中文语义 5/5，Q8 向量省 70% 体积）+ WinRT OCR</span><span data-lang="en">Bundled AVX2 INT8 BGE (67 docs/s, 5/5 ZH semantic, compact Q8) + WinRT OCR</span></td>
+              <td><span data-lang="zh">Full 版内置 AVX2 4-token GEMM BGE（91 docs/s，热查 P95 15 ms，中文语义 5/5，Q8 省 73% 体积）+ WinRT OCR</span><span data-lang="en">Bundled AVX2 4-token GEMM BGE (91 docs/s, 15 ms P95, 5/5 ZH semantic, compact Q8) + WinRT OCR</span></td>
               <td><span data-lang="zh">无内置语义 / OCR</span><span data-lang="en">No built-in semantics / OCR</span></td>
               <td><span data-lang="zh">内置 OCR，无本地向量语义</span><span data-lang="en">Built-in OCR; no local vector semantics</span></td>
-              <td><strong><span data-lang="zh">强项：极速静态向量嵌入（P95 24 ms）+ 可选多引擎 OCR/CLIP（默认偏英文）</span><span data-lang="en">Stronger: fast static embed (24 ms P95) &amp; optional OCR/CLIP packs (EN-centric)</span></strong></td>
+              <td><strong><span data-lang="zh">强项：极速静态向量建库嵌入 + 可选多引擎 OCR/CLIP 与跨平台 GUI（默认偏英文）</span><span data-lang="en">Stronger: faster static vector indexing, optional OCR/CLIP packs &amp; cross-platform GUI (EN-centric)</span></strong></td>
             </tr>
             <tr>
               <td><strong><span data-lang="zh">代码签名 / SmartScreen</span><span data-lang="en">Authenticode Signing</span></strong></td>
