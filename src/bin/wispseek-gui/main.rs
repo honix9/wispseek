@@ -588,6 +588,7 @@ mod win_gui {
         filter: SearchFilter,
         elapsed_ms: f64,
         should_async_vec: bool,
+        did_you_mean: Option<String>,
         result: Result<SearchResult, String>,
     }
 
@@ -655,6 +656,8 @@ mod win_gui {
         docs_count: usize,
         roots_count: usize,
         last_query_ms: f64,
+        did_you_mean: Option<String>,
+        auto_date_filter_active: bool,
         paused: bool,
         scanning: bool,
         optimizing: bool,
@@ -2482,6 +2485,8 @@ mod win_gui {
                     docs_count: init_docs,
                     roots_count: init_roots,
                     last_query_ms: 0.0,
+                    did_you_mean: None,
+                    auto_date_filter_active: false,
                     paused: false,
                     scanning: false,
                     optimizing: false,
@@ -5512,12 +5517,19 @@ mod win_gui {
             let show_telemetry = st.searching
                 || (!query_text.trim().is_empty() && query_text.trim() == st.active_query.trim());
             if show_telemetry {
-                let badge_txt = format_query_telemetry(
+                let mut badge_txt = format_query_telemetry(
                     st.searching,
                     st.total_hits,
                     st.last_query_ms,
                     st.lang.is_en(),
                 );
+                if !st.searching && st.auto_date_filter_active {
+                    badge_txt.push_str(if st.lang.is_en() {
+                        " · Date filter"
+                    } else {
+                        " · 已按时间筛选"
+                    });
+                }
                 let use_font = if st.searching {
                     st.font_small_bold
                 } else {
@@ -5622,7 +5634,29 @@ mod win_gui {
                 } else if has_q && !st.active_query.trim().is_empty()
                     && query_text.trim() == st.active_query.trim()
                 {
-                    if st.lang.is_en() {
+                    if let Some(ref sug) = st.did_you_mean {
+                        if st.lang.is_en() {
+                            (
+                                format!(
+                                    "No matches for \"{}\" — Did you mean \"{sug}\"?",
+                                    query_text.trim()
+                                ),
+                                format!(
+                                    "Press Tab or click here to search \"{sug}\" immediately, or shorten keywords."
+                                ),
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "未找到「{}」— 您是不是想搜「{sug}」？",
+                                    query_text.trim()
+                                ),
+                                format!(
+                                    "按 Tab 或点击此处立即改搜「{sug}」；也可缩短关键词或切换「全部」分类。"
+                                ),
+                            )
+                        }
+                    } else if st.lang.is_en() {
                         (
                             format!("No matches for \"{}\"", query_text.trim()),
                             "Try shorter keywords, switch to All, or refresh the index.".to_string(),
@@ -7248,6 +7282,26 @@ mod win_gui {
             return true;
         }
         if vk == VK_TAB {
+            let accept_dym = STATE.with(|c| {
+                let b = c.borrow();
+                let st = b.as_ref()?;
+                if st.hits.is_empty() {
+                    st.did_you_mean.clone().map(|sug| (st.hwnd_search, sug))
+                } else {
+                    None
+                }
+            });
+            if let Some((hs, sug)) = accept_dym {
+                set_window_text(hs, &sug);
+                SendMessageW(
+                    hs,
+                    EM_SETSEL,
+                    sug.encode_utf16().count(),
+                    sug.encode_utf16().count() as isize,
+                );
+                perform_search();
+                return true;
+            }
             let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
             let next_focus = STATE.with(|c| {
                 let b = c.borrow();
@@ -9039,6 +9093,8 @@ mod win_gui {
             st.hovered_row = -1;
             st.total_hits = 0;
             st.last_query_ms = 0.0;
+            st.did_you_mean = None;
+            st.auto_date_filter_active = false;
             Some((st.hwnd_main, st.hwnd_list, had_hits))
         });
         if let Some((hm, hl, had_hits)) = info {
@@ -9133,6 +9189,7 @@ mod win_gui {
                     let mut should_async_vec = false;
 
                     // Pure read-only WAL connection: ZERO DDL, ZERO writes, never blocks on background writes!
+                    let mut did_you_mean: Option<String> = None;
                     let outcome = if !db_path.is_empty() && db_path != ":memory:" {
                         match Store::open_readonly(&db_path) {
                             Ok(mut reader) => {
@@ -9145,6 +9202,12 @@ mod win_gui {
                                     0,
                                     &filter,
                                 );
+                                if let Ok(ref sr) = r {
+                                    if sr.total == 0 && !filter.regex_mode {
+                                        did_you_mean =
+                                            reader.suggest_typo_correction(&query, &filter);
+                                    }
+                                }
                                 if r.is_ok()
                                     && matches!(filter.sort_by, SortOrder::Relevance)
                                     && !filter.name_only
@@ -9166,8 +9229,18 @@ mod win_gui {
                             .lock()
                             .map_err(|_| "store mutex poisoned".to_string())
                             .and_then(|g| {
-                                g.search_filtered(&query, PAGE_SIZE.min(MAX_GUI_HITS), 0, &filter)
-                                    .map_err(|e| e.to_string())
+                                let r = g.search_filtered(
+                                    &query,
+                                    PAGE_SIZE.min(MAX_GUI_HITS),
+                                    0,
+                                    &filter,
+                                );
+                                if let Ok(ref sr) = r {
+                                    if sr.total == 0 && !filter.regex_mode {
+                                        did_you_mean = g.suggest_typo_correction(&query, &filter);
+                                    }
+                                }
+                                r.map_err(|e| e.to_string())
                             })
                     };
 
@@ -9181,6 +9254,7 @@ mod win_gui {
                             filter,
                             elapsed_ms,
                             should_async_vec,
+                            did_you_mean,
                             result: outcome,
                         });
                     }
@@ -9217,12 +9291,15 @@ mod win_gui {
             st.last_query_ms = payload.elapsed_ms;
             st.active_query = payload.query.clone();
             st.active_filter = payload.filter.clone();
+            st.did_you_mean = payload.did_you_mean;
 
             if payload.filter.regex_mode {
                 st.active_regex = Some(payload.query.trim().to_string());
                 st.highlight_terms.clear();
+                st.auto_date_filter_active = false;
             } else {
                 let mods = extract_inline_modifiers(&payload.query);
+                st.auto_date_filter_active = mods.min_mtime.is_some() || mods.max_mtime.is_some();
                 st.active_regex = mods.regex_pattern;
                 st.highlight_terms = compile_query(&mods.residual_query)
                     .map(|c| c.highlight_terms)
@@ -9276,7 +9353,7 @@ mod win_gui {
                         let worker = worker_exe_for_gui();
                         let cur_gen = payload.gen;
                         thread::spawn(move || {
-                            if let Ok(mut bg_store) = Store::open(&db_path) {
+                            if let Ok(mut bg_store) = Store::open_readonly(&db_path) {
                                 if let Some(w) = worker {
                                     bg_store.set_worker_exe(w);
                                 }
@@ -15305,6 +15382,7 @@ mod win_gui {
         clear_thumbnail();
         wispseek::bge_int8::unload_cached_bge_model();
         wispseek::index::clear_vector_cache();
+        wispseek::subproc::shutdown_shared_snippet_worker();
         STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.preview_cache.clear();
@@ -15818,6 +15896,11 @@ mod win_gui {
                         return 3u8; // Clickable facet chip -> IDC_HAND
                     }
                     if st.hits.is_empty() {
+                        if st.did_you_mean.is_some()
+                            && (st.rc_filter_rail.bottom..=st.footer_y).contains(&pt.y)
+                        {
+                            return 3u8; // Clickable Did-You-Mean suggestion -> IDC_HAND
+                        }
                         return 0u8;
                     }
                     if st.splitter_x > 0
@@ -15866,6 +15949,25 @@ mod win_gui {
                 });
                 if hit_update_pill {
                     trigger_update_check(true);
+                    return 0;
+                }
+                let clicked_dym = STATE.with(|c| {
+                    let b = c.borrow();
+                    let st = b.as_ref()?;
+                    if !st.hits.is_empty() {
+                        return None;
+                    }
+                    if (st.rc_filter_rail.bottom..=st.footer_y).contains(&y) {
+                        st.did_you_mean.clone().map(|sug| (st.hwnd_search, sug))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((hs, sug)) = clicked_dym {
+                    set_window_text(hs, &sug);
+                    let len16 = sug.encode_utf16().count();
+                    SendMessageW(hs, EM_SETSEL, len16, len16 as isize);
+                    perform_search();
                     return 0;
                 }
                 enum FacetAction {
