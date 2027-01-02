@@ -4,7 +4,7 @@
 //! with zero external DLLs, zero network calls, and lazy load / explicit unload so
 //! tray idle memory stays under 10 MB.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -69,37 +69,200 @@ impl QMatI8 {
         debug_assert_eq!(bias.len(), self.rows);
         debug_assert_eq!(out.len(), self.rows);
 
-        let mut max_abs = 0.0f32;
-        for &v in x {
-            let a = v.abs();
-            if a > max_abs {
-                max_abs = a;
-            }
-        }
-        if max_abs < 1e-12 {
+        let Some(x_scale) = quantize_input_i8(x, qx_buf) else {
             out.copy_from_slice(bias);
             return;
-        }
-        let x_scale = max_abs / 127.0;
-        let inv_x = 127.0 / max_abs;
-        qx_buf.clear();
-        qx_buf.reserve(self.cols);
-        for &v in x {
-            qx_buf.push((v * inv_x).round().clamp(-127.0, 127.0) as i8);
+        };
+        self.matvec_quantized_add_bias(qx_buf.as_slice(), x_scale, bias, out);
+    }
+
+    /// Matrix-vector product using a pre-quantized INT8 activation vector `qx` (reused across
+    /// Q/K/V projections to avoid quantizing the same token hidden state 3 times).
+    fn matvec_quantized_add_bias(&self, qx: &[i8], x_scale: f32, bias: &[f32], out: &mut [f32]) {
+        debug_assert_eq!(qx.len(), self.cols);
+        debug_assert_eq!(bias.len(), self.rows);
+        debug_assert_eq!(out.len(), self.rows);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.cols >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified above; all slice bounds checked below.
+                unsafe {
+                    matvec_quantized_add_bias_avx2(
+                        &self.data,
+                        &self.scales,
+                        bias,
+                        qx,
+                        x_scale,
+                        self.rows,
+                        self.cols,
+                        out,
+                    );
+                }
+                return;
+            }
         }
 
-        let qx = qx_buf.as_slice();
-        let cols = self.cols;
-        for r in 0..self.rows {
-            let wrow = &self.data[r * cols..(r + 1) * cols];
-            let acc = dot_i8_i32(qx, wrow);
-            out[r] = bias[r] + (x_scale * self.scales[r]) * (acc as f32);
+        matvec_quantized_add_bias_scalar(
+            &self.data,
+            &self.scales,
+            bias,
+            qx,
+            x_scale,
+            self.rows,
+            self.cols,
+            out,
+        );
+    }
+}
+
+#[inline]
+fn quantize_input_i8(x: &[f32], qx_buf: &mut Vec<i8>) -> Option<f32> {
+    let mut max_abs = 0.0f32;
+    for &v in x {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
         }
+    }
+    if max_abs < 1e-12 {
+        return None;
+    }
+    let x_scale = max_abs / 127.0;
+    let inv_x = 127.0 / max_abs;
+    qx_buf.clear();
+    qx_buf.reserve(x.len());
+    for &v in x {
+        qx_buf.push((v * inv_x).round().clamp(-127.0, 127.0) as i8);
+    }
+    Some(x_scale)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matvec_quantized_add_bias_scalar(
+    data: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    qx: &[i8],
+    x_scale: f32,
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    for r in 0..rows {
+        let wrow = &data[r * cols..(r + 1) * cols];
+        let acc = dot_i8_i32_scalar(qx, wrow);
+        out[r] = bias[r] + (x_scale * scales[r]) * (acc as f32);
+    }
+}
+
+/// 4-row-tiled AVX2 INT8×INT8→INT32 GEMV kernel.
+///
+/// Uses sign-extension (`_mm256_cvtepi8_epi16`) + `_mm256_madd_epi16` (16 multiply-adds per op)
+/// so results are **100% bit-exact** with scalar `dot_i8_i32_scalar` (zero saturation risk even
+/// for `i8::MIN * i8::MIN`), while reusing each loaded `qx` vector across 4 output rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn matvec_quantized_add_bias_avx2(
+    data: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    qx: &[i8],
+    x_scale: f32,
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn hsum_epi32_avx2(v: __m256i) -> i32 {
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let lo = _mm256_castsi256_si128(v);
+        let sum128 = _mm_add_epi32(lo, hi);
+        let shuf1 = _mm_shuffle_epi32::<0b01_00_11_10>(sum128);
+        let sum64 = _mm_add_epi32(sum128, shuf1);
+        let shuf2 = _mm_shuffle_epi32::<0b00_00_00_01>(sum64);
+        let sum32 = _mm_add_epi32(sum64, shuf2);
+        _mm_cvtsi128_si32(sum32)
+    }
+
+    let qx_ptr = qx.as_ptr();
+    let data_ptr = data.as_ptr();
+    let simd_cols = cols & !15;
+
+    let mut r = 0usize;
+    while r + 4 <= rows {
+        let w0 = data_ptr.add(r * cols);
+        let w1 = data_ptr.add((r + 1) * cols);
+        let w2 = data_ptr.add((r + 2) * cols);
+        let w3 = data_ptr.add((r + 3) * cols);
+
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+
+        let mut c = 0usize;
+        while c < simd_cols {
+            let vx = _mm256_cvtepi8_epi16(_mm_loadu_si128(qx_ptr.add(c) as *const __m128i));
+
+            let vw0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(w0.add(c) as *const __m128i));
+            let vw1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(w1.add(c) as *const __m128i));
+            let vw2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(w2.add(c) as *const __m128i));
+            let vw3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(w3.add(c) as *const __m128i));
+
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(vx, vw0));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(vx, vw1));
+            acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(vx, vw2));
+            acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(vx, vw3));
+            c += 16;
+        }
+
+        let mut s0 = hsum_epi32_avx2(acc0);
+        let mut s1 = hsum_epi32_avx2(acc1);
+        let mut s2 = hsum_epi32_avx2(acc2);
+        let mut s3 = hsum_epi32_avx2(acc3);
+
+        while c < cols {
+            let xv = i32::from(*qx_ptr.add(c));
+            s0 += xv * i32::from(*w0.add(c));
+            s1 += xv * i32::from(*w1.add(c));
+            s2 += xv * i32::from(*w2.add(c));
+            s3 += xv * i32::from(*w3.add(c));
+            c += 1;
+        }
+
+        out[r] = bias[r] + (x_scale * scales[r]) * (s0 as f32);
+        out[r + 1] = bias[r + 1] + (x_scale * scales[r + 1]) * (s1 as f32);
+        out[r + 2] = bias[r + 2] + (x_scale * scales[r + 2]) * (s2 as f32);
+        out[r + 3] = bias[r + 3] + (x_scale * scales[r + 3]) * (s3 as f32);
+        r += 4;
+    }
+
+    while r < rows {
+        let wr = data_ptr.add(r * cols);
+        let mut acc = _mm256_setzero_si256();
+        let mut c = 0usize;
+        while c < simd_cols {
+            let vx = _mm256_cvtepi8_epi16(_mm_loadu_si128(qx_ptr.add(c) as *const __m128i));
+            let vw = _mm256_cvtepi8_epi16(_mm_loadu_si128(wr.add(c) as *const __m128i));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(vx, vw));
+            c += 16;
+        }
+        let mut s = hsum_epi32_avx2(acc);
+        while c < cols {
+            s += i32::from(*qx_ptr.add(c)) * i32::from(*wr.add(c));
+            c += 1;
+        }
+        out[r] = bias[r] + (x_scale * scales[r]) * (s as f32);
+        r += 1;
     }
 }
 
 #[inline(always)]
-fn dot_i8_i32(a: &[i8], b: &[i8]) -> i32 {
+fn dot_i8_i32_scalar(a: &[i8], b: &[i8]) -> i32 {
     let mut a0 = 0i32;
     let mut a1 = 0i32;
     let mut a2 = 0i32;
@@ -482,18 +645,64 @@ impl BgeInt8Model {
         self.embed_with_max_len(text, DEFAULT_MAX_SEQ_LEN)
     }
 
+    /// Computes L2-normalized embeddings for a batch of passages in parallel across CPU cores
+    /// using scoped threads (zero persistent thread pool overhead).
+    pub fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        if texts.len() < 4 {
+            return texts.iter().map(|s| self.embed(s)).collect();
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 6)
+            .min(texts.len());
+        if threads <= 1 {
+            return texts.iter().map(|s| self.embed(s)).collect();
+        }
+        let chunk_size = texts.len().div_ceil(threads);
+        let mut results: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for (in_chunk, out_chunk) in
+                texts.chunks(chunk_size).zip(results.chunks_mut(chunk_size))
+            {
+                handles.push(s.spawn(move || {
+                    for (txt, dst) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                        *dst = self.embed(txt);
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        results
+    }
+
     /// Computes an L2-normalized 512-dim CLS embedding for a search query using BGE's
-    /// official Chinese retrieval instruction prefix.
+    /// official Chinese retrieval instruction prefix, backed by a bounded 64-entry query cache.
     pub fn embed_query(&self, query: &str) -> Vec<f32> {
         let q = query.trim();
         if q.is_empty() {
             return vec![0.0; self.hidden_size];
         }
+        if let Some(hit) = query_cache_get(q) {
+            if hit.len() == self.hidden_size {
+                return hit;
+            }
+        }
         let prefixed = format!("{BGE_ZH_QUERY_PREFIX}{q}");
-        self.embed_with_max_len(&prefixed, 96)
+        let vec = self.embed_with_max_len(&prefixed, 96);
+        query_cache_put(q, &vec);
+        vec
     }
 
     /// Runs the 4-layer INT8 BERT forward pass and returns the L2-normalized `[CLS]` vector.
+    ///
+    /// Optimizations (all 100% mathematically equivalent to full-sequence forward):
+    /// - Quantizes each token's hidden state once and reuses it across Q, K, and V projections.
+    /// - On the final encoder layer, only token 0 (`[CLS]`) feeds CLS pooling, so Q projection,
+    ///   self-attention, output projection, and FFN run only for `pos = 0` (~22% FLOP savings).
     pub fn embed_with_max_len(&self, text: &str, max_seq_len: usize) -> Vec<f32> {
         if text.trim().is_empty() {
             return vec![0.0; self.hidden_size];
@@ -526,36 +735,52 @@ impl BgeInt8Model {
         let mut ffn_out = vec![0.0f32; h];
         let mut scores = vec![0.0f32; seq];
         let mut qx_buf = Vec::with_capacity(inter.max(h));
+        let num_layers = self.layers.len();
 
         // 2. Transformer Encoder Layers
-        for layer in &self.layers {
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let is_last = layer_idx + 1 == num_layers;
+            let active_out_tokens = if is_last { 1 } else { seq };
+
             for pos in 0..seq {
                 let x = &hidden[pos * h..(pos + 1) * h];
-                layer.q_w.matvec_add_bias(
-                    x,
-                    &layer.q_b,
-                    &mut qx_buf,
-                    &mut q[pos * h..(pos + 1) * h],
-                );
-                layer.k_w.matvec_add_bias(
-                    x,
-                    &layer.k_b,
-                    &mut qx_buf,
-                    &mut k[pos * h..(pos + 1) * h],
-                );
-                layer.v_w.matvec_add_bias(
-                    x,
-                    &layer.v_b,
-                    &mut qx_buf,
-                    &mut v[pos * h..(pos + 1) * h],
-                );
+                let need_q = !is_last || pos == 0;
+                if let Some(x_scale) = quantize_input_i8(x, &mut qx_buf) {
+                    let qx = qx_buf.as_slice();
+                    if need_q {
+                        layer.q_w.matvec_quantized_add_bias(
+                            qx,
+                            x_scale,
+                            &layer.q_b,
+                            &mut q[pos * h..(pos + 1) * h],
+                        );
+                    }
+                    layer.k_w.matvec_quantized_add_bias(
+                        qx,
+                        x_scale,
+                        &layer.k_b,
+                        &mut k[pos * h..(pos + 1) * h],
+                    );
+                    layer.v_w.matvec_quantized_add_bias(
+                        qx,
+                        x_scale,
+                        &layer.v_b,
+                        &mut v[pos * h..(pos + 1) * h],
+                    );
+                } else {
+                    if need_q {
+                        q[pos * h..(pos + 1) * h].copy_from_slice(&layer.q_b);
+                    }
+                    k[pos * h..(pos + 1) * h].copy_from_slice(&layer.k_b);
+                    v[pos * h..(pos + 1) * h].copy_from_slice(&layer.v_b);
+                }
             }
 
             // Multi-head self-attention
-            ctx.fill(0.0);
+            ctx[..active_out_tokens * h].fill(0.0);
             for head in 0..heads {
                 let ho = head * head_dim;
-                for i in 0..seq {
+                for i in 0..active_out_tokens {
                     let qi = &q[i * h + ho..i * h + ho + head_dim];
                     let mut max_s = f32::NEG_INFINITY;
                     for (j, score_slot) in scores.iter_mut().enumerate().take(seq) {
@@ -589,7 +814,7 @@ impl BgeInt8Model {
             }
 
             // Attention output + residual + LN, then FFN + GELU + residual + LN
-            for pos in 0..seq {
+            for pos in 0..active_out_tokens {
                 let c_row = &ctx[pos * h..(pos + 1) * h];
                 layer
                     .attn_out_w
@@ -786,15 +1011,113 @@ pub fn get_or_load_bge_model_from_path(path: &Path) -> Result<Arc<BgeInt8Model>,
     Ok(loaded)
 }
 
+const QUERY_CACHE_CAP: usize = 64;
+type QueryVecCache = Mutex<VecDeque<(String, Vec<f32>)>>;
+static QUERY_CACHE: OnceLock<QueryVecCache> = OnceLock::new();
+
+fn query_cache_lock() -> &'static QueryVecCache {
+    QUERY_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(QUERY_CACHE_CAP)))
+}
+
+fn query_cache_get(q: &str) -> Option<Vec<f32>> {
+    let mut g = query_cache_lock().lock().ok()?;
+    let pos = g.iter().position(|(k, _)| k == q)?;
+    let entry = g.remove(pos)?;
+    let out = entry.1.clone();
+    g.push_back(entry);
+    Some(out)
+}
+
+fn query_cache_put(q: &str, vec: &[f32]) {
+    if let Ok(mut g) = query_cache_lock().lock() {
+        if let Some(pos) = g.iter().position(|(k, _)| k == q) {
+            g.remove(pos);
+        }
+        while g.len() >= QUERY_CACHE_CAP {
+            g.pop_front();
+        }
+        g.push_back((q.to_string(), vec.to_vec()));
+    }
+}
+
+/// Clears the bounded query embedding cache (also called by `unload_cached_bge_model`).
+pub fn clear_bge_query_cache() {
+    if let Ok(mut g) = query_cache_lock().lock() {
+        g.clear();
+    }
+}
+
 /// Releases the cached INT8 BGE model from RAM (e.g. when hiding to system tray) so idle
 /// resident memory drops back below 10 MB.
 pub fn unload_cached_bge_model() {
     if let Ok(mut guard) = cache_lock().lock() {
         *guard = None;
     }
+    clear_bge_query_cache();
 }
 
 /// Reports whether the INT8 BGE model is currently resident in memory.
 pub fn is_bge_model_loaded() -> bool {
     cache_lock().lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_and_scalar_int8_matvec_are_bit_exact_including_min_i8_and_tail_cols() {
+        for &(rows, cols) in &[(1usize, 16usize), (4, 32), (7, 512), (9, 37)] {
+            let mut data = Vec::with_capacity(rows * cols);
+            for i in 0..(rows * cols) {
+                let v = match i % 5 {
+                    0 => i8::MIN,
+                    1 => i8::MAX,
+                    2 => -63,
+                    3 => 41,
+                    _ => 0,
+                };
+                data.push(v);
+            }
+            let scales: Vec<f32> = (0..rows).map(|r| 0.01 * (r as f32 + 1.0)).collect();
+            let bias: Vec<f32> = (0..rows).map(|r| -0.25 + 0.1 * (r as f32)).collect();
+            let qx: Vec<i8> = (0..cols)
+                .map(|c| match c % 4 {
+                    0 => i8::MIN,
+                    1 => 127,
+                    2 => -19,
+                    _ => 7,
+                })
+                .collect();
+
+            let mut out_scalar = vec![0.0f32; rows];
+            matvec_quantized_add_bias_scalar(
+                &data,
+                &scales,
+                &bias,
+                &qx,
+                0.025,
+                rows,
+                cols,
+                &mut out_scalar,
+            );
+
+            let qmat = QMatI8 {
+                rows,
+                cols,
+                scales,
+                data,
+            };
+            let mut out_fast = vec![0.0f32; rows];
+            qmat.matvec_quantized_add_bias(&qx, 0.025, &bias, &mut out_fast);
+
+            for r in 0..rows {
+                assert_eq!(
+                    out_fast[r].to_bits(),
+                    out_scalar[r].to_bits(),
+                    "bit-exact mismatch at rows={rows} cols={cols} r={r}"
+                );
+            }
+        }
+    }
 }

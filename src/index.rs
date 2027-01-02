@@ -19,8 +19,8 @@ use crate::media::ImageMetadata;
 use crate::power::{query_power_state, HEAVY_FILE_THRESHOLD_BYTES};
 use crate::query::{compile_query, extract_inline_modifiers, QueryError};
 use crate::rerank::{
-    dot_product_f32_bytes, embed_query, embed_texts_with_timeout, encode_f32_le, l2_normalize,
-    parse_loopback_endpoint, rerank_hits_rrf, SemanticConfig,
+    dot_product_f32_bytes, embed_query, embed_texts_with_timeout, encode_compact_i8_vec,
+    l2_normalize, parse_loopback_endpoint, rerank_hits_rrf, SemanticConfig, COMPACT_VEC_Q8_MAGIC,
 };
 use crate::scanner::{scan_roots_with_control, ScanConfig, ScannedFile};
 use crate::subproc::{
@@ -1436,7 +1436,7 @@ impl Store {
         }
         let mut norm_vec = vec.to_vec();
         l2_normalize(&mut norm_vec);
-        let blob = encode_f32_le(&norm_vec);
+        let blob = encode_compact_i8_vec(&norm_vec);
         self.conn
             .execute(
                 "INSERT INTO doc_vectors(file_id, chunk_idx, model, dim, mtime, vec) \
@@ -1838,10 +1838,15 @@ impl Store {
                     Err(_) => continue,
                 };
                 let blob = match row.get_ref(1) {
-                    Ok(rusqlite::types::ValueRef::Blob(b)) if b.len() == dim * 4 => b,
+                    Ok(rusqlite::types::ValueRef::Blob(b))
+                        if b.len() == dim * 4
+                            || (b.len() == dim + 6 && &b[0..2] == COMPACT_VEC_Q8_MAGIC) =>
+                    {
+                        b
+                    }
                     _ => continue,
                 };
-                quantize_f32_blob_to_bits(blob, &mut word_buf);
+                quantize_f32_blob_to_bits(blob, dim, &mut word_buf);
                 ids.push(id);
                 bits.extend_from_slice(&word_buf);
             }
@@ -6349,8 +6354,22 @@ pub fn clear_vector_cache() {
     }
 }
 
-fn quantize_f32_blob_to_bits(blob: &[u8], out: &mut [u64]) {
+fn quantize_f32_blob_to_bits(blob: &[u8], dim: usize, out: &mut [u64]) {
     out.fill(0);
+    if blob.len() == dim + 6 && &blob[0..2] == COMPACT_VEC_Q8_MAGIC {
+        let q = &blob[6..];
+        if q.is_empty() {
+            return;
+        }
+        let sum: i32 = q.iter().map(|&b| i32::from(b as i8)).sum();
+        let mean = (sum as f32) / (q.len() as f32);
+        for (i, &b) in q.iter().enumerate() {
+            if (b as i8) as f32 > mean {
+                out[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        return;
+    }
     let (chunks, _) = blob.as_chunks::<4>();
     if chunks.is_empty() {
         return;
