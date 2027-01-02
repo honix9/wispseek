@@ -1410,6 +1410,38 @@ pub fn suggest_counterpart_version(target: &Path, candidates: &[PathBuf]) -> Opt
     best.map(|(_, p)| p)
 }
 
+/// Resolves a chronologically ordered `(older_left, newer_right)` document pair for one-click
+/// cross-format diffing.
+///
+/// Prioritizes `explicit_prev` (captured from multi-version family detection even when older
+/// revisions are folded out of the visible list), then falls back to [`suggest_counterpart_version`]
+/// over `raw_candidates` and sorts the resulting pair by modification timestamp (`older -> left`,
+/// `newer -> right`) so additions/deletions always read forward in time.
+pub fn resolve_chronological_diff_pair(
+    selected_path: &Path,
+    selected_mtime: f64,
+    explicit_prev: Option<&Path>,
+    raw_candidates: &[(PathBuf, f64)],
+) -> Option<(PathBuf, PathBuf)> {
+    if let Some(prev) = explicit_prev {
+        if prev != selected_path {
+            return Some((prev.to_path_buf(), selected_path.to_path_buf()));
+        }
+    }
+    let cand_paths: Vec<PathBuf> = raw_candidates.iter().map(|(p, _)| p.clone()).collect();
+    let other = suggest_counterpart_version(selected_path, &cand_paths)?;
+    let other_mtime = raw_candidates
+        .iter()
+        .find(|(p, _)| p == &other)
+        .map(|(_, mt)| *mt)
+        .unwrap_or(selected_mtime);
+    if other_mtime <= selected_mtime {
+        Some((other, selected_path.to_path_buf()))
+    } else {
+        Some((selected_path.to_path_buf(), other))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1539,5 +1571,25 @@ mod tests {
             hit,
             Some(PathBuf::from(r"C:\docs\2026预算方案_初稿_v2.docx"))
         );
+    }
+
+    #[test]
+    fn resolves_chronological_prev_version_pair_even_when_folded() {
+        let latest = PathBuf::from(r"C:\docs\采购合同_终稿.pdf");
+        let prev = PathBuf::from(r"C:\docs\采购合同_v1.docx");
+        let newer = PathBuf::from(r"C:\docs\采购合同_修订版.docx");
+
+        // 1) Explicit previous version (from folded multi-version family) always pairs (prev -> left, latest -> right)
+        let pair1 = resolve_chronological_diff_pair(&latest, 2000.0, Some(&prev), &[]);
+        assert_eq!(pair1, Some((prev.clone(), latest.clone())));
+
+        // 2) Fallback against raw_hits orders strictly older -> left, newer -> right
+        let pair2 = resolve_chronological_diff_pair(
+            &prev,
+            1000.0,
+            None,
+            &[(newer.clone(), 3000.0), (prev.clone(), 1000.0)],
+        );
+        assert_eq!(pair2, Some((prev, newer)));
     }
 }

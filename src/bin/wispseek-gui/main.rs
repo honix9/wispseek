@@ -793,7 +793,7 @@ mod win_gui {
         hwnd_btn_open_dir: HWND,
         hwnd_btn_copy_all: HWND,
         hwnd_btn_doc_diff: HWND,
-        ctx_diff_suggested_path: Option<PathBuf>,
+        ctx_diff_suggested_pair: Option<(PathBuf, PathBuf)>,
         hwnd_preview: HWND,
         hwnd_thumb: HWND,
         hwnd_tooltip: HWND,
@@ -2614,7 +2614,7 @@ mod win_gui {
                     hwnd_btn_open_dir,
                     hwnd_btn_copy_all,
                     hwnd_btn_doc_diff,
-                    ctx_diff_suggested_path: None,
+                    ctx_diff_suggested_pair: None,
                     hwnd_preview,
                     hwnd_thumb,
                     hwnd_tooltip,
@@ -12541,8 +12541,20 @@ mod win_gui {
             let en = st.lang.is_en();
             let dpi = st.dpi;
             if idxs.len() >= 2 {
-                let p1 = st.hits.get(idxs[0]).map(|h| PathBuf::from(&h.path));
-                let p2 = st.hits.get(idxs[1]).map(|h| PathBuf::from(&h.path));
+                let h1 = st.hits.get(idxs[0]);
+                let h2 = st.hits.get(idxs[1]);
+                let (p1, p2) = match (h1, h2) {
+                    (Some(a), Some(b)) if a.mtime <= b.mtime => {
+                        (Some(PathBuf::from(&a.path)), Some(PathBuf::from(&b.path)))
+                    }
+                    (Some(a), Some(b)) => {
+                        (Some(PathBuf::from(&b.path)), Some(PathBuf::from(&a.path)))
+                    }
+                    _ => (
+                        h1.map(|h| PathBuf::from(&h.path)),
+                        h2.map(|h| PathBuf::from(&h.path)),
+                    ),
+                };
                 return Some((p1, p2, Vec::new(), dark, en, dpi));
             }
             let primary_hit = idxs
@@ -12551,11 +12563,21 @@ mod win_gui {
                 .or(st.selected_hit_idx)
                 .and_then(|i| st.hits.get(i));
             let primary = primary_hit.map(|h| PathBuf::from(&h.path));
-            // One-click "Diff vs Previous": if this hit is the latest in a multi-version family,
-            // pair (previous_version -> left, current_latest -> right) immediately!
+            // One-click "Diff vs Previous": if this hit belongs to a multi-version family
+            // (including when older revisions are folded), pair (older -> left, newer -> right)!
             if let Some(h) = primary_hit {
-                if let Some(prev_path) = st.prev_version_paths.get(&h.id).cloned() {
-                    return Some((Some(prev_path), primary, Vec::new(), dark, en, dpi));
+                let raw_cands: Vec<(PathBuf, f64)> = st
+                    .raw_hits
+                    .iter()
+                    .map(|rh| (PathBuf::from(&rh.path), rh.mtime))
+                    .collect();
+                if let Some((left, right)) = wispseek::diff::resolve_chronological_diff_pair(
+                    Path::new(&h.path),
+                    h.mtime,
+                    st.prev_version_paths.get(&h.id).map(|p| p.as_path()),
+                    &raw_cands,
+                ) {
+                    return Some((Some(left), Some(right), Vec::new(), dark, en, dpi));
                 }
             }
             // Do NOT scan sibling directories synchronously on the UI thread;
@@ -12578,15 +12600,14 @@ mod win_gui {
         let info = STATE.with(|c| {
             let b = c.borrow();
             let st = b.as_ref()?;
-            let idxs = selected_hit_indices(st.hwnd_list);
-            let left = idxs
-                .first()
-                .copied()
-                .or(st.selected_hit_idx)
-                .and_then(|i| st.hits.get(i))
-                .map(|h| PathBuf::from(&h.path));
-            let right = st.ctx_diff_suggested_path.clone();
-            Some((left, right, st.dark_mode, st.lang.is_en(), st.dpi))
+            let (left, right) = st.ctx_diff_suggested_pair.clone()?;
+            Some((
+                Some(left),
+                Some(right),
+                st.dark_mode,
+                st.lang.is_en(),
+                st.dpi,
+            ))
         });
         if let Some((left, right, dark, en, dpi)) = info {
             crate::diff_ui::open_diff_window(hwnd, left, right, dark, en, dpi);
@@ -12627,32 +12648,42 @@ mod win_gui {
     }
 
     unsafe fn show_list_context_menu(hwnd: HWND) {
-        let (en, sel_count, suggested_name) = STATE.with(|c| {
+        let (en, sel_count, suggested_name, is_direct_prev) = STATE.with(|c| {
             let mut b = c.borrow_mut();
             let Some(st) = b.as_mut() else {
-                return (false, 0, None);
+                return (false, 0, None, false);
             };
             let idxs = selected_hit_indices(st.hwnd_list);
-            st.ctx_diff_suggested_path = None;
+            st.ctx_diff_suggested_pair = None;
+            let mut direct_prev = false;
             let sug_name = if idxs.len() == 1 {
                 st.hits.get(idxs[0]).and_then(|hit| {
-                    let candidates: Vec<PathBuf> =
-                        st.hits.iter().map(|h| PathBuf::from(&h.path)).collect();
-                    let found = wispseek::diff::suggest_counterpart_version(
-                        Path::new(&hit.path),
-                        &candidates,
+                    let hit_path = PathBuf::from(&hit.path);
+                    let explicit_prev = st.prev_version_paths.get(&hit.id).cloned();
+                    direct_prev = explicit_prev.is_some();
+                    let raw_cands: Vec<(PathBuf, f64)> = st
+                        .raw_hits
+                        .iter()
+                        .map(|rh| (PathBuf::from(&rh.path), rh.mtime))
+                        .collect();
+                    let (left, right) = wispseek::diff::resolve_chronological_diff_pair(
+                        &hit_path,
+                        hit.mtime,
+                        explicit_prev.as_deref(),
+                        &raw_cands,
                     )?;
-                    let fname = found
+                    let other = if left == hit_path { &right } else { &left };
+                    let fname = other
                         .file_name()
                         .and_then(|n| n.to_str())
                         .map(|s| s.to_string());
-                    st.ctx_diff_suggested_path = Some(found);
+                    st.ctx_diff_suggested_pair = Some((left, right));
                     fname
                 })
             } else {
                 None
             };
-            (st.lang.is_en(), idxs.len(), sug_name)
+            (st.lang.is_en(), idxs.len(), sug_name, direct_prev)
         });
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -12673,7 +12704,13 @@ mod win_gui {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         } else if sel_count == 1 {
             if let Some(ref sug) = suggested_name {
-                let lbl = if en {
+                let lbl = if is_direct_prev {
+                    if en {
+                        format!("Compare with previous version: \"{sug}\" (Ctrl+D)")
+                    } else {
+                        format!("一键与上一版对比：「{sug}」(Ctrl+D)")
+                    }
+                } else if en {
                     format!("Diff with likely version: \"{sug}\"")
                 } else {
                     format!("一键对比疑似版本：「{sug}」")
