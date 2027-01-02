@@ -2953,3 +2953,340 @@ fn redteam_45_pinyin_false_recall_audit() {
     drop(store);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Case 46: Chinese natural-language date expressions (`上周的提醒函`, `合同 最近7天`) exclude
+/// multi-year-old archival copies and rank recent files #1 without touching ranking weights.
+#[test]
+fn redteam_46_zh_natural_language_date_filters() {
+    let root = unique_temp_dir("rt46");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(corpus.join("2026最新提醒函.txt"), "党群工作部提醒函正文。").expect("w1");
+    fs::write(corpus.join("2022历史提醒函.txt"), "旧年提醒函归档正文。").expect("w2");
+
+    let db = root.join("rt46.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let conn = rusqlite::Connection::open(&db).expect("raw conn");
+    conn.execute(
+        "UPDATE files SET mtime = 1640995200.0 WHERE path LIKE '%2022%'",
+        [],
+    )
+    .expect("backdate");
+    drop(conn);
+
+    let r1 = store.search("上周的提醒函", 10, 0).expect("zh nl 1");
+    assert_eq!(r1.total, 1);
+    assert_eq!(hit_name(&r1.hits[0]), "2026最新提醒函.txt");
+
+    let r2 = store.search("提醒函 最近7天", 10, 0).expect("zh nl 2");
+    assert_eq!(r2.total, 1);
+    assert_eq!(hit_name(&r2.hits[0]), "2026最新提醒函.txt");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 47: English natural-language date (`invoice from last week`) and `before:2024-01-01`
+/// cleanly separate fresh vs archival files.
+#[test]
+fn redteam_47_en_natural_language_and_before_date_filters() {
+    let root = unique_temp_dir("rt47");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(corpus.join("invoice_2026.md"), "Fresh vendor invoice Q1.").expect("w1");
+    fs::write(corpus.join("invoice_2021.md"), "Archival vendor invoice.").expect("w2");
+
+    let db = root.join("rt47.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let conn = rusqlite::Connection::open(&db).expect("raw conn");
+    conn.execute(
+        "UPDATE files SET mtime = 1610000000.0 WHERE path LIKE '%2021%'",
+        [],
+    )
+    .expect("backdate");
+    drop(conn);
+
+    let recent = store
+        .search("invoice from last week", 10, 0)
+        .expect("last week");
+    assert_eq!(recent.total, 1);
+    assert_eq!(hit_name(&recent.hits[0]), "invoice_2026.md");
+
+    let old = store
+        .search("invoice before:2024-01-01", 10, 0)
+        .expect("before");
+    assert_eq!(old.total, 1);
+    assert_eq!(hit_name(&old.hits[0]), "invoice_2021.md");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 48: Quoted time words (`"上周"`, `"last week"`) and standalone `今天` stay literal.
+#[test]
+fn redteam_48_quoted_time_words_stay_literal() {
+    let root = unique_temp_dir("rt48");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("old_log.txt"),
+        "今天总结：上周讨论与 last week 事项均已归档。",
+    )
+    .expect("w1");
+
+    let db = root.join("rt48.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let conn = rusqlite::Connection::open(&db).expect("raw conn");
+    conn.execute("UPDATE files SET mtime = 1610000000.0", [])
+        .expect("backdate");
+    drop(conn);
+
+    assert_eq!(store.search("\"上周\"", 5, 0).expect("q1").total, 1);
+    assert_eq!(store.search("\"last week\"", 5, 0).expect("q2").total, 1);
+    assert_eq!(store.search("今天", 5, 0).expect("q3").total, 1);
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 49: Zero-hit English/code edit-distance-1 typo recovery suggests exact hits without
+/// polluting strict exact search (`total == 0`).
+#[test]
+fn redteam_49_zero_hit_en_typo_suggestion_preserves_strict_search() {
+    let root = unique_temp_dir("rt49");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(
+        corpus.join("auth_service.rs"),
+        "pub fn verify_database_authentication() { /* invoice handler */ }",
+    )
+    .expect("w1");
+
+    let db = root.join("rt49.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let f = SearchFilter::default();
+    assert_eq!(store.search("databse", 5, 0).expect("s1").total, 0);
+    assert_eq!(
+        store.suggest_typo_correction("databse", &f).as_deref(),
+        Some("database")
+    );
+    assert_eq!(
+        store.suggest_typo_correction("invoce", &f).as_deref(),
+        Some("invoice")
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 50: Zero-hit Pinyin (`gonwen`) & CJK 3-char typo (`丹东冈`) recover exact targets cleanly.
+#[test]
+fn redteam_50_zero_hit_pinyin_and_cjk_typo_suggestions() {
+    let root = unique_temp_dir("rt50");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(corpus.join("公文写作规范.txt"), "机关公文处理指引").expect("w1");
+    fs::write(corpus.join("丹东港生产月报.txt"), "丹东港吞吐量统计").expect("w2");
+
+    let db = root.join("rt50.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let f = SearchFilter::default();
+    assert_eq!(
+        store.suggest_typo_correction("gonwen", &f).as_deref(),
+        Some("gongwen")
+    );
+    assert_eq!(
+        store.suggest_typo_correction("丹东冈", &f).as_deref(),
+        Some("丹东港")
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 51: Legacy `f32` vector BLOBs and new compact `Q8` INT8 vector BLOBs coexist seamlessly
+/// inside the same `doc_vectors` table (`schema_version = 3` untouched).
+#[test]
+fn redteam_51_compact_q8_and_legacy_f32_vectors_coexist_seamlessly() {
+    let root = unique_temp_dir("rt51");
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).expect("mkdir");
+
+    fs::write(corpus.join("legacy_vec.txt"), "历史向量文档").expect("w1");
+    fs::write(corpus.join("compact_vec.txt"), "紧凑量化向量文档").expect("w2");
+
+    let db = root.join("rt51.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan");
+
+    let id1 = store.search("历史向量", 5, 0).expect("s1").hits[0].id;
+    let id2 = store.search("紧凑量化", 5, 0).expect("s2").hits[0].id;
+
+    let mut q: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.17).cos()).collect();
+    wispseek::rerank::l2_normalize(&mut q);
+    let mut v1 = q.clone();
+    v1[0] *= 0.85;
+    wispseek::rerank::l2_normalize(&mut v1);
+
+    // Insert id1 as legacy f32 blob directly, id2 via Store::upsert_doc_vector (compact Q8)
+    let legacy_blob = wispseek::rerank::encode_f32_le(&v1);
+    let conn = rusqlite::Connection::open(&db).expect("raw");
+    conn.execute(
+        "INSERT INTO doc_vectors(file_id, chunk_idx, model, dim, mtime, vec) VALUES(?1, 0, 'test-m', 64, 1.0, ?2)",
+        rusqlite::params![id1, legacy_blob],
+    )
+    .expect("ins legacy");
+    drop(conn);
+
+    store
+        .upsert_doc_vector(id2, 0, "test-m", 1.0, &q)
+        .expect("ins q8");
+
+    let hits = store
+        .search_persistent_vectors_bruteforce_with_vec(&q, "test-m", &SearchFilter::default(), 5)
+        .expect("vec search");
+    assert_eq!(
+        hits.len(),
+        2,
+        "both legacy f32 and compact Q8 rows must match"
+    );
+    assert_eq!(hits[0].0, id2, "exact match Q8 vector must rank #1");
+    assert!(hits[0].2 > 0.99, "Q8 self-cosine must be > 0.99");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 52: Whole-folder rename relocates indexed docs with zero re-extraction and zero vector loss.
+#[test]
+fn redteam_52_folder_rename_zero_reextract_preserves_id_and_vectors() {
+    let root = unique_temp_dir("rt52");
+    let dir_a = root.join("project_a");
+    fs::create_dir_all(&dir_a).expect("mkdir");
+    fs::write(dir_a.join("方案.md"), "港口智慧化建设总体实施方案。").expect("w");
+
+    let db = root.join("rt52.db");
+    let mut store = open_store(&db, &root);
+    store.scan().expect("scan1");
+    let orig_id = store.search("智慧化建设", 5, 0).expect("s").hits[0].id;
+    let cfg = wispseek::rerank::SemanticConfig::builtin();
+    assert_eq!(
+        store
+            .build_vectors(&cfg, 10, None, None)
+            .expect("emb")
+            .embedded,
+        1
+    );
+
+    let dir_b = root.join("project_b_archived");
+    fs::rename(&dir_a, &dir_b).expect("rename folder");
+    let s2 = store.scan().expect("scan2");
+    assert_eq!(s2.indexed, 0);
+    assert_eq!(s2.updated, 0);
+    assert_eq!(s2.removed, 0);
+    let after = store.search("智慧化建设", 5, 0).expect("s2");
+    assert_eq!(after.hits[0].id, orig_id);
+    assert!(after.hits[0].path.contains("project_b_archived"));
+    assert_eq!(
+        store
+            .build_vectors(&cfg, 10, None, None)
+            .expect("emb2")
+            .embedded,
+        0
+    );
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 53: Cross-format chronological diff pair resolution always places older left, newer right.
+#[test]
+fn redteam_53_cross_format_chronological_diff_pair_ordering() {
+    let v1 = PathBuf::from(r"D:\Docs\安全管理制度_v1.docx");
+    let v2 = PathBuf::from(r"D:\Docs\安全管理制度_终稿.pdf");
+
+    let pair_from_latest = wispseek::diff::resolve_chronological_diff_pair(
+        &v2,
+        2_000.0,
+        Some(&v1),
+        &[(v2.clone(), 2_000.0)],
+    );
+    assert_eq!(pair_from_latest, Some((v1.clone(), v2.clone())));
+
+    let pair_from_older = wispseek::diff::resolve_chronological_diff_pair(
+        &v1,
+        1_000.0,
+        None,
+        &[(v1.clone(), 1_000.0), (v2.clone(), 2_000.0)],
+    );
+    assert_eq!(pair_from_older, Some((v1, v2)));
+}
+
+/// Case 54: Multi-DB profiles strictly isolate work vs personal corpora with zero rebuild on switch.
+#[test]
+fn redteam_54_multi_db_profiles_strict_isolation() {
+    let root = unique_temp_dir("rt54");
+    let data_root = root.join("appdata");
+    let work_dir = root.join("work");
+    let pers_dir = root.join("personal");
+    fs::create_dir_all(&work_dir).expect("mk work");
+    fs::create_dir_all(&pers_dir).expect("mk pers");
+    fs::write(work_dir.join("招标纪要.txt"), "工程招标内部纪要_WORK_ONLY").expect("w1");
+    fs::write(pers_dir.join("旅行计划.txt"), "周末海边露营清单_PERS_ONLY").expect("w2");
+
+    let work_db = wispseek::profiles::resolve_profile_db_path(&data_root, "work").expect("work db");
+    let pers_db =
+        wispseek::profiles::resolve_profile_db_path(&data_root, "personal").expect("pers db");
+
+    let mut sw = open_store(&work_db, &work_dir);
+    sw.scan().expect("scan w");
+    let mut sp = open_store(&pers_db, &pers_dir);
+    sp.scan().expect("scan p");
+
+    assert_eq!(sw.search("WORK_ONLY", 5, 0).expect("sw1").total, 1);
+    assert_eq!(sw.search("PERS_ONLY", 5, 0).expect("sw2").total, 0);
+    assert_eq!(sp.search("PERS_ONLY", 5, 0).expect("sp1").total, 1);
+    assert_eq!(sp.search("WORK_ONLY", 5, 0).expect("sp2").total, 0);
+
+    drop(sw);
+    drop(sp);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Case 55: Compile-time `.rodata` CJK lexicon rejects cross-boundary glue while keeping true hits.
+#[test]
+fn redteam_55_compile_time_cjk_lexicon_boundary_precision() {
+    use wispseek::cjk_seg::{classify_cjk_match, CjkMatchKind};
+
+    assert_eq!(
+        classify_cjk_match("合作", "港区联合作业管理细则"),
+        CjkMatchKind::CrossBoundary
+    );
+    assert_eq!(
+        classify_cjk_match("合作", "深化战略合作协议"),
+        CjkMatchKind::ExactWord
+    );
+    assert_eq!(
+        classify_cjk_match("上海", "发布网上海报通知"),
+        CjkMatchKind::CrossBoundary
+    );
+    assert_eq!(
+        classify_cjk_match("发展", "推进高质量发展目标"),
+        CjkMatchKind::ExactWord
+    );
+}
