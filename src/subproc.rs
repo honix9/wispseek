@@ -161,6 +161,7 @@ pub fn run_subprocess_extract_with_ocr(
     timeout: Duration,
     ocr_enabled: bool,
 ) -> Result<ExtractResponse, AppError> {
+    let deadline = Instant::now() + timeout;
     let req = ExtractRequest {
         task: "extract".to_string(),
         path: file_path.to_string_lossy().into_owned(),
@@ -202,19 +203,18 @@ pub fn run_subprocess_extract_with_ocr(
         read_frame::<_, ExtractResponse>(&mut r)
     });
 
-    let deadline = Instant::now() + timeout;
     let exit_status = loop {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AppError::new(
+                ErrorKind::Timeout,
+                format!("extractor worker timed out after {}s", timeout.as_secs()),
+            ));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(AppError::new(
-                        ErrorKind::Timeout,
-                        format!("extractor worker timed out after {}s", timeout.as_secs()),
-                    ));
-                }
                 let elapsed = deadline.saturating_duration_since(Instant::now());
                 let slept = timeout.saturating_sub(elapsed);
                 thread::sleep(if slept < Duration::from_millis(25) {
