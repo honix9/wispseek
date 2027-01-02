@@ -16,6 +16,8 @@ mod drag;
 #[cfg(windows)]
 mod facets;
 #[cfg(windows)]
+mod gdi_raii;
+#[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
 mod launcher;
