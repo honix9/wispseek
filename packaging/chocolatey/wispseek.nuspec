@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>wispseek</id>
+    <version>0.4.1</version>
+    <packageSourceUrl>https://github.com/honix9/wispseek/tree/main/packaging/chocolatey</packageSourceUrl>
+    <owners>honix9</owners>
+    <title>WispSeek (Full PDFium + INT8 Semantic Edition)</title>
+    <authors>WispSeek Open Source</authors>
+    <projectUrl>https://github.com/honix9/wispseek</projectUrl>
+    <iconUrl>https://raw.githubusercontent.com/honix9/wispseek/main/assets/wispseek.ico</iconUrl>
+    <licenseUrl>https://github.com/honix9/wispseek/blob/main/LICENSE-APACHE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <projectSourceUrl>https://github.com/honix9/wispseek</projectSourceUrl>
+    <docsUrl>https://github.com/honix9/wispseek/blob/main/FAQ.md</docsUrl>
+    <bugTrackerUrl>https://github.com/honix9/wispseek/issues</bugTrackerUrl>
+    <tags>wispseek full-text-search document-search pdf-search rust offline mcp</tags>
+    <summary>Lightweight, 100% local full-text document search engine for Windows (~3.4 MB tray RAM, Rust + Win32).</summary>
+    <description><![CDATA[
+WispSeek is a lightweight, 100% local full-text document search workbench and read-only MCP/CLI engine for Windows built in Rust and native Win32/GDI+ (~3.4 MB tray / ~9 MB active private RAM, 0% idle CPU).
+
+### Key Features
+- Full-text indexing for Office, WPS, OFD, PDF (bundled Apache-2.0 PDFium multi-page highlight rendering + Windows WinRT OCR), ebooks (.epub), email (.eml/.msg), archives, SQLite, Jupyter notebooks, and source code.
+- 800k-row query latency P95 137 ms; bundled pure-Rust INT8 Chinese semantic model (bge-small-zh-v1.5, MIT, lazy-loaded & auto-unloaded on tray hide).
+- Cross-format document diff, SHA-256 Duplicate Files Manager (Recycle Bin only), cloud-only placeholder download protection, and zero cloud telemetry.
+]]></description>
+    <releaseNotes>https://github.com/honix9/wispseek/releases/tag/v0.4.1</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

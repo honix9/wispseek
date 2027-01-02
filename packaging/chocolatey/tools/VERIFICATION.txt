@@ -1,0 +1,17 @@
+VERIFICATION
+Verification is intended to assist the Chocolatey moderators and community in verifying that this package's contents are trustworthy.
+
+1. Official upstream release page:
+   https://github.com/honix9/wispseek/releases/tag/v0.4.1
+
+2. Installer downloaded by tools\chocolateyInstall.ps1:
+   URL:    https://github.com/honix9/wispseek/releases/download/v0.4.1/WispSeek-Setup-0.4.1-x64-Full.exe
+   SHA256: 16DA939B81E0C1A7E88832B88B0EE7DEE9A4C559907A02DA3D8ED8D7106EDF98
+
+3. Signed release checksums & offline Ed25519 signature:
+   https://github.com/honix9/wispseek/releases/download/v0.4.1/SHA256SUMS.txt
+   https://github.com/honix9/wispseek/releases/download/v0.4.1/SHA256SUMS.txt.sig
+
+4. License (MIT OR Apache-2.0):
+   https://github.com/honix9/wispseek/blob/main/LICENSE-APACHE
+   https://github.com/honix9/wispseek/blob/main/LICENSE-MIT
