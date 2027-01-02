@@ -114,6 +114,110 @@ impl QMatI8 {
             out,
         );
     }
+
+    /// 4-token batched INT8×INT8→INT32 GEMM (`out[t][r] = bias[r] + x_scales[t] * scales[r] * dot(qxs[t], W[r])`).
+    ///
+    /// Reuses each loaded weight row across 4 tokens simultaneously, cutting weight memory bandwidth
+    /// by 4x on FFN (`2048×512`) and QKV (`512×512`) projections while remaining 100% bit-exact with
+    /// scalar `matvec_quantized_add_bias_scalar`.
+    fn matvec_batch4_quantized_add_bias(
+        &self,
+        qxs: [&[i8]; 4],
+        x_scales: [f32; 4],
+        bias: &[f32],
+        outs: [&mut [f32]; 4],
+    ) {
+        for t in 0..4 {
+            debug_assert_eq!(qxs[t].len(), self.cols);
+            debug_assert_eq!(outs[t].len(), self.rows);
+        }
+        debug_assert_eq!(bias.len(), self.rows);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.cols >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified above; all slice bounds checked below.
+                unsafe {
+                    matvec_batch4_quantized_add_bias_avx2(
+                        &self.data,
+                        &self.scales,
+                        bias,
+                        qxs,
+                        x_scales,
+                        self.rows,
+                        self.cols,
+                        outs,
+                    );
+                }
+                return;
+            }
+        }
+
+        for (t, out_t) in outs.into_iter().enumerate() {
+            matvec_quantized_add_bias_scalar(
+                &self.data,
+                &self.scales,
+                bias,
+                qxs[t],
+                x_scales[t],
+                self.rows,
+                self.cols,
+                out_t,
+            );
+        }
+    }
+
+    /// Quantizes and projects `count` contiguous token vectors (`xs.len() == count * cols`) into
+    /// `outs` (`outs.len() == count * rows`), automatically tiling groups of 4 tokens through the
+    /// 4-token AVX2 INT8 GEMM microkernel.
+    fn matvec_tokens_add_bias(&self, xs: &[f32], bias: &[f32], outs: &mut [f32]) {
+        let cols = self.cols;
+        let rows = self.rows;
+        debug_assert_eq!(xs.len() % cols, 0);
+        let count = xs.len() / cols;
+        debug_assert_eq!(outs.len(), count * rows);
+
+        let mut q0 = Vec::with_capacity(cols);
+        let mut q1 = Vec::with_capacity(cols);
+        let mut q2 = Vec::with_capacity(cols);
+        let mut q3 = Vec::with_capacity(cols);
+
+        let mut pos = 0usize;
+        while pos + 4 <= count {
+            let s0 = quantize_input_i8(&xs[pos * cols..(pos + 1) * cols], &mut q0);
+            let s1 = quantize_input_i8(&xs[(pos + 1) * cols..(pos + 2) * cols], &mut q1);
+            let s2 = quantize_input_i8(&xs[(pos + 2) * cols..(pos + 3) * cols], &mut q2);
+            let s3 = quantize_input_i8(&xs[(pos + 3) * cols..(pos + 4) * cols], &mut q3);
+            if let (Some(sc0), Some(sc1), Some(sc2), Some(sc3)) = (s0, s1, s2, s3) {
+                let (o0, rest) = outs[pos * rows..(pos + 4) * rows].split_at_mut(rows);
+                let (o1, rest) = rest.split_at_mut(rows);
+                let (o2, o3) = rest.split_at_mut(rows);
+                self.matvec_batch4_quantized_add_bias(
+                    [q0.as_slice(), q1.as_slice(), q2.as_slice(), q3.as_slice()],
+                    [sc0, sc1, sc2, sc3],
+                    bias,
+                    [o0, o1, o2, o3],
+                );
+            } else {
+                let q_arr = [&q0, &q1, &q2, &q3];
+                let s_arr = [s0, s1, s2, s3];
+                for t in 0..4 {
+                    let dst = &mut outs[(pos + t) * rows..(pos + t + 1) * rows];
+                    if let Some(sc) = s_arr[t] {
+                        self.matvec_quantized_add_bias(q_arr[t].as_slice(), sc, bias, dst);
+                    } else {
+                        dst.copy_from_slice(bias);
+                    }
+                }
+            }
+            pos += 4;
+        }
+        while pos < count {
+            let dst = &mut outs[pos * rows..(pos + 1) * rows];
+            self.matvec_add_bias(&xs[pos * cols..(pos + 1) * cols], bias, &mut q0, dst);
+            pos += 1;
+        }
+    }
 }
 
 #[inline]
@@ -257,6 +361,186 @@ unsafe fn matvec_quantized_add_bias_avx2(
             c += 1;
         }
         out[r] = bias[r] + (x_scale * scales[r]) * (s as f32);
+        r += 1;
+    }
+}
+
+/// 4-token × 2-row bit-exact AVX2 INT8×INT8→INT32 GEMM microkernel.
+///
+/// Uses 8 YMM accumulators + 2 weight vectors + 1 activation vector = 11–12 live YMM registers
+/// (zero spills on x86_64) while cutting weight matrix memory bandwidth by 4x.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn matvec_batch4_quantized_add_bias_avx2(
+    data: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    qxs: [&[i8]; 4],
+    x_scales: [f32; 4],
+    rows: usize,
+    cols: usize,
+    outs: [&mut [f32]; 4],
+) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn hsum_epi32_avx2(v: __m256i) -> i32 {
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let lo = _mm256_castsi256_si128(v);
+        let sum128 = _mm_add_epi32(lo, hi);
+        let shuf1 = _mm_shuffle_epi32::<0b01_00_11_10>(sum128);
+        let sum64 = _mm_add_epi32(sum128, shuf1);
+        let shuf2 = _mm_shuffle_epi32::<0b00_00_00_01>(sum64);
+        let sum32 = _mm_add_epi32(sum64, shuf2);
+        _mm_cvtsi128_si32(sum32)
+    }
+
+    let qx0 = qxs[0].as_ptr();
+    let qx1 = qxs[1].as_ptr();
+    let qx2 = qxs[2].as_ptr();
+    let qx3 = qxs[3].as_ptr();
+    let data_ptr = data.as_ptr();
+    let simd_cols = cols & !15;
+    let [out0, out1, out2, out3] = outs;
+
+    let mut r = 0usize;
+    while r + 2 <= rows {
+        let w0 = data_ptr.add(r * cols);
+        let w1 = data_ptr.add((r + 1) * cols);
+
+        let mut a00 = _mm256_setzero_si256();
+        let mut a01 = _mm256_setzero_si256();
+        let mut a10 = _mm256_setzero_si256();
+        let mut a11 = _mm256_setzero_si256();
+        let mut a20 = _mm256_setzero_si256();
+        let mut a21 = _mm256_setzero_si256();
+        let mut a30 = _mm256_setzero_si256();
+        let mut a31 = _mm256_setzero_si256();
+
+        let mut c = 0usize;
+        while c < simd_cols {
+            let vw0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(w0.add(c) as *const __m128i));
+            let vw1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(w1.add(c) as *const __m128i));
+
+            let vx0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(qx0.add(c) as *const __m128i));
+            a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(vx0, vw0));
+            a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(vx0, vw1));
+
+            let vx1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(qx1.add(c) as *const __m128i));
+            a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(vx1, vw0));
+            a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(vx1, vw1));
+
+            let vx2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(qx2.add(c) as *const __m128i));
+            a20 = _mm256_add_epi32(a20, _mm256_madd_epi16(vx2, vw0));
+            a21 = _mm256_add_epi32(a21, _mm256_madd_epi16(vx2, vw1));
+
+            let vx3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(qx3.add(c) as *const __m128i));
+            a30 = _mm256_add_epi32(a30, _mm256_madd_epi16(vx3, vw0));
+            a31 = _mm256_add_epi32(a31, _mm256_madd_epi16(vx3, vw1));
+            c += 16;
+        }
+
+        let mut s00 = hsum_epi32_avx2(a00);
+        let mut s01 = hsum_epi32_avx2(a01);
+        let mut s10 = hsum_epi32_avx2(a10);
+        let mut s11 = hsum_epi32_avx2(a11);
+        let mut s20 = hsum_epi32_avx2(a20);
+        let mut s21 = hsum_epi32_avx2(a21);
+        let mut s30 = hsum_epi32_avx2(a30);
+        let mut s31 = hsum_epi32_avx2(a31);
+
+        while c < cols {
+            let wv0 = i32::from(*w0.add(c));
+            let wv1 = i32::from(*w1.add(c));
+            let x0 = i32::from(*qx0.add(c));
+            let x1 = i32::from(*qx1.add(c));
+            let x2 = i32::from(*qx2.add(c));
+            let x3 = i32::from(*qx3.add(c));
+            s00 += x0 * wv0;
+            s01 += x0 * wv1;
+            s10 += x1 * wv0;
+            s11 += x1 * wv1;
+            s20 += x2 * wv0;
+            s21 += x2 * wv1;
+            s30 += x3 * wv0;
+            s31 += x3 * wv1;
+            c += 1;
+        }
+
+        let b0 = bias[r];
+        let b1 = bias[r + 1];
+        let sc_w0 = scales[r];
+        let sc_w1 = scales[r + 1];
+
+        out0[r] = b0 + (x_scales[0] * sc_w0) * (s00 as f32);
+        out0[r + 1] = b1 + (x_scales[0] * sc_w1) * (s01 as f32);
+        out1[r] = b0 + (x_scales[1] * sc_w0) * (s10 as f32);
+        out1[r + 1] = b1 + (x_scales[1] * sc_w1) * (s11 as f32);
+        out2[r] = b0 + (x_scales[2] * sc_w0) * (s20 as f32);
+        out2[r + 1] = b1 + (x_scales[2] * sc_w1) * (s21 as f32);
+        out3[r] = b0 + (x_scales[3] * sc_w0) * (s30 as f32);
+        out3[r + 1] = b1 + (x_scales[3] * sc_w1) * (s31 as f32);
+        r += 2;
+    }
+
+    while r < rows {
+        let wr = data_ptr.add(r * cols);
+        let mut a0 = _mm256_setzero_si256();
+        let mut a1 = _mm256_setzero_si256();
+        let mut a2 = _mm256_setzero_si256();
+        let mut a3 = _mm256_setzero_si256();
+        let mut c = 0usize;
+        while c < simd_cols {
+            let vw = _mm256_cvtepi8_epi16(_mm_loadu_si128(wr.add(c) as *const __m128i));
+            a0 = _mm256_add_epi32(
+                a0,
+                _mm256_madd_epi16(
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(qx0.add(c) as *const __m128i)),
+                    vw,
+                ),
+            );
+            a1 = _mm256_add_epi32(
+                a1,
+                _mm256_madd_epi16(
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(qx1.add(c) as *const __m128i)),
+                    vw,
+                ),
+            );
+            a2 = _mm256_add_epi32(
+                a2,
+                _mm256_madd_epi16(
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(qx2.add(c) as *const __m128i)),
+                    vw,
+                ),
+            );
+            a3 = _mm256_add_epi32(
+                a3,
+                _mm256_madd_epi16(
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(qx3.add(c) as *const __m128i)),
+                    vw,
+                ),
+            );
+            c += 16;
+        }
+        let mut s0 = hsum_epi32_avx2(a0);
+        let mut s1 = hsum_epi32_avx2(a1);
+        let mut s2 = hsum_epi32_avx2(a2);
+        let mut s3 = hsum_epi32_avx2(a3);
+        while c < cols {
+            let wv = i32::from(*wr.add(c));
+            s0 += i32::from(*qx0.add(c)) * wv;
+            s1 += i32::from(*qx1.add(c)) * wv;
+            s2 += i32::from(*qx2.add(c)) * wv;
+            s3 += i32::from(*qx3.add(c)) * wv;
+            c += 1;
+        }
+        let br = bias[r];
+        let sw = scales[r];
+        out0[r] = br + (x_scales[0] * sw) * (s0 as f32);
+        out1[r] = br + (x_scales[1] * sw) * (s1 as f32);
+        out2[r] = br + (x_scales[2] * sw) * (s2 as f32);
+        out3[r] = br + (x_scales[3] * sw) * (s3 as f32);
         r += 1;
     }
 }
@@ -740,9 +1024,9 @@ impl BgeInt8Model {
         let mut k = vec![0.0f32; seq * h];
         let mut v = vec![0.0f32; seq * h];
         let mut ctx = vec![0.0f32; seq * h];
-        let mut proj = vec![0.0f32; h];
-        let mut ffn_mid = vec![0.0f32; inter];
-        let mut ffn_out = vec![0.0f32; h];
+        let mut proj_all = vec![0.0f32; seq * h];
+        let mut ffn_mid_all = vec![0.0f32; seq * inter];
+        let mut ffn_out_all = vec![0.0f32; seq * h];
         let mut scores = vec![0.0f32; seq];
         let mut qx_buf = Vec::with_capacity(inter.max(h));
         let num_layers = self.layers.len();
@@ -760,6 +1044,7 @@ impl BgeInt8Model {
             let is_last = layer_idx + 1 == num_layers;
             let active_out_tokens = if is_last { 1 } else { seq };
 
+            // Q, K, V projections (4-token AVX2 GEMM tiled; Q skipped for pos > 0 on final layer)
             if par_threads > 1 && seq >= 8 {
                 let chunk_toks = seq.div_ceil(par_threads);
                 let chunk_elems = chunk_toks * h;
@@ -774,36 +1059,21 @@ impl BgeInt8Model {
                     {
                         let tok_start = t_idx * chunk_toks;
                         let tok_count = q_ch.len() / h;
+                        let x_slice = &h_ref[tok_start * h..(tok_start + tok_count) * h];
                         handles.push(s.spawn(move || {
-                            let mut local_qx = Vec::with_capacity(h);
-                            for local_pos in 0..tok_count {
-                                let pos = tok_start + local_pos;
-                                let x = &h_ref[pos * h..(pos + 1) * h];
-                                let need_q = !is_last || pos == 0;
-                                let q_dst = &mut q_ch[local_pos * h..(local_pos + 1) * h];
-                                let k_dst = &mut k_ch[local_pos * h..(local_pos + 1) * h];
-                                let v_dst = &mut v_ch[local_pos * h..(local_pos + 1) * h];
-                                if let Some(x_scale) = quantize_input_i8(x, &mut local_qx) {
-                                    let qx = local_qx.as_slice();
-                                    if need_q {
-                                        layer.q_w.matvec_quantized_add_bias(
-                                            qx, x_scale, &layer.q_b, q_dst,
-                                        );
-                                    }
-                                    layer
-                                        .k_w
-                                        .matvec_quantized_add_bias(qx, x_scale, &layer.k_b, k_dst);
-                                    layer
-                                        .v_w
-                                        .matvec_quantized_add_bias(qx, x_scale, &layer.v_b, v_dst);
-                                } else {
-                                    if need_q {
-                                        q_dst.copy_from_slice(&layer.q_b);
-                                    }
-                                    k_dst.copy_from_slice(&layer.k_b);
-                                    v_dst.copy_from_slice(&layer.v_b);
-                                }
+                            if !is_last {
+                                layer.q_w.matvec_tokens_add_bias(x_slice, &layer.q_b, q_ch);
+                            } else if tok_start == 0 && tok_count > 0 {
+                                let mut local_qx = Vec::with_capacity(h);
+                                layer.q_w.matvec_add_bias(
+                                    &x_slice[..h],
+                                    &layer.q_b,
+                                    &mut local_qx,
+                                    &mut q_ch[..h],
+                                );
                             }
+                            layer.k_w.matvec_tokens_add_bias(x_slice, &layer.k_b, k_ch);
+                            layer.v_w.matvec_tokens_add_bias(x_slice, &layer.v_b, v_ch);
                         }));
                     }
                     for hdl in handles {
@@ -811,39 +1081,21 @@ impl BgeInt8Model {
                     }
                 });
             } else {
-                for pos in 0..seq {
-                    let x = &hidden[pos * h..(pos + 1) * h];
-                    let need_q = !is_last || pos == 0;
-                    if let Some(x_scale) = quantize_input_i8(x, &mut qx_buf) {
-                        let qx = qx_buf.as_slice();
-                        if need_q {
-                            layer.q_w.matvec_quantized_add_bias(
-                                qx,
-                                x_scale,
-                                &layer.q_b,
-                                &mut q[pos * h..(pos + 1) * h],
-                            );
-                        }
-                        layer.k_w.matvec_quantized_add_bias(
-                            qx,
-                            x_scale,
-                            &layer.k_b,
-                            &mut k[pos * h..(pos + 1) * h],
-                        );
-                        layer.v_w.matvec_quantized_add_bias(
-                            qx,
-                            x_scale,
-                            &layer.v_b,
-                            &mut v[pos * h..(pos + 1) * h],
-                        );
-                    } else {
-                        if need_q {
-                            q[pos * h..(pos + 1) * h].copy_from_slice(&layer.q_b);
-                        }
-                        k[pos * h..(pos + 1) * h].copy_from_slice(&layer.k_b);
-                        v[pos * h..(pos + 1) * h].copy_from_slice(&layer.v_b);
-                    }
+                if !is_last {
+                    layer
+                        .q_w
+                        .matvec_tokens_add_bias(&hidden, &layer.q_b, &mut q);
+                } else {
+                    layer
+                        .q_w
+                        .matvec_add_bias(&hidden[..h], &layer.q_b, &mut qx_buf, &mut q[..h]);
                 }
+                layer
+                    .k_w
+                    .matvec_tokens_add_bias(&hidden, &layer.k_b, &mut k);
+                layer
+                    .v_w
+                    .matvec_tokens_add_bias(&hidden, &layer.v_b, &mut v);
             }
 
             // Multi-head self-attention
@@ -883,7 +1135,7 @@ impl BgeInt8Model {
                 }
             }
 
-            // Attention output + residual + LN, then FFN + GELU + residual + LN
+            // Attention output + residual + LN, then FFN + GELU + residual + LN (4-token AVX2 GEMM)
             if par_threads > 1 && active_out_tokens >= 8 {
                 let chunk_toks = active_out_tokens.div_ceil(par_threads);
                 let chunk_elems = chunk_toks * h;
@@ -896,45 +1148,46 @@ impl BgeInt8Model {
                     {
                         let tok_start = t_idx * chunk_toks;
                         let tok_count = h_ch.len() / h;
+                        let c_slice = &ctx_ref[tok_start * h..(tok_start + tok_count) * h];
                         handles.push(s.spawn(move || {
-                            let mut local_proj = vec![0.0f32; h];
-                            let mut local_mid = vec![0.0f32; inter];
-                            let mut local_out = vec![0.0f32; h];
-                            let mut local_qx = Vec::with_capacity(inter.max(h));
-                            for local_pos in 0..tok_count {
-                                let pos = tok_start + local_pos;
-                                let c_row = &ctx_ref[pos * h..(pos + 1) * h];
-                                layer.attn_out_w.matvec_add_bias(
-                                    c_row,
-                                    &layer.attn_out_b,
-                                    &mut local_qx,
-                                    &mut local_proj,
-                                );
-                                let h_row = &mut h_ch[local_pos * h..(local_pos + 1) * h];
-                                for d in 0..h {
-                                    h_row[d] += local_proj[d];
-                                }
-                                layer.attn_ln.apply_in_place(h_row);
+                            let mut local_proj = vec![0.0f32; tok_count * h];
+                            let mut local_mid = vec![0.0f32; tok_count * inter];
+                            let mut local_out = vec![0.0f32; tok_count * h];
 
-                                layer.inter_w.matvec_add_bias(
-                                    h_row,
-                                    &layer.inter_b,
-                                    &mut local_qx,
-                                    &mut local_mid,
-                                );
-                                for val in local_mid.iter_mut() {
-                                    *val = gelu_approx(*val);
-                                }
-                                layer.out_w.matvec_add_bias(
-                                    &local_mid,
-                                    &layer.out_b,
-                                    &mut local_qx,
-                                    &mut local_out,
-                                );
-                                for d in 0..h {
-                                    h_row[d] += local_out[d];
-                                }
-                                layer.out_ln.apply_in_place(h_row);
+                            layer.attn_out_w.matvec_tokens_add_bias(
+                                c_slice,
+                                &layer.attn_out_b,
+                                &mut local_proj,
+                            );
+                            for (dst, &p) in h_ch.iter_mut().zip(local_proj.iter()) {
+                                *dst += p;
+                            }
+                            for pos in 0..tok_count {
+                                layer
+                                    .attn_ln
+                                    .apply_in_place(&mut h_ch[pos * h..(pos + 1) * h]);
+                            }
+
+                            layer.inter_w.matvec_tokens_add_bias(
+                                h_ch,
+                                &layer.inter_b,
+                                &mut local_mid,
+                            );
+                            for val in local_mid.iter_mut() {
+                                *val = gelu_approx(*val);
+                            }
+                            layer.out_w.matvec_tokens_add_bias(
+                                &local_mid,
+                                &layer.out_b,
+                                &mut local_out,
+                            );
+                            for (dst, &o) in h_ch.iter_mut().zip(local_out.iter()) {
+                                *dst += o;
+                            }
+                            for pos in 0..tok_count {
+                                layer
+                                    .out_ln
+                                    .apply_in_place(&mut h_ch[pos * h..(pos + 1) * h]);
                             }
                         }));
                     }
@@ -943,33 +1196,42 @@ impl BgeInt8Model {
                     }
                 });
             } else {
+                let n_h = active_out_tokens * h;
+                let n_inter = active_out_tokens * inter;
+                layer.attn_out_w.matvec_tokens_add_bias(
+                    &ctx[..n_h],
+                    &layer.attn_out_b,
+                    &mut proj_all[..n_h],
+                );
+                for (dst, &p) in hidden[..n_h].iter_mut().zip(proj_all[..n_h].iter()) {
+                    *dst += p;
+                }
                 for pos in 0..active_out_tokens {
-                    let c_row = &ctx[pos * h..(pos + 1) * h];
-                    layer.attn_out_w.matvec_add_bias(
-                        c_row,
-                        &layer.attn_out_b,
-                        &mut qx_buf,
-                        &mut proj,
-                    );
-                    let h_row = &mut hidden[pos * h..(pos + 1) * h];
-                    for d in 0..h {
-                        h_row[d] += proj[d];
-                    }
-                    layer.attn_ln.apply_in_place(h_row);
+                    layer
+                        .attn_ln
+                        .apply_in_place(&mut hidden[pos * h..(pos + 1) * h]);
+                }
 
+                layer.inter_w.matvec_tokens_add_bias(
+                    &hidden[..n_h],
+                    &layer.inter_b,
+                    &mut ffn_mid_all[..n_inter],
+                );
+                for val in ffn_mid_all[..n_inter].iter_mut() {
+                    *val = gelu_approx(*val);
+                }
+                layer.out_w.matvec_tokens_add_bias(
+                    &ffn_mid_all[..n_inter],
+                    &layer.out_b,
+                    &mut ffn_out_all[..n_h],
+                );
+                for (dst, &o) in hidden[..n_h].iter_mut().zip(ffn_out_all[..n_h].iter()) {
+                    *dst += o;
+                }
+                for pos in 0..active_out_tokens {
                     layer
-                        .inter_w
-                        .matvec_add_bias(h_row, &layer.inter_b, &mut qx_buf, &mut ffn_mid);
-                    for val in ffn_mid.iter_mut() {
-                        *val = gelu_approx(*val);
-                    }
-                    layer
-                        .out_w
-                        .matvec_add_bias(&ffn_mid, &layer.out_b, &mut qx_buf, &mut ffn_out);
-                    for d in 0..h {
-                        h_row[d] += ffn_out[d];
-                    }
-                    layer.out_ln.apply_in_place(h_row);
+                        .out_ln
+                        .apply_in_place(&mut hidden[pos * h..(pos + 1) * h]);
                 }
             }
         }
@@ -1281,6 +1543,86 @@ mod tests {
                     out_scalar[r].to_bits(),
                     "bit-exact mismatch at rows={rows} cols={cols} r={r}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_batch4_gemm_is_bit_exact_with_scalar_matvec() {
+        for &(rows, cols) in &[(1usize, 16usize), (5, 32), (9, 512), (11, 37)] {
+            let data: Vec<i8> = (0..(rows * cols))
+                .map(|i| match i % 5 {
+                    0 => i8::MIN,
+                    1 => i8::MAX,
+                    2 => -71,
+                    3 => 53,
+                    _ => 0,
+                })
+                .collect();
+            let scales: Vec<f32> = (0..rows).map(|r| 0.008 * (r as f32 + 1.0)).collect();
+            let bias: Vec<f32> = (0..rows).map(|r| -0.15 + 0.07 * (r as f32)).collect();
+            let mut qxs = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for (t, qv) in qxs.iter_mut().enumerate() {
+                *qv = (0..cols)
+                    .map(|c| match (c + t) % 4 {
+                        0 => i8::MIN,
+                        1 => 127,
+                        2 => -29,
+                        _ => 11,
+                    })
+                    .collect();
+            }
+            let x_scales = [0.011f32, 0.023, 0.037, 0.019];
+
+            let mut ref_outs = [
+                vec![0.0f32; rows],
+                vec![0.0f32; rows],
+                vec![0.0f32; rows],
+                vec![0.0f32; rows],
+            ];
+            for t in 0..4 {
+                matvec_quantized_add_bias_scalar(
+                    &data,
+                    &scales,
+                    &bias,
+                    &qxs[t],
+                    x_scales[t],
+                    rows,
+                    cols,
+                    &mut ref_outs[t],
+                );
+            }
+
+            let qmat = QMatI8 {
+                rows,
+                cols,
+                scales,
+                data,
+            };
+            let mut o0 = vec![0.0f32; rows];
+            let mut o1 = vec![0.0f32; rows];
+            let mut o2 = vec![0.0f32; rows];
+            let mut o3 = vec![0.0f32; rows];
+            qmat.matvec_batch4_quantized_add_bias(
+                [
+                    qxs[0].as_slice(),
+                    qxs[1].as_slice(),
+                    qxs[2].as_slice(),
+                    qxs[3].as_slice(),
+                ],
+                x_scales,
+                &bias,
+                [&mut o0, &mut o1, &mut o2, &mut o3],
+            );
+
+            for (t, got) in [&o0, &o1, &o2, &o3].iter().enumerate() {
+                for r in 0..rows {
+                    assert_eq!(
+                        got[r].to_bits(),
+                        ref_outs[t][r].to_bits(),
+                        "batch4 GEMM bit-exact mismatch rows={rows} cols={cols} t={t} r={r}"
+                    );
+                }
             }
         }
     }

@@ -2544,16 +2544,6 @@ impl Store {
             }
         }
 
-        // Lazily reuse ONE persistent worker across all heavy hits in this page instead of
-        // spawning up to 20 cold subprocesses per CLI/MCP search.
-        let mut snippet_worker = if !eff_filter.skip_heavy_snippets {
-            self.worker_exe
-                .as_ref()
-                .map(|exe| PersistentWorker::new(exe.clone()))
-        } else {
-            None
-        };
-
         let mut hits = Vec::with_capacity(candidates.len());
         for cand in candidates {
             let CandidateRow {
@@ -2579,10 +2569,10 @@ impl Store {
                     String::new()
                 }
             } else if status == STATUS_OK {
-                read_snippet_on_demand_with_worker(
+                read_snippet_on_demand(
                     Path::new(&path),
                     &highlight_terms,
-                    snippet_worker.as_mut(),
+                    self.worker_exe.as_deref(),
                     self.subproc_timeout,
                 )
             } else {
@@ -4715,81 +4705,6 @@ pub fn hydrate_hit_snippet(
         return SnippetHydration::Empty;
     };
     hydrate_snippet_from_text(path, &clean, truncated, highlight_terms, active_regex)
-}
-
-fn read_snippet_on_demand_with_worker(
-    path: &Path,
-    highlight_terms: &[String],
-    worker: Option<&mut PersistentWorker>,
-    subproc_timeout: std::time::Duration,
-) -> String {
-    if crate::scanner::is_cloud_placeholder_path(path) {
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        return format!("[云端按需文件·仅文件名] {fname}");
-    }
-    let extracted: Option<(String, bool)> = (|| {
-        let path_str = path.to_string_lossy();
-        if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
-            let w = worker?;
-            let resp = w
-                .extract(Path::new(archive_path), SNIPPET_READ_LIMIT, subproc_timeout)
-                .ok()?;
-            let found = resp
-                .meta
-                .entries
-                .into_iter()
-                .find(|e| e.virtual_path.ends_with(&format!("!/{inner_name}")))?;
-            let (clean, _) = crate::secrets::redact_secrets(&found.text);
-            let trunc = clean.len() >= SNIPPET_READ_LIMIT.saturating_sub(256);
-            return Some((clean, trunc));
-        }
-        match route_extractor(path) {
-            Some(ExtractorKind::Text) => {
-                let res = extract_text_file(path, SNIPPET_READ_LIMIT).ok()?;
-                let (clean, _) = crate::secrets::redact_secrets(&res.text);
-                Some((clean, res.truncated))
-            }
-            Some(ExtractorKind::Office | ExtractorKind::Pdf) => {
-                let w = worker?;
-                let resp = w.extract(path, SNIPPET_READ_LIMIT, subproc_timeout).ok()?;
-                if !resp.ok {
-                    return None;
-                }
-                let (clean, _) = crate::secrets::redact_secrets(&resp.text);
-                let trunc = clean.ends_with("[truncated]")
-                    || clean.len() >= SNIPPET_READ_LIMIT.saturating_sub(256);
-                Some((clean, trunc))
-            }
-            _ => None,
-        }
-    })();
-
-    let hydration = match extracted {
-        Some((clean, truncated)) => {
-            hydrate_snippet_from_text(path, &clean, truncated, highlight_terms, None)
-        }
-        None => {
-            let fname = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if !highlight_terms.is_empty()
-                && (contains_any_whole_term(fname, highlight_terms)
-                    || contains_any_whole_term(&path.to_string_lossy(), highlight_terms))
-            {
-                SnippetHydration::FilenameOnly(format!("[文件名匹配] {fname}"))
-            } else {
-                SnippetHydration::Empty
-            }
-        }
-    };
-    match hydration {
-        SnippetHydration::Matched(s) | SnippetHydration::FilenameOnly(s) => s,
-        SnippetHydration::FalsePositive | SnippetHydration::Empty => String::new(),
-    }
 }
 
 fn read_snippet_on_demand(

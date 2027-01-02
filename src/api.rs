@@ -314,6 +314,7 @@ fn handle_lan_connection(
     allowed_roots: &[String],
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -519,6 +520,7 @@ fn handle_connection(
     token: &str,
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -1208,8 +1210,10 @@ fn write_json(stream: &mut TcpStream, status: u16, payload: &Value) -> std::io::
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(&body)?;
+    let mut frame = Vec::with_capacity(header.len() + body.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(&body);
+    stream.write_all(&frame)?;
     stream.flush()
 }
 
