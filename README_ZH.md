@@ -51,7 +51,7 @@
   - 无边框悬浮搜索条（回车异步检索 → 再回车直开文件），自动联动 Windows 打开/保存文件对话框（保存框防误覆盖）。
   - 扫描与 MCP 读取默认拦截 `.env`、`*.pem`、`*.key`、`id_rsa`、`credentials.json` 等敏感凭证文件，并在入库、摘要与 MCP 输出前自动脱敏内联密钥。
 - **离线 MCP Server（`wispseek mcp`）与纯回环本地服务**：
-  - 通过 stdio JSON-RPC 2.0 向本地 AI 助手暴露 `wispseek_search`、`wispseek_read_excerpt`、`wispseek_recent_files`、`wispseek_index_status`、`wispseek_issue_files` 五个工具。
+  - 通过 stdio JSON-RPC 2.0 向本地 AI 助手暴露 `wispseek_search`、`wispseek_search_batch`、`wispseek_read_excerpt`、`wispseek_recent_files`、`wispseek_index_status`、`wispseek_issue_files` 六个只读工具。开箱即抄的 Claude Desktop / Cursor / Claude Code 配置与提问示例见 [docs/MCP_EXAMPLES.md](docs/MCP_EXAMPLES.md)。
 
 ---
 

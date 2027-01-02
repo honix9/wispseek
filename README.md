@@ -51,7 +51,7 @@
   - Frameless floating bar with Enter-to-search async query, Enter-to-open, and overwrite-safe Windows Open/Save file dialog path fill.
   - Automatically skips credential files (`.env`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, etc.) and redacts inline secrets before indexing, snippet display, or MCP responses.
 - **Offline MCP Server (`wispseek mcp`) & Loopback API**:
-  - Stdio JSON-RPC 2.0 server exposing `wispseek_search`, `wispseek_read_excerpt`, `wispseek_recent_files`, `wispseek_index_status`, and `wispseek_issue_files` for local AI tools.
+  - Stdio JSON-RPC 2.0 server exposing `wispseek_search`, `wispseek_search_batch`, `wispseek_read_excerpt`, `wispseek_recent_files`, `wispseek_index_status`, and `wispseek_issue_files` for local AI tools. Ready-to-paste configs & prompt recipes: [docs/MCP_EXAMPLES.md](docs/MCP_EXAMPLES.md).
 
 ---
 
