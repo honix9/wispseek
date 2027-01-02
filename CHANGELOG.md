@@ -5,6 +5,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Offline Image & Scanned-PDF OCR Toggle with Incremental Backfill (`src/subproc.rs`, `src/index.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v170_offline_ocr_toggle.rs`)**:
+  - Defaulted offline OCR (`enable_image_ocr`) to **OFF** on fresh installs to protect scan speed and battery life while still indexing filenames and EXIF dimensions.
+  - Added explicit `ocr_enabled` propagation to the isolated persistent worker (`ExtractRequest`) so image-only PDFs record `error_kind = "ocr_disabled"` when OCR is off, and enabling OCR later incrementally backfills ONLY previously OCR-skipped images and scanned PDFs (bypassing NTFS USN all-quiet shortcut only when pending backfill rows exist).
+- **Out-of-the-Box Local Chinese Semantic Search & `<100 MB` Model Verifier (`src/rerank.rs`, `src/index.rs`, `src/cli.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v175_builtin_semantic_oob.rs`)**:
+  - Shipped a zero-dependency built-in offline Chinese office semantic encoder (`builtin:zh-office-v1`, 256-dim L2-normalized vectors covering 30 Chinese enterprise/finance/legal/IT concept clusters + signed CJK bigram projection, zero resident RAM), keeping the RRF fusion formula (`RRF_K = 60.0`) unchanged and preserving full backward compatibility with local Ollama loopback endpoints.
+  - Added a single master semantic toggle in GUI Settings (`semantic.enabled`) and a compact `WSEM` v1 quantized model package verifier (`wispseek embed --verify-model <path> [--sha256 <hex>]`) enforcing `< 100 MB` package size and SHA-256 integrity.
+- **Storage Composition Analyzer & Incremental Self-Slimming (`src/index.rs`, `src/tokenizer.rs`, `src/cli.rs`, `tests/v190_index_slimming.rs`)**:
+  - Added read-only `Store::storage_breakdown()` and `wispseek optimize --analyze --db <path>` reporting exact disk size, dead `freelist` pages, `auto_vacuum` mode, FTS5 `docs_data` rows/segments/bytes, metadata, vectors, and orphan rows.
+  - Upgraded `Store::optimize()` to prune orphaned `media_meta`/`doc_vectors` rows, cap `query_history` to newest 500 entries, merge FTS5 segments, switch existing databases to `PRAGMA auto_vacuum = INCREMENTAL` in-place via `VACUUM` (zero schema or `TOKENIZER_VERSION` change), and added periodic `INSERT INTO docs(docs, rank) VALUES('merge', ...)` + `PRAGMA incremental_vacuum(...)` during bulk/high-churn scans.
+  - Filtered unsearchable `>= 96`-char opaque base64/hex blobs in `fts_tokens` while keeping UUIDs, MD5, SHA-1, SHA-256 (64-char), and camelCase identifiers intact.
+- **Winget v0.4.0 Manifest Verification & Submission Runbook (`docs/WINGET_PUBLISH.md`, `docs/DISTRIBUTION_GUIDE.md`)**:
+  - Verified live `v0.4.0` GitHub Release installer URL and SHA-256 (`15383E3E...37CF41A`) against `packaging/winget/manifests/w/WispSeek/WispSeek/0.4.0/` with `winget validate`, and documented the complete `winget-pkgs` PR workflow.
+
+### Fixed
+- **Cross-Platform CI Release Publish (`afb05be`, `.github/workflows/release.yml`, `src/bin/wispseek-gui/pdf_visual.rs`)**:
+  - Fixed non-Windows Clippy `dead_code` in `pdf_visual.rs` and split Release builds into `build-windows` (required) + `build-unix` (optional) with `if: always()` on `publish-release` plus `workflow_dispatch` `attach_tag` support, so Linux & macOS tarballs attach cleanly without overwriting locally signed Windows packages.
+- **Real-Time Watcher Freshness Blind Spots (`e4039fa`, `src/watcher.rs`, `src/index.rs`, `tests/v180_watcher_freshness_5s.rs`)**:
+  - Propagated `worker_exe` from the caller `Store` into the background watcher `Store` (fixing newly edited `.docx`/`.pdf` files failing extraction in real-time watch mode).
+  - Added bounded exponential-backoff retry queue (`500ms -> 1100ms -> 2000ms`, max 3 retries) for transient Office/WPS exclusive sharing locks and `SQLITE_BUSY` without increasing idle wakeups.
+  - Replaced drive-root directory mutation no-ops with bounded `Store::scan_directory_subtree(&dir, 4_000)` and tightened `mtime` prune precision to `1e-7`, verified by a 4-scenario `<= 5s` freshness regression test.
+- **Parse Failure Governance & Disguised Office Recovery (`d4d588d`, `src/subproc.rs`, `src/index.rs`, `src/mcp.rs`, `tests/v185_parse_failure_governance.rs`)**:
+  - Fixed `.docx`/`.xlsx`/`.pptx` files renamed to `.doc`/`.xls`/`.ppt` (which previously failed `no recognizable document XML/HTML text parts found`), and added magic-header recovery for ERP/OA HTML-table `.xls`, RTF-disguised `.doc`, and tabular CSV/TSV `.xls`/`.et`.
+  - Reclassified Office `~$` temporary lock files (`lock_file`), 0-byte Office/PDF files (`empty_file`), and Inno Setup `unins*.msg` files (`unsupported`) out of parse errors, and properly classified password-protected PDFs, OLE2 `EncryptedPackage` OOXML files, and encrypted ZIPs under `encrypted`.
+  - Exposed categorized `error_breakdown` and `skipped_breakdown` maps in `IndexStatus` (`wispseek status`, MCP `wispseek_index_status`) and `wispseek_issue_files` (with optional `error_kind` filter).
+
+---
+
 ## [0.4.0] — 2027-01-02 (PDFium Multi-Page High-DPI Highlight Rendering & End-to-End Cloud-Only Placeholder Download Protection)
 
 ### Added
