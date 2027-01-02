@@ -339,6 +339,7 @@ mod win_gui {
     const ID_BTN_DATE_MENU: usize = 111;
     const ID_BTN_LAYOUT: usize = 112;
     const ID_CHK_NAME_ONLY: usize = 113;
+    const ID_BTN_DIR_MENU: usize = 156;
     const ID_BTN_SORT_MENU: usize = 114;
     const ID_BTN_EXPORT_CSV: usize = 115;
 
@@ -380,6 +381,9 @@ mod win_gui {
     const ID_BTN_BACKUP_INDEX: usize = 152;
     const ID_BTN_RESTORE_INDEX: usize = 153;
     const ID_BTN_EXPORT_DIAG: usize = 154;
+    const ID_BTN_GROUP_TYPE: usize = 155;
+    const ID_DIR_MENU_BASE: usize = 6300;
+    const ID_DIR_MENU_BROWSE: usize = 6399;
 
     // Popup menu command IDs
     const ID_DATE_MENU_BASE: usize = 160;
@@ -613,6 +617,9 @@ mod win_gui {
         hits: Vec<SearchHit>,
         raw_hits: Vec<SearchHit>,
         fold_old_versions: bool,
+        group_by_type: bool,
+        type_group_headers: std::collections::HashMap<usize, String>,
+        dir_menu_choices: Vec<String>,
         older_version_counts: std::collections::HashMap<i64, usize>,
         prev_version_paths: std::collections::HashMap<i64, PathBuf>,
         total_older_versions: usize,
@@ -759,6 +766,7 @@ mod win_gui {
         hwnd_tabs: [HWND; 5],
         hwnd_chk_name_only: HWND,
         hwnd_btn_date: HWND,
+        hwnd_btn_dir: HWND,
         hwnd_btn_sort: HWND,
         hwnd_btn_layout: HWND,
         hwnd_list: HWND,
@@ -1276,12 +1284,23 @@ mod win_gui {
         } else {
             st.hits = st.raw_hits.clone();
         }
-        let chips = crate::facets::compute_facet_chips_with_versions(
+        st.type_group_headers.clear();
+        if st.group_by_type && !st.hits.is_empty() {
+            let (grouped, headers) = crate::facets::group_hits_by_type(&st.hits);
+            let en = st.lang.is_en();
+            for (row_idx, bucket, cnt) in headers {
+                st.type_group_headers
+                    .insert(row_idx, format!("{} · {cnt}", bucket.label(en)));
+            }
+            st.hits = grouped;
+        }
+        let chips = crate::facets::compute_facet_chips_full(
             &st.raw_hits,
             st.facet_ext.as_deref(),
             st.facet_dir.as_deref(),
             st.fold_old_versions,
             st.total_older_versions,
+            st.group_by_type,
             st.lang.is_en(),
         );
         *st.facet_chips.borrow_mut() = chips;
@@ -1886,6 +1905,20 @@ mod win_gui {
                 hinstance,
                 null(),
             );
+            let hwnd_btn_dir = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("全部目录").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                92,
+                28,
+                hwnd,
+                ID_BTN_DIR_MENU as _,
+                hinstance,
+                null(),
+            );
             let hwnd_btn_sort = CreateWindowExW(
                 0,
                 btn_cls.as_ptr(),
@@ -2318,6 +2351,7 @@ mod win_gui {
             }
             for ctrl in [
                 hwnd_chk_name_only,
+                hwnd_btn_dir,
                 hwnd_btn_date,
                 hwnd_btn_sort,
                 hwnd_btn_layout,
@@ -2367,6 +2401,7 @@ mod win_gui {
                 hwnd_tabs[3],
                 hwnd_tabs[4],
                 hwnd_chk_name_only,
+                hwnd_btn_dir,
                 hwnd_btn_date,
                 hwnd_btn_sort,
                 hwnd_btn_layout,
@@ -2409,6 +2444,9 @@ mod win_gui {
                     hits: Vec::new(),
                     raw_hits: Vec::new(),
                     fold_old_versions: init_fold_versions,
+                    group_by_type: false,
+                    type_group_headers: std::collections::HashMap::new(),
+                    dir_menu_choices: Vec::new(),
                     older_version_counts: std::collections::HashMap::new(),
                     prev_version_paths: std::collections::HashMap::new(),
                     total_older_versions: 0,
@@ -2549,6 +2587,7 @@ mod win_gui {
                     hwnd_tabs,
                     hwnd_chk_name_only,
                     hwnd_btn_date,
+                    hwnd_btn_dir,
                     hwnd_btn_sort,
                     hwnd_btn_layout,
                     hwnd_list,
@@ -4136,6 +4175,7 @@ mod win_gui {
                     st.active_tab,
                     st.date_idx,
                     st.sort_idx,
+                    st.facet_dir.is_some(),
                     st.preview_mode,
                     st.current_has_visual,
                     st.preview_find_open,
@@ -4157,6 +4197,7 @@ mod win_gui {
             active_tab,
             date_idx,
             sort_idx,
+            dir_active,
             preview_mode,
             has_visual,
             pfind_open,
@@ -4571,11 +4612,16 @@ mod win_gui {
         // 4. Filter Rail Compact Apple Borderless Pills (Name-only toggle + Date/Sort pop-ups + Layout)
         let is_filter_ctrl = matches!(
             id,
-            ID_CHK_NAME_ONLY | ID_BTN_DATE_MENU | ID_BTN_SORT_MENU | ID_BTN_LAYOUT
+            ID_CHK_NAME_ONLY
+                | ID_BTN_DIR_MENU
+                | ID_BTN_DATE_MENU
+                | ID_BTN_SORT_MENU
+                | ID_BTN_LAYOUT
         );
         if is_filter_ctrl {
             fill_solid(hdc, &rc, pal.chrome_bg);
             let is_active = (id == ID_CHK_NAME_ONLY && opt_name)
+                || (id == ID_BTN_DIR_MENU && dir_active)
                 || (id == ID_BTN_DATE_MENU && date_idx > 0)
                 || (id == ID_BTN_SORT_MENU && sort_idx > 0);
 
@@ -4614,7 +4660,7 @@ mod win_gui {
             SetBkMode(hdc, TRANSPARENT as i32);
             SetTextColor(hdc, ink);
 
-            if id == ID_BTN_DATE_MENU || id == ID_BTN_SORT_MENU {
+            if id == ID_BTN_DIR_MENU || id == ID_BTN_DATE_MENU || id == ID_BTN_SORT_MENU {
                 let mut trc = RECT {
                     left: rc.left + dip(10, dpi),
                     top: rc.top,
@@ -4918,15 +4964,18 @@ mod win_gui {
 
             let ctrl_h = dip(28, d);
             let ctrl_y = rail_top + (rail_h - ctrl_h) / 2 - dip(1, d);
-            let w_layout = dip(if st.lang.is_en() { 88 } else { 76 }, d);
-            let w_sort = dip(if st.lang.is_en() { 112 } else { 96 }, d);
-            let w_date = dip(if st.lang.is_en() { 96 } else { 92 }, d);
-            let w_name = dip(if st.lang.is_en() { 86 } else { 78 }, d);
+            let w_layout = dip(if st.lang.is_en() { 84 } else { 72 }, d);
+            let w_sort = dip(if st.lang.is_en() { 104 } else { 90 }, d);
+            let w_date = dip(if st.lang.is_en() { 92 } else { 86 }, d);
+            let w_dir = dip(if st.lang.is_en() { 92 } else { 86 }, d);
+            let w_name = dip(if st.lang.is_en() { 80 } else { 72 }, d);
             let rx_layout = w - m - w_layout;
             let rx_sort = rx_layout - gap - w_sort;
             let rx_date = rx_sort - gap - w_date;
-            let rx_name = (rx_date - gap - w_name).max(st.rc_cat_track.right + gap);
+            let rx_dir = rx_date - gap - w_dir;
+            let rx_name = (rx_dir - gap - w_name).max(st.rc_cat_track.right + gap);
             moves.push((st.hwnd_chk_name_only, rx_name, ctrl_y, w_name, ctrl_h));
+            moves.push((st.hwnd_btn_dir, rx_dir, ctrl_y, w_dir, ctrl_h));
             moves.push((st.hwnd_btn_date, rx_date, ctrl_y, w_date, ctrl_h));
             moves.push((st.hwnd_btn_sort, rx_sort, ctrl_y, w_sort, ctrl_h));
             moves.push((st.hwnd_btn_layout, rx_layout, ctrl_y, w_layout, ctrl_h));
@@ -7151,10 +7200,29 @@ mod win_gui {
             }
             return true;
         }
-        if vk == b'D' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
+        if vk == b'G' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
             let main_hwnd = STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd_main));
             if let Some(h) = main_hwnd {
-                open_diff_for_current_selection(h);
+                toggle_group_by_type(h);
+                return true;
+            }
+        }
+        if vk == b'D' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
+            let shift = (GetKeyState(VK_SHIFT as i32) & (0x8000u16 as i16)) != 0;
+            let main_hwnd = STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd_main));
+            if let Some(h) = main_hwnd {
+                if shift {
+                    show_dir_menu(h);
+                } else {
+                    open_diff_for_current_selection(h);
+                }
+                return true;
+            }
+        }
+        if vk == b'T' as u16 && (GetKeyState(VK_CONTROL as i32) & (0x8000u16 as i16)) != 0 {
+            let main_hwnd = STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd_main));
+            if let Some(h) = main_hwnd {
+                show_date_menu(h);
                 return true;
             }
         }
@@ -8348,6 +8416,127 @@ mod win_gui {
                 );
             }
         });
+    }
+
+    unsafe fn dir_button_label(active_dir: Option<&str>, en: bool) -> String {
+        match active_dir {
+            Some(d) if !d.trim().is_empty() => {
+                let leaf = Path::new(d)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(d);
+                if leaf.chars().count() > 7 {
+                    format!("{}…", leaf.chars().take(6).collect::<String>())
+                } else {
+                    leaf.to_string()
+                }
+            }
+            _ => if en { "All Folders" } else { "全部目录" }.to_string(),
+        }
+    }
+
+    unsafe fn refresh_dir_button_text() {
+        let info = STATE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|s| (s.hwnd_btn_dir, s.facet_dir.clone(), s.lang.is_en()))
+        });
+        if let Some((hb, dir, en)) = info {
+            if !hb.is_null() {
+                set_window_text(hb, &dir_button_label(dir.as_deref(), en));
+                InvalidateRect(hb, null(), 0);
+            }
+        }
+    }
+
+    unsafe fn toggle_group_by_type(hwnd: HWND) {
+        let refold = STATE.with(|c| {
+            let mut b = c.borrow_mut();
+            let st = b.as_mut()?;
+            st.group_by_type = !st.group_by_type;
+            apply_version_families_to_state(st);
+            st.hovered_row = -1;
+            let cnt = st.hits.len();
+            Some((st.hwnd_list, cnt, cnt > 0))
+        });
+        if let Some((hl, cnt, has_any)) = refold {
+            SendMessageW(hl, LVM_SETITEMCOUNT, cnt, 0);
+            if has_any {
+                const LVM_SETITEMSTATE_MSG: u32 = 0x102B;
+                let mut lvi: LVITEMW = zeroed();
+                lvi.stateMask = LVIS_SELECTED | 0x0001;
+                lvi.state = LVIS_SELECTED | 0x0001;
+                SendMessageW(hl, LVM_SETITEMSTATE_MSG, 0, &lvi as *const _ as isize);
+            }
+            layout_controls(hwnd);
+            InvalidateRect(hl, null(), 0);
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+
+    unsafe fn show_dir_menu(hwnd: HWND) {
+        let (en, cur_dir, anchor, choices) = STATE.with(|c| {
+            let mut b = c.borrow_mut();
+            let Some(st) = b.as_mut() else {
+                return (false, None, null_mut(), Vec::new());
+            };
+            let mut dirs: Vec<String> = Vec::new();
+            if !st.optimizing && !st.resetting {
+                if let Ok(g) = st.store.try_lock() {
+                    if let Ok(roots) = g.roots() {
+                        for r in roots {
+                            let s = r.to_string_lossy().into_owned();
+                            if !dirs.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                                dirs.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref cur) = st.facet_dir {
+                if !dirs.iter().any(|x| x.eq_ignore_ascii_case(cur)) {
+                    dirs.push(cur.clone());
+                }
+            }
+            dirs.truncate(24);
+            st.dir_menu_choices = dirs.clone();
+            (st.lang.is_en(), st.facet_dir.clone(), st.hwnd_btn_dir, dirs)
+        });
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let all_flags = MF_STRING | if cur_dir.is_none() { MF_CHECKED_VAL } else { 0 };
+        AppendMenuW(
+            menu,
+            all_flags,
+            ID_DIR_MENU_BASE,
+            to_wide(if en { "All Folders" } else { "全部目录" }).as_ptr(),
+        );
+        if !choices.is_empty() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            for (i, dir) in choices.iter().enumerate() {
+                let checked = cur_dir
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(dir));
+                let flags = MF_STRING | if checked { MF_CHECKED_VAL } else { 0 };
+                AppendMenuW(menu, flags, ID_DIR_MENU_BASE + 1 + i, to_wide(dir).as_ptr());
+            }
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_DIR_MENU_BROWSE,
+            to_wide(if en {
+                "Browse Folder..."
+            } else {
+                "选择指定目录..."
+            })
+            .as_ptr(),
+        );
+        track_menu_under(hwnd, anchor, menu);
     }
 
     unsafe fn show_date_menu(hwnd: HWND) {
@@ -15488,6 +15677,13 @@ mod win_gui {
                     let idx = crate::facets::hit_test_facet(&st.facet_chips.borrow(), x, y)?;
                     let kind = st.facet_chips.borrow().get(idx)?.kind.clone();
                     match kind {
+                        crate::facets::FacetKind::GroupByType => {
+                            st.group_by_type = !st.group_by_type;
+                            apply_version_families_to_state(st);
+                            st.hovered_row = -1;
+                            let cnt = st.hits.len();
+                            return Some(FacetAction::Refold(st.hwnd_list, cnt, cnt > 0));
+                        }
                         crate::facets::FacetKind::FoldVersions => {
                             st.fold_old_versions = !st.fold_old_versions;
                             let val = if st.fold_old_versions { "1" } else { "0" };
@@ -15531,6 +15727,7 @@ mod win_gui {
                 });
                 match clicked_facet {
                     Some(FacetAction::Requery) => {
+                        refresh_dir_button_text();
                         perform_search();
                         return 0;
                     }
@@ -16435,6 +16632,35 @@ mod win_gui {
                 let id = wparam & 0xFFFF;
                 let code = (wparam >> 16) & 0xFFFF;
 
+                if id == ID_DIR_MENU_BROWSE {
+                    if let Some(folder) = browse_folder(hwnd) {
+                        STATE.with(|c| {
+                            if let Some(st) = c.borrow_mut().as_mut() {
+                                st.facet_dir = Some(folder);
+                            }
+                        });
+                        refresh_dir_button_text();
+                        perform_search();
+                    }
+                    return 0;
+                }
+                if (ID_DIR_MENU_BASE..ID_DIR_MENU_BASE + 32).contains(&id) {
+                    let offset = id - ID_DIR_MENU_BASE;
+                    STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            if offset == 0 {
+                                st.facet_dir = None;
+                            } else if let Some(chosen) =
+                                st.dir_menu_choices.get(offset - 1).cloned()
+                            {
+                                st.facet_dir = Some(chosen);
+                            }
+                        }
+                    });
+                    refresh_dir_button_text();
+                    perform_search();
+                    return 0;
+                }
                 if (ID_DATE_MENU_BASE..ID_DATE_MENU_BASE + 5).contains(&id) {
                     let idx = id - ID_DATE_MENU_BASE;
                     let info = STATE.with(|c| {
@@ -16578,7 +16804,9 @@ mod win_gui {
                         });
                         perform_search();
                     }
+                    ID_BTN_DIR_MENU => show_dir_menu(hwnd),
                     ID_BTN_DATE_MENU => show_date_menu(hwnd),
+                    ID_BTN_GROUP_TYPE => toggle_group_by_type(hwnd),
                     ID_BTN_SORT_MENU => show_sort_menu(hwnd),
                     ID_BTN_LAYOUT => toggle_split_layout(hwnd),
                     ID_BTN_MORE => show_more_menu(hwnd),
@@ -16877,14 +17105,16 @@ mod win_gui {
                     };
                     let track_pad = dip(3, dpi);
                     let cat_right = m + track_pad * 2 + tab_w.iter().sum::<i32>();
-                    let w_layout = dip(if en { 88 } else { 76 }, dpi);
-                    let w_sort = dip(if en { 112 } else { 96 }, dpi);
-                    let w_date = dip(if en { 96 } else { 92 }, dpi);
-                    let w_name = dip(if en { 86 } else { 78 }, dpi);
+                    let w_layout = dip(if en { 84 } else { 72 }, dpi);
+                    let w_sort = dip(if en { 104 } else { 90 }, dpi);
+                    let w_date = dip(if en { 92 } else { 86 }, dpi);
+                    let w_dir = dip(if en { 92 } else { 86 }, dpi);
+                    let w_name = dip(if en { 80 } else { 72 }, dpi);
                     let rx_layout = w - m - w_layout;
                     let rx_sort = rx_layout - gap - w_sort;
                     let rx_date = rx_sort - gap - w_date;
-                    let rx_name = rx_date - gap - w_name;
+                    let rx_dir = rx_date - gap - w_dir;
+                    let rx_name = rx_dir - gap - w_name;
                     assert!(
                         cat_right + gap <= rx_name,
                         "scope rail overlap at dpi={dpi} en={en}: cat_right={cat_right} rx_name={rx_name}"

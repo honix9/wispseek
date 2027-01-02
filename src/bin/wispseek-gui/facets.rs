@@ -21,12 +21,108 @@ use crate::theme::{dip, Palette};
 /// Minimum hit count required to automatically reveal the Facet strip when no facet is active.
 pub const FACET_AUTO_THRESHOLD: usize = 6;
 
+/// High-level document category used when "Group by Type" (`Ctrl+G`) is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypeGroupBucket {
+    Office,
+    Pdf,
+    TextCode,
+    Image,
+    Archive,
+    Other,
+}
+
+impl TypeGroupBucket {
+    pub const ORDER: [Self; 6] = [
+        Self::Office,
+        Self::Pdf,
+        Self::TextCode,
+        Self::Image,
+        Self::Archive,
+        Self::Other,
+    ];
+
+    pub fn label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Office, false) => "办公文档",
+            (Self::Office, true) => "Office Docs",
+            (Self::Pdf, false) => "PDF 文档",
+            (Self::Pdf, true) => "PDF",
+            (Self::TextCode, false) => "纯文本与代码",
+            (Self::TextCode, true) => "Text & Code",
+            (Self::Image, false) => "图片",
+            (Self::Image, true) => "Images",
+            (Self::Archive, false) => "压缩包",
+            (Self::Archive, true) => "Archives",
+            (Self::Other, false) => "其他文件",
+            (Self::Other, true) => "Other",
+        }
+    }
+}
+
+/// Classifies a file path (including archive virtual paths `foo.zip!/bar.docx`) into its display type bucket.
+pub fn classify_hit_type(path: &str) -> TypeGroupBucket {
+    if path.contains("!/") {
+        return TypeGroupBucket::Archive;
+    }
+    match extract_ext_lower(path).as_deref() {
+        Some(
+            "doc" | "docx" | "xls" | "xlsx" | "xlsb" | "ppt" | "pptx" | "wps" | "et" | "dps"
+            | "odt" | "ods" | "odp" | "rtf" | "ofd" | "xmind" | "epub" | "mobi" | "azw3" | "eml"
+            | "msg",
+        ) => TypeGroupBucket::Office,
+        Some("pdf") => TypeGroupBucket::Pdf,
+        Some(
+            "txt" | "md" | "markdown" | "csv" | "tsv" | "json" | "yaml" | "yml" | "toml" | "xml"
+            | "html" | "htm" | "log" | "ini" | "cfg" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx"
+            | "go" | "java" | "c" | "h" | "cpp" | "hpp" | "cs" | "sql" | "sh" | "ps1" | "bat"
+            | "ipynb" | "tex",
+        ) => TypeGroupBucket::TextCode,
+        Some("png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "svg") => {
+            TypeGroupBucket::Image
+        }
+        Some("zip" | "7z" | "rar" | "tar" | "gz" | "tgz") => TypeGroupBucket::Archive,
+        _ => TypeGroupBucket::Other,
+    }
+}
+
+/// Reorders hits into contiguous category buckets while strictly preserving the exact engine
+/// relevance order inside each bucket (zero ranking weight changes).
+/// Returns `(grouped_hits, headers)` where each header is `(start_row_idx, bucket, group_count)`.
+pub fn group_hits_by_type(
+    hits: &[SearchHit],
+) -> (Vec<SearchHit>, Vec<(usize, TypeGroupBucket, usize)>) {
+    let mut buckets: [Vec<SearchHit>; 6] = Default::default();
+    for h in hits {
+        let idx = match classify_hit_type(&h.path) {
+            TypeGroupBucket::Office => 0,
+            TypeGroupBucket::Pdf => 1,
+            TypeGroupBucket::TextCode => 2,
+            TypeGroupBucket::Image => 3,
+            TypeGroupBucket::Archive => 4,
+            TypeGroupBucket::Other => 5,
+        };
+        buckets[idx].push(h.clone());
+    }
+    let mut out = Vec::with_capacity(hits.len());
+    let mut headers = Vec::new();
+    for (idx, bucket_kind) in TypeGroupBucket::ORDER.iter().copied().enumerate() {
+        let cnt = buckets[idx].len();
+        if cnt > 0 {
+            headers.push((out.len(), bucket_kind, cnt));
+            out.append(&mut buckets[idx]);
+        }
+    }
+    (out, headers)
+}
+
 /// Filter dimension represented by a facet chip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FacetKind {
     Ext(String),
     Dir(String),
     FoldVersions,
+    GroupByType,
     ClearAll,
 }
 
@@ -96,6 +192,7 @@ pub fn compute_facet_chips(
 
 /// Extended facet builder that also surfaces a one-click multi-version folding pill
 /// (`合并旧版 · N` / `Fold Old · N`) whenever duplicate/older document revisions are present.
+#[cfg(test)]
 pub fn compute_facet_chips_with_versions(
     hits: &[SearchHit],
     active_ext: Option<&str>,
@@ -104,15 +201,38 @@ pub fn compute_facet_chips_with_versions(
     older_version_count: usize,
     en: bool,
 ) -> Vec<FacetChip> {
-    let has_active = active_ext.is_some() || active_dir.is_some();
+    compute_facet_chips_full(
+        hits,
+        active_ext,
+        active_dir,
+        fold_versions,
+        older_version_count,
+        false,
+        en,
+    )
+}
+
+/// Full facet builder supporting multi-version folding, type-group toggle, extensions & folders.
+pub fn compute_facet_chips_full(
+    hits: &[SearchHit],
+    active_ext: Option<&str>,
+    active_dir: Option<&str>,
+    fold_versions: bool,
+    older_version_count: usize,
+    group_by_type: bool,
+    en: bool,
+) -> Vec<FacetChip> {
+    let has_active = active_ext.is_some() || active_dir.is_some() || group_by_type;
     let has_version_chip = older_version_count > 0 || fold_versions;
     if !has_active && !has_version_chip && hits.len() < FACET_AUTO_THRESHOLD {
         return Vec::new();
     }
 
+    let mut type_buckets = std::collections::HashSet::new();
     let mut ext_counts: HashMap<String, usize> = HashMap::new();
     let mut dir_counts: HashMap<String, (String, usize)> = HashMap::new();
     for h in hits {
+        type_buckets.insert(classify_hit_type(&h.path));
         if let Some(ext) = extract_ext_lower(&h.path) {
             *ext_counts.entry(ext).or_insert(0) += 1;
         }
@@ -132,7 +252,7 @@ pub fn compute_facet_chips_with_versions(
         bottom: 0,
     };
 
-    if has_active {
+    if active_ext.is_some() || active_dir.is_some() {
         chips.push(FacetChip {
             kind: FacetKind::ClearAll,
             label: if en {
@@ -141,6 +261,25 @@ pub fn compute_facet_chips_with_versions(
                 "× 清除".to_string()
             },
             active: false,
+            rect: zero_rc,
+        });
+    }
+
+    if type_buckets.len() >= 2 || group_by_type {
+        chips.push(FacetChip {
+            kind: FacetKind::GroupByType,
+            label: if group_by_type {
+                if en {
+                    "Grouped · Type".to_string()
+                } else {
+                    "已按类型分组".to_string()
+                }
+            } else if en {
+                "Group by Type".to_string()
+            } else {
+                "按类型分组".to_string()
+            },
+            active: group_by_type,
             rect: zero_rc,
         });
     }
@@ -413,5 +552,40 @@ mod tests {
         assert!(folded
             .iter()
             .any(|c| c.kind == FacetKind::FoldVersions && c.active && c.label == "已合旧版 · 1"));
+    }
+
+    #[test]
+    fn group_hits_by_type_preserves_intra_group_relevance_order_and_counts() {
+        let mut h1 = mk_hit(r"D:\a\first.pdf");
+        h1.id = 1;
+        let mut h2 = mk_hit(r"D:\a\second.docx");
+        h2.id = 2;
+        let mut h3 = mk_hit(r"D:\a\third.pdf");
+        h3.id = 3;
+        let mut h4 = mk_hit(r"D:\a\fourth.rs");
+        h4.id = 4;
+        let mut h5 = mk_hit(r"D:\a\fifth.xlsx");
+        h5.id = 5;
+        let mut h6 = mk_hit(r"D:\a\arch.zip!/inner.txt");
+        h6.id = 6;
+
+        let (grouped, headers) = group_hits_by_type(&[h1, h2, h3, h4, h5, h6]);
+        let ids: Vec<i64> = grouped.iter().map(|h| h.id).collect();
+        // Order: Office (2, 5) -> PDF (1, 3) -> TextCode (4) -> Archive (6)
+        assert_eq!(ids, vec![2, 5, 1, 3, 4, 6]);
+        assert_eq!(
+            headers,
+            vec![
+                (0, TypeGroupBucket::Office, 2),
+                (2, TypeGroupBucket::Pdf, 2),
+                (4, TypeGroupBucket::TextCode, 1),
+                (5, TypeGroupBucket::Archive, 1),
+            ]
+        );
+
+        let chips = compute_facet_chips_full(&grouped, None, None, false, 0, true, false);
+        assert!(chips
+            .iter()
+            .any(|c| c.kind == FacetKind::GroupByType && c.active && c.label == "已按类型分组"));
     }
 }
