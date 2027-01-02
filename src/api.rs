@@ -89,6 +89,77 @@ impl ApiServer {
         })
     }
 
+    /// Starts an **explicit opt-in, strictly read-only** LAN shared-index prototype server.
+    ///
+    /// Security invariants enforced unconditionally:
+    /// - Refuses weak tokens (`< 32` bytes) or empty `allowed_roots`.
+    /// - Requires `Authorization: Bearer <token>` (constant-time compared) on **every** request.
+    /// - Rejects all mutating methods (`POST`/`PUT`/`DELETE`) with `403 lan_read_only`.
+    /// - Restricts `/api/search` and `/api/file` strictly to paths under `allowed_roots` with
+    ///   Secret Firewall & cloud-placeholder protection active.
+    /// - Note: plain HTTP only (see `docs/LAN_SHARED_INDEX.md` — place behind TLS/WireGuard on untrusted LANs).
+    pub fn start_lan_readonly(
+        store: Arc<Mutex<Store>>,
+        bind_addr: SocketAddr,
+        lan_token: String,
+        allowed_roots: Vec<PathBuf>,
+    ) -> Result<Self, AppError> {
+        if lan_token.trim().len() < 32 {
+            return Err(AppError::new(
+                ErrorKind::Parse,
+                "LAN read-only token must be at least 32 characters (use a 256-bit random token)",
+            ));
+        }
+        let clean_roots: Vec<String> = allowed_roots
+            .into_iter()
+            .map(|p| {
+                p.to_string_lossy()
+                    .trim()
+                    .trim_end_matches(['\\', '/'])
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_roots.is_empty() {
+            return Err(AppError::new(
+                ErrorKind::Parse,
+                "LAN read-only mode requires at least one explicit allowed_roots directory",
+            ));
+        }
+
+        let listener = TcpListener::bind(bind_addr).map_err(|err| {
+            AppError::with_source(
+                ErrorKind::Io,
+                "bind LAN read-only HTTP listener failed",
+                err,
+            )
+        })?;
+        let addr = listener.local_addr().map_err(|err| {
+            AppError::with_source(ErrorKind::Io, "read LAN listener address failed", err)
+        })?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let token_bg = lan_token.clone();
+
+        let worker = thread::Builder::new()
+            .name("wispseek-lan-ro-api".to_string())
+            .spawn(move || {
+                lan_accept_loop(listener, store, token_bg, Arc::new(clean_roots), stop_bg);
+            })
+            .map_err(|err| {
+                AppError::with_source(ErrorKind::Internal, "spawn LAN HTTP server failed", err)
+            })?;
+
+        Ok(Self {
+            addr,
+            token: lan_token,
+            token_path: None,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
     /// Returns the bound loopback socket address (`127.0.0.1:<port>`).
     pub fn addr(&self) -> SocketAddr {
         self.addr
@@ -172,6 +243,234 @@ fn write_token_file(path: &PathBuf, token: &str) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+fn path_within_allowed_roots(path: &str, allowed_roots: &[String]) -> bool {
+    for root in allowed_roots {
+        if path.len() < root.len() {
+            continue;
+        }
+        let head = &path[..root.len()];
+        let matched = {
+            #[cfg(windows)]
+            {
+                head.eq_ignore_ascii_case(root)
+            }
+            #[cfg(not(windows))]
+            {
+                head == root
+            }
+        };
+        if !matched {
+            continue;
+        }
+        let rest = &path[root.len()..];
+        if rest.is_empty()
+            || rest.starts_with('\\')
+            || rest.starts_with('/')
+            || rest.starts_with('!')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn lan_accept_loop(
+    listener: TcpListener,
+    store: Arc<Mutex<Store>>,
+    token: String,
+    allowed_roots: Arc<Vec<String>>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let store_c = Arc::clone(&store);
+                let token_c = token.clone();
+                let roots_c = Arc::clone(&allowed_roots);
+                let _ = thread::spawn(move || {
+                    let _ = handle_lan_connection(stream, store_c, &token_c, &roots_c);
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+fn handle_lan_connection(
+    mut stream: TcpStream,
+    store: Arc<Mutex<Store>>,
+    token: &str,
+    allowed_roots: &[String],
+) -> std::io::Result<()> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let req = match read_request(&stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(msg) => {
+            return write_json(&mut stream, 400, &error_body("bad_query", &msg));
+        }
+    };
+
+    // Mandatory Bearer token authentication on EVERY LAN endpoint (constant-time compare).
+    let auth_ok = req
+        .headers
+        .get("authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .is_some_and(|supplied| constant_time_eq(supplied.trim().as_bytes(), token.as_bytes()));
+    if !auth_ok {
+        return write_json(
+            &mut stream,
+            401,
+            &error_body(
+                "unauthorized",
+                "valid Bearer token required for LAN shared index",
+            ),
+        );
+    }
+
+    // Strictly read-only: block all non-GET requests unconditionally.
+    if req.method != "GET" {
+        return write_json(
+            &mut stream,
+            403,
+            &error_body("lan_read_only", "LAN shared index is strictly read-only"),
+        );
+    }
+
+    let (status, payload) = match req.path.as_str() {
+        "/api/health" => (
+            200,
+            json!({
+                "ok": true,
+                "mode": "lan_readonly",
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
+        ),
+        "/api/status" => {
+            let guard = match store.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return write_json(&mut stream, 500, &error_body("internal", "lock poisoned"))
+                }
+            };
+            match guard.status() {
+                Ok(st) => (
+                    200,
+                    json!({
+                        "mode": "lan_readonly",
+                        "allowed_roots_count": allowed_roots.len(),
+                        "indexed": st.indexed,
+                        "docs": st.docs,
+                        "index_updated_at": st.index_updated_at,
+                        "stale_seconds": st.stale_seconds,
+                    }),
+                ),
+                Err(e) => (500, error_body("internal", &e.to_string())),
+            }
+        }
+        "/api/search" => {
+            let q = req.query.get("q").map(String::as_str).unwrap_or("");
+            if q.trim().is_empty() || q.chars().count() > MAX_QUERY_CHARS {
+                (400, error_body("bad_query", "invalid or empty query q"))
+            } else {
+                let limit = req
+                    .query
+                    .get("limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map(|v| v.clamp(1, 100))
+                    .unwrap_or(20);
+                let guard = match store.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return write_json(
+                            &mut stream,
+                            500,
+                            &error_body("internal", "lock poisoned"),
+                        )
+                    }
+                };
+                match guard.search_filtered(q, limit * 4, 0, &SearchFilter::default()) {
+                    Ok(resp) => {
+                        let scoped: Vec<_> = resp
+                            .hits
+                            .into_iter()
+                            .filter(|h| {
+                                path_within_allowed_roots(&h.path, allowed_roots)
+                                    && crate::secrets::sensitive_path_reason(std::path::Path::new(
+                                        &h.path,
+                                    ))
+                                    .is_none()
+                            })
+                            .take(limit)
+                            .collect();
+                        (
+                            200,
+                            json!({
+                                "total": scoped.len(),
+                                "hits": scoped,
+                            }),
+                        )
+                    }
+                    Err(SearchError::BadQuery(e)) => (400, error_body("bad_query", &e.to_string())),
+                    Err(other) => (500, error_body("internal", &other.to_string())),
+                }
+            }
+        }
+        "/api/file" => {
+            let Some(id) = req.query.get("id").and_then(|s| s.parse::<i64>().ok()) else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &error_body("bad_query", "missing numeric id"),
+                );
+            };
+            let guard = match store.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return write_json(&mut stream, 500, &error_body("internal", "lock poisoned"))
+                }
+            };
+            match guard.read_file_preview(id, DEFAULT_PREVIEW_BYTES) {
+                Ok(Some((path, text))) => {
+                    if !path_within_allowed_roots(&path, allowed_roots) {
+                        (
+                            403,
+                            error_body(
+                                "forbidden_root",
+                                "requested file is outside shared allowed_roots",
+                            ),
+                        )
+                    } else {
+                        (200, json!({ "id": id, "path": path, "text": text }))
+                    }
+                }
+                Ok(None) => (404, error_body("not_found", "file id not found")),
+                Err(e) => (403, error_body("forbidden", &e.to_string())),
+            }
+        }
+        _ => (
+            404,
+            error_body("not_found", "endpoint not available in LAN read-only mode"),
+        ),
+    };
+    write_json(&mut stream, status, &payload)
 }
 
 fn accept_loop(
