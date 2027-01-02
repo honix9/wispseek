@@ -878,6 +878,35 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
     ext: &str,
     max_bytes: usize,
 ) -> ExtractResponse {
+    // Honest unsupported/encrypted detection for DRM EPUB & encrypted OFD containers.
+    if ext == "epub" {
+        if let Ok(enc_entry) = archive.by_name("META-INF/encryption.xml") {
+            let mut enc_raw = Vec::new();
+            let _ = enc_entry.take(64 * 1024).read_to_end(&mut enc_raw);
+            let enc_str = String::from_utf8_lossy(&enc_raw).to_ascii_lowercase();
+            if enc_str.contains("encrypteddata")
+                && (enc_str.contains(".xhtml")
+                    || enc_str.contains(".html")
+                    || enc_str.contains(".htm")
+                    || !enc_str.contains("font"))
+            {
+                return err_response("unsupported", "DRM-encrypted EPUB cannot be indexed");
+            }
+        }
+    }
+    if ext == "ofd" {
+        for i in 0..archive.len() {
+            if let Ok(e) = archive.by_index(i) {
+                if let Ok(nm) = e.name() {
+                    let low = nm.to_ascii_lowercase();
+                    if low.ends_with("encrypt.xml") || low.ends_with("encryption.xml") {
+                        return err_response("encrypted", "encrypted OFD document");
+                    }
+                }
+            }
+        }
+    }
+
     let mut target_parts: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         let Ok(entry) = archive.by_index(i) else {
@@ -978,6 +1007,12 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
     }
 
     truncate_utf8(&mut out, max_bytes);
+    if ext == "ofd" && out.trim().is_empty() {
+        return err_response(
+            "unsupported",
+            "image-only/scanned OFD without selectable text layer",
+        );
+    }
     let engine = match ext {
         "odt" | "ods" | "odp" => "odf",
         "ofd" => "ofd",
@@ -1666,6 +1701,29 @@ fn extract_ole_ppt(path: &Path, max_bytes: usize) -> ExtractResponse {
     ok_response(out, "ole2-ppt", Some(slide_count.max(1)))
 }
 
+fn decode_msg_stream_text(raw: &[u8], is_unicode: bool) -> String {
+    if is_unicode {
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .trim()
+            .to_string()
+    } else {
+        let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+        if let Ok(s) = std::str::from_utf8(trimmed) {
+            s.trim().to_string()
+        } else {
+            let (cow, _, _) = encoding_rs::GB18030.decode(trimmed);
+            cow.trim().to_string()
+        }
+    }
+}
+
 fn extract_ole_msg(path: &Path, max_bytes: usize) -> ExtractResponse {
     if let Ok(mut f) = File::open(path) {
         let mut head = [0u8; 32];
@@ -1682,47 +1740,103 @@ fn extract_ole_msg(path: &Path, max_bytes: usize) -> ExtractResponse {
         Ok(c) => c,
         Err(err) => return err_response("parse", format!("invalid Outlook MSG file: {err}")),
     };
-    let stream_names: Vec<String> = comp
+
+    let all_streams: Vec<String> = comp
         .walk()
         .filter(|e| e.is_stream())
         .map(|e| e.path().to_string_lossy().into_owned())
-        .filter(|name| {
-            let low = name.to_ascii_lowercase();
-            low.contains("__substg1.0_0037001f") // Subject
-                || low.contains("__substg1.0_1000001f") // Plain body
-                || low.contains("__substg1.0_0c1a001f") // Sender
-                || low.contains("__substg1.0_0e04001f") // To
-        })
         .collect();
 
-    let mut out = String::new();
-    for name in stream_names {
-        if out.len() >= max_bytes {
-            break;
-        }
-        if let Ok(s) = comp.open_stream(&name) {
-            let mut raw = Vec::new();
-            if s.take(max_bytes as u64).read_to_end(&mut raw).is_ok() && raw.len() >= 2 {
-                let units: Vec<u16> = raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
-                let txt = String::from_utf16_lossy(&units);
-                let trimmed = txt.trim_matches('\0').trim();
-                if !trimmed.is_empty() {
-                    if !out.is_empty() {
-                        out.push('\n');
+    // Detect S/MIME encrypted Outlook MSG (`IPM.Note.SMIME`) honestly as unsupported.
+    for name in &all_streams {
+        let low = name.to_ascii_lowercase();
+        if low.contains("__substg1.0_001a001f") || low.contains("__substg1.0_001a001e") {
+            if let Ok(s) = comp.open_stream(name) {
+                let mut raw = Vec::new();
+                if s.take(512).read_to_end(&mut raw).is_ok() {
+                    let cls = decode_msg_stream_text(&raw, low.ends_with("001f"));
+                    if cls.to_ascii_uppercase().contains("SMIME") {
+                        return err_response(
+                            "unsupported",
+                            "encrypted S/MIME Outlook MSG cannot be indexed",
+                        );
                     }
-                    out.push_str(trimmed);
                 }
             }
         }
     }
+
+    let read_prop = |comp: &mut cfb::CompoundFile<File>,
+                     streams: &[String],
+                     prop_prefix: &str,
+                     limit: usize|
+     -> Option<String> {
+        let u16_pat = format!("__substg1.0_{prop_prefix}001f");
+        let ansi_pat = format!("__substg1.0_{prop_prefix}001e");
+        let bin_pat = format!("__substg1.0_{prop_prefix}0102");
+        for (pat, is_u16) in [(&u16_pat, true), (&ansi_pat, false), (&bin_pat, false)] {
+            if let Some(sname) = streams
+                .iter()
+                .find(|s| s.to_ascii_lowercase().contains(pat.as_str()))
+            {
+                if let Ok(st) = comp.open_stream(sname) {
+                    let mut raw = Vec::new();
+                    if st.take(limit as u64).read_to_end(&mut raw).is_ok() && !raw.is_empty() {
+                        let txt = decode_msg_stream_text(&raw, is_u16);
+                        if !txt.is_empty() {
+                            return Some(txt);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut out = String::new();
+    for (label, prop) in [
+        ("Subject", "0037"),
+        ("From", "0c1a"),
+        ("To", "0e04"),
+        ("Cc", "0e03"),
+    ] {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if let Some(val) = read_prop(&mut comp, &all_streams, prop, 8 * 1024) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(label);
+            out.push_str(": ");
+            out.push_str(&val);
+        }
+    }
+
+    let rem = max_bytes.saturating_sub(out.len());
+    if rem > 0 {
+        if let Some(plain_body) = read_prop(&mut comp, &all_streams, "1000", rem) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&plain_body);
+        } else if let Some(html_body) = read_prop(&mut comp, &all_streams, "1013", rem * 2) {
+            let stripped = strip_html_tags(&html_body);
+            if !stripped.trim().is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(stripped.trim());
+            }
+        }
+    }
+
     truncate_utf8(&mut out, max_bytes);
     if out.trim().is_empty() {
-        return err_response("parse", "no readable text properties found in MSG file");
+        return err_response(
+            "unsupported",
+            "no readable text properties found in MSG file",
+        );
     }
     ok_response(out, "ole2-msg", Some(1))
 }
@@ -1804,33 +1918,286 @@ fn extract_ole_readable_runs(raw: &[u8], max_bytes: usize) -> String {
     out
 }
 
-fn extract_eml(path: &Path, max_bytes: usize) -> ExtractResponse {
-    let extracted = match crate::extractor::extract_text_file(path, max_bytes) {
-        Ok(r) => r,
-        Err(err) => return err_response(err.kind.as_str(), err.to_string()),
-    };
-    let mut out = String::new();
-    let mut in_body = false;
-    for line in extracted.text.lines() {
-        if !in_body {
-            if line.trim().is_empty() {
-                in_body = true;
-                continue;
-            }
-            let low = line.to_ascii_lowercase();
-            if low.starts_with("subject:") || low.starts_with("from:") || low.starts_with("to:") {
-                out.push_str(line);
-                out.push('\n');
-            }
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-        if out.len() >= max_bytes {
-            break;
+fn decode_charset_bytes(bytes: &[u8], charset: &str) -> String {
+    let cs = charset.trim().trim_matches('"').to_ascii_lowercase();
+    if cs.is_empty() || cs == "utf-8" || cs == "utf8" {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_string();
         }
     }
+    if let Some(enc) = encoding_rs::Encoding::for_label(cs.as_bytes()) {
+        let (cow, _, _) = enc.decode(bytes);
+        return cow.into_owned();
+    }
+    let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
+    cow.into_owned()
+}
+
+fn decode_base64_loose(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => continue,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+fn decode_quoted_printable(input: &str, underscore_as_space: bool) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len() {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if underscore_as_space && bytes[i] == b'_' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Decodes RFC 2047 MIME header encoded-words (`=?UTF-8?B?...?=` / `=?GB18030?Q?...?=`).
+fn decode_rfc2047_header(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut prev_was_encoded = false;
+    while let Some(start) = rest.find("=?") {
+        let prefix = &rest[..start];
+        if !(prev_was_encoded && prefix.chars().all(|c| c.is_ascii_whitespace())) {
+            out.push_str(prefix);
+        }
+        let after = &rest[start + 2..];
+        let Some(q1) = after.find('?') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let charset = &after[..q1];
+        let after_cs = &after[q1 + 1..];
+        let Some(q2) = after_cs.find('?') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let enc = &after_cs[..q2];
+        let after_enc = &after_cs[q2 + 1..];
+        let Some(end) = after_enc.find("?=") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let payload = &after_enc[..end];
+        let decoded_bytes = match enc.to_ascii_uppercase().as_str() {
+            "B" => decode_base64_loose(payload),
+            "Q" => decode_quoted_printable(payload, true),
+            _ => payload.as_bytes().to_vec(),
+        };
+        out.push_str(&decode_charset_bytes(&decoded_bytes, charset));
+        rest = &after_enc[end + 2..];
+        prev_was_encoded = true;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_mime_headers(header_block: &str) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in header_block.lines() {
+        let line = line.trim_end_matches('\r');
+        if (line.starts_with(' ') || line.starts_with('\t')) && !headers.is_empty() {
+            if let Some(last) = headers.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line.trim());
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    headers
+}
+
+fn extract_header_param(header_val: &str, param_name: &str) -> Option<String> {
+    let low = header_val.to_ascii_lowercase();
+    let pat = format!("{param_name}=");
+    let pos = low.find(&pat)?;
+    let tail = header_val[pos + pat.len()..].trim_start();
+    if let Some(quoted) = tail.strip_prefix('"') {
+        let end = quoted.find('"').unwrap_or(quoted.len());
+        Some(quoted[..end].to_string())
+    } else {
+        let end = tail
+            .find([';', ' ', '\t', '\r', '\n'])
+            .unwrap_or(tail.len());
+        Some(tail[..end].trim().to_string())
+    }
+}
+
+fn split_headers_and_body(raw: &str) -> (&str, &str) {
+    if let Some(pos) = raw.find("\r\n\r\n") {
+        (&raw[..pos], &raw[pos + 4..])
+    } else if let Some(pos) = raw.find("\n\n") {
+        (&raw[..pos], &raw[pos + 2..])
+    } else {
+        (raw, "")
+    }
+}
+
+fn extract_mime_part_text(
+    part_raw: &str,
+    out: &mut String,
+    max_bytes: usize,
+    depth: usize,
+    saw_encrypted: &mut bool,
+) {
+    if depth > 4 || out.len() >= max_bytes {
+        return;
+    }
+    let (hdr_str, body_str) = split_headers_and_body(part_raw);
+    let headers = parse_mime_headers(hdr_str);
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k == "content-type")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("text/plain; charset=utf-8");
+    let ct_low = content_type.to_ascii_lowercase();
+    let transfer_enc = headers
+        .iter()
+        .find(|(k, _)| k == "content-transfer-encoding")
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let disposition = headers
+        .iter()
+        .find(|(k, _)| k == "content-disposition")
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ct_low.contains("multipart/encrypted") || ct_low.contains("application/pkcs7-mime") {
+        *saw_encrypted = true;
+        return;
+    }
+
+    if ct_low.starts_with("multipart/") {
+        if let Some(boundary) = extract_header_param(content_type, "boundary") {
+            let delim = format!("--{boundary}");
+            for chunk in body_str.split(&delim).skip(1) {
+                let trimmed = chunk.trim_start_matches(['\r', '\n']);
+                if trimmed.starts_with("--") {
+                    break;
+                }
+                extract_mime_part_text(trimmed, out, max_bytes, depth + 1, saw_encrypted);
+                if out.len() >= max_bytes {
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    // Skip binary attachments (images, PDFs, zip blobs) so base64 payloads never pollute FTS.
+    if disposition.starts_with("attachment")
+        || !(ct_low.starts_with("text/plain") || ct_low.starts_with("text/html"))
+    {
+        return;
+    }
+
+    let charset = extract_header_param(content_type, "charset").unwrap_or_default();
+    let decoded_bytes = match transfer_enc.as_str() {
+        "base64" => decode_base64_loose(body_str),
+        "quoted-printable" => decode_quoted_printable(body_str, false),
+        _ => body_str.as_bytes().to_vec(),
+    };
+    let mut text = decode_charset_bytes(&decoded_bytes, &charset);
+    if ct_low.starts_with("text/html") {
+        text = strip_html_tags(&text);
+    }
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+    }
+}
+
+fn extract_eml(path: &Path, max_bytes: usize) -> ExtractResponse {
+    let raw_bytes = match File::open(path) {
+        Ok(f) => {
+            let mut buf = Vec::new();
+            let cap = (max_bytes.saturating_mul(4)).min(8 * 1024 * 1024) as u64;
+            if f.take(cap).read_to_end(&mut buf).is_err() {
+                return err_response("io", "read eml file failed");
+            }
+            buf
+        }
+        Err(err) => return err_response("io", format!("open eml failed: {err}")),
+    };
+    let raw_latin = String::from_utf8_lossy(&raw_bytes);
+    let (hdr_str, _) = split_headers_and_body(&raw_latin);
+    let headers = parse_mime_headers(hdr_str);
+
+    let mut out = String::new();
+    for (key, label) in [
+        ("subject", "Subject"),
+        ("from", "From"),
+        ("to", "To"),
+        ("cc", "Cc"),
+        ("date", "Date"),
+    ] {
+        if let Some((_, val)) = headers.iter().find(|(k, _)| k == key) {
+            let decoded = decode_rfc2047_header(val);
+            if !decoded.trim().is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(label);
+                out.push_str(": ");
+                out.push_str(decoded.trim());
+            }
+        }
+    }
+
+    let mut saw_encrypted = false;
+    extract_mime_part_text(&raw_latin, &mut out, max_bytes, 0, &mut saw_encrypted);
+
     truncate_utf8(&mut out, max_bytes);
+    if out.trim().is_empty() {
+        if saw_encrypted {
+            return err_response("unsupported", "encrypted S/MIME email cannot be indexed");
+        }
+        return err_response("unsupported", "no readable text found in EML email");
+    }
     ok_response(out.trim().to_string(), "eml", Some(1))
 }
 
