@@ -10560,9 +10560,9 @@ mod win_gui {
             MF_STRING | if sem_on { MF_CHECKED_VAL } else { 0 },
             ID_CHK_SEMANTIC,
             to_wide(if en {
-                "Local semantic rerank"
+                "Concept semantic / local rerank"
             } else {
-                "本地语义重排"
+                "轻量概念语义 / 本地重排"
             })
             .as_ptr(),
         );
@@ -12186,9 +12186,9 @@ mod win_gui {
                 .unwrap_or((0, 0))
         });
         let s4_title = if en {
-            format!("Enable local semantic search (built-in Chinese model, zero setup · {vec_done}/{vec_total} embedded)")
+            format!("Enable lightweight concept semantics (30 built-in office clusters · {vec_done}/{vec_total})")
         } else {
-            format!("启用本地语义检索（内置轻量中文模型，开箱即用 · 已向量化 {vec_done}/{vec_total} 份）")
+            format!("启用轻量概念语义（内置 30 组办公概念簇，不含开放域同义 · 已建 {vec_done}/{vec_total} 份）")
         };
         let chk_semantic = mk_chk(&s4_title, ID_SET_CHK_SEMANTIC, 20, y_s4 - 2, 576);
         let rc_sem_ep = RECT {
@@ -12213,9 +12213,9 @@ mod win_gui {
         );
         SendMessageW(edit_sem_endpoint, WM_SETFONT, font_small as usize, 1);
         let ep_cue = to_wide(if en {
-            "builtin (or http://127.0.0.1:11434)"
+            "Blank=concept clusters; full vectors: http://127.0.0.1:11434"
         } else {
-            "留空=内置中文模型，或填 http://127.0.0.1:11434"
+            "留空=轻量概念语义；完整向量填 http://127.0.0.1:11434"
         });
         SendMessageW(
             edit_sem_endpoint,

@@ -105,7 +105,10 @@ wispseek bench --files 100000
 Reference run on Windows 11 x64 (NVMe SSD, Release build):
 - Synthetic text (`wispseek bench --files 50000`): initial index **5.55 s** (~9,009 files/s), 0-change rescan **2.33 s**, 1,000 queries **P50 3.69 ms / P95 10.20 ms**.
 - Real isolated DOCX batch (`v0.3.6` persistent worker pool, 100 `.docx` files): **0.07 s** (~1,042 docs/s).
-- Open-source multi-format golden benchmark ([`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1), 1,208 DOCX/WPS/XLSX/OFD/MD/Code files): cold index **0.24 s** (~4,998 docs/s), 0-change rescan **0.02 s**, DB **0.7 MB**, Golden queries **12/12 PASS**.
+- CI golden regression suite ([`tests/golden_baseline.rs`](tests/golden_baseline.rs), **7/7 integration test cases**): validates CJK phrase precision/recall, incremental update lifecycle, rename/move/delete convergence, GBK ZIP Chinese filenames & legacy auto-heal, time-aware multi-version ranking, legacy format/syntax parity, and multi-term `NEAR` proximity + backup demotion.
+- Open-source multi-format CLI golden benchmark ([`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1), **12/12 fixed golden queries** covering Chinese proper nouns, pinyin initials, Traditional↔Simplified, CJK cross-boundary anti-noise traps, and CamelCase/acronym identifiers):
+  - `Scale=200` (1,208 DOCX/WPS/XLSX/OFD/MD/Code files): cold index **0.24 s** (~4,998 docs/s), 0-change rescan **0.02 s**, DB **0.7 MB**, **12/12 PASS**;
+  - `Scale=100` (608 files): cold index **0.22 s** (~2,775 docs/s), 0-change rescan **0.04 s**, DB **0.43 MB**, **12/12 PASS**.
 
 *Note: Real-world mixed corpora containing heavy PDFs and OCR images will index slower than plain text; 4-lane scheduling ensures filenames and standard documents become searchable before slow OCR/large files finish.*
 
@@ -148,7 +151,10 @@ cargo build --release
 
 ## Experimental Features & Known Limitations
 
-- **Experimental — Local Loopback Vector Search (`wispseek embed`)**: Optional semantic reranking and persistent vector storage backed by a user-supplied local loopback embedding endpoint (`Ollama` / `llama.cpp` on `127.0.0.1` / `localhost` / `::1`). Disabled by default.
+- **Lightweight Concept Semantics (`builtin:zh-office-v1`) vs. Local Loopback Embeddings (`wispseek embed`)**:
+  - **Built-in mode (`builtin:zh-office-v1`) is lightweight concept-cluster semantics, NOT full open-domain neural vector search.** It maps 30 curated Chinese office/enterprise/finance/legal/IT concept clusters + character n-grams into 256-dim L2-normalized vectors with zero resident RAM and zero external services, fused with BM25 via RRF (`RRF_K = 60`).
+  - **Capability boundary**: Zero-overlap queries within the 30 built-in clusters (e.g. `员工工资` → `职工薪酬绩效待遇`, `反腐巡察` → `党风廉政执纪问责`, `泊位航线` → `码头集装箱吞吐量`) rank `#1`, whereas arbitrary open-domain synonyms outside those 30 clusters (e.g. `辞退` → `解除劳动合同`, `停电` → `电力中断`, `搬家` → `办公场所迁址`, `裁员` → `组织架构精简`, `涨薪` → `薪档晋升`) are **not** recalled by the built-in encoder.
+  - **Full open-domain vector search**: Point Settings or `wispseek embed` to a local loopback embedding server (`Ollama` / `llama.cpp` strictly on `127.0.0.1` / `localhost` / `::1`, e.g. `bge-m3` or `nomic-embed-text`). Disabled by default.
 - **Experimental — NTFS USN Volume Probe**: In elevated Windows sessions, WispSeek checks the NTFS USN Journal cursor to skip completely unmodified volumes; full USN record-level delta sync is not yet implemented, and non-admin sessions use standard parallel incremental scanning.
 - **Cross-Platform GUI**: The native desktop GUI (`wispseek-gui`) currently targets Windows (Win32). Linux and macOS are supported via CLI, HTTP API (`wispseek serve`), and MCP (`wispseek mcp`).
 

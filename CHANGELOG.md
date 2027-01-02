@@ -8,11 +8,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 ## [Unreleased]
 
 ### Added
-- **Offline Image & Scanned-PDF OCR Toggle with Incremental Backfill (`src/subproc.rs`, `src/index.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v170_offline_ocr_toggle.rs`)**:
+- **Offline Image & Scanned-PDF OCR Toggle with Incremental Backfill & WinRT Accuracy Fixes (`src/subproc.rs`, `src/index.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v170_offline_ocr_toggle.rs`)**:
   - Defaulted offline OCR (`enable_image_ocr`) to **OFF** on fresh installs to protect scan speed and battery life while still indexing filenames and EXIF dimensions.
   - Added explicit `ocr_enabled` propagation to the isolated persistent worker (`ExtractRequest`) so image-only PDFs record `error_kind = "ocr_disabled"` when OCR is off, and enabling OCR later incrementally backfills ONLY previously OCR-skipped images and scanned PDFs (bypassing NTFS USN all-quiet shortcut only when pending backfill rows exist).
-- **Out-of-the-Box Local Chinese Semantic Search & `<100 MB` Model Verifier (`src/rerank.rs`, `src/index.rs`, `src/cli.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v175_builtin_semantic_oob.rs`)**:
-  - Shipped a zero-dependency built-in offline Chinese office semantic encoder (`builtin:zh-office-v1`, 256-dim L2-normalized vectors covering 30 Chinese enterprise/finance/legal/IT concept clusters + signed CJK bigram projection, zero resident RAM), keeping the RRF fusion formula (`RRF_K = 60.0`) unchanged and preserving full backward compatibility with local Ollama loopback endpoints.
+  - Upgraded scanned-PDF WinRT rendering from blurry 96 DPI default to ~216 DPI (`PdfPageRenderOptions`, capped within `OcrEngine::MaxImageDimension`) and normalized WinRT Chinese OCR's `囗` (U+56D7) → `口` (U+53E3) lookalike confusion + extraneous CJK punctuation spacing, lifting end-to-end search recall on real Chinese screenshots & scanned PDFs from `4/6` to `6/6`.
+- **Out-of-the-Box Lightweight Concept Semantics (`builtin:zh-office-v1`) & `<100 MB` Model Verifier (`src/rerank.rs`, `src/index.rs`, `src/cli.rs`, `src/bin/wispseek-gui/main.rs`, `tests/v175_builtin_semantic_oob.rs`)**:
+  - Shipped a zero-dependency built-in **lightweight concept semantic** encoder (`builtin:zh-office-v1`, 256-dim L2-normalized vectors covering 30 curated Chinese enterprise/finance/legal/IT concept clusters + signed CJK bigram projection, zero resident RAM), keeping the RRF fusion formula (`RRF_K = 60.0`) unchanged. Explicitly documented its boundary (recalls in-cluster zero-overlap office terms, does not recall arbitrary out-of-cluster open-domain synonyms — connect local loopback Ollama/`bge-m3` for full dense vector semantics).
   - Added a single master semantic toggle in GUI Settings (`semantic.enabled`) and a compact `WSEM` v1 quantized model package verifier (`wispseek embed --verify-model <path> [--sha256 <hex>]`) enforcing `< 100 MB` package size and SHA-256 integrity.
 - **Storage Composition Analyzer & Incremental Self-Slimming (`src/index.rs`, `src/tokenizer.rs`, `src/cli.rs`, `tests/v190_index_slimming.rs`)**:
   - Added read-only `Store::storage_breakdown()` and `wispseek optimize --analyze --db <path>` reporting exact disk size, dead `freelist` pages, `auto_vacuum` mode, FTS5 `docs_data` rows/segments/bytes, metadata, vectors, and orphan rows.
@@ -201,11 +202,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 - **`camelCase` / `PascalCase` / `Acronym` / `snake_case` Identifier Recall (`src/tokenizer.rs`, `src/query.rs`)**:
   - Splits mixed-case code identifiers at case and acronym boundaries (`getUserProfile` → `get user profile`, `HTTPTimeoutMs` → `http timeout ms`, `OrderController` → `order controller`) while keeping the compound token intact and avoiding bloat on normal prose or `ISO27001`/`f001`.
   - Uses backward-compatible query expansion (`("userprofile" OR "user profile")`) so existing index databases never require a forced rebuild and cross-convention queries (`UserProfile` ↔ `user_profile`, `HTTPTimeout` ↔ `HTTP_TIMEOUT_MS`) work immediately.
-- **Deterministic Golden Baseline Regression Suite (`tests/golden_baseline.rs`) & 3-OS Green CI (`.github/workflows/ci.yml`, `release.yml`)**:
-  - Added programmatic synthetic DOCX/WPS/XLSX/OFD/PDF/MD/TXT/Code corpus testing 22 fixed queries (Chinese phrase recall, pinyin, Traditional→Simplified, 4 anti-noise traps, code identifiers), incremental update idempotency, and rename/move/delete convergence.
+- **Deterministic Golden Baseline CI Suite (`tests/golden_baseline.rs`, now 7/7 integration tests) & 3-OS Green CI (`.github/workflows/ci.yml`, `release.yml`)**:
+  - Added programmatic synthetic DOCX/WPS/XLSX/OFD/PDF/MD/TXT/Code CI regression suite (initially 3 integration test cases covering 22 fixed query assertions, later expanded to **7/7** integration test cases across v0.3.8–v0.3.13: CJK phrase recall/anti-noise, incremental lifecycle, rename/move/delete convergence, GBK ZIP auto-heal, multi-version recency, legacy format parity, and multi-term `NEAR` proximity).
   - Added blocking CI verification gate before release builds; verified all-green across `ubuntu-latest`, `macos-latest`, and `windows-latest`.
-- **Open-Source Reproducible Benchmark (`benchmarks/run_benchmark.ps1`) & Multi-File Winget Manifest**:
-  - Published zero-dependency PowerShell benchmark script generating real multi-format documents and reporting honest live host RAM alongside Windows Search / AnyTXT if present.
+- **Open-Source Reproducible CLI Benchmark (`benchmarks/run_benchmark.ps1`, 12/12 golden queries) & Multi-File Winget Manifest**:
+  - Published zero-dependency PowerShell CLI benchmark script generating real multi-format documents, running **12 fixed end-to-end golden queries (`12/12 PASS`)**, and reporting honest live host RAM alongside Windows Search / AnyTXT if present.
   - Added `winget validate`-verified multi-file Winget community manifests (`en-US` + `zh-CN`).
 
 ### Fixed

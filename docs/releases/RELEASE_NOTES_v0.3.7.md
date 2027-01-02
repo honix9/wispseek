@@ -11,8 +11,8 @@
 - 过滤只读 `Access` 事件与 Word/WPS 临时锁文件（`~$*`、`~WRL*.tmp`、`*.tmp`、`*.crdownload`）；新增 `max_coalesce` 防饿死上限；删除或移出目录时按前缀即时清理子文件幽灵条目。
 
 ### 3. 三端 CI 全绿、黄金回归基线与开源基准脚本
-- 新增程序化多格式黄金测试集 `tests/golden_baseline.rs`（DOCX/WPS/XLSX/OFD/PDF/MD/TXT/Code，22 条固定召回/去噪/增量/改名删档回归），并接入 `ubuntu-latest` / `macos-latest` / `windows-latest` 三端全绿 CI 与发布阻断门禁。
-- 开源可复现基准脚本 `benchmarks/run_benchmark.ps1`（1,208 份真实多格式文档实测冷建库 `0.24 s` / `4,998 份/秒`、零变更复扫 `0.02 s`、DB `0.7 MB`、黄金集 `12/12` 全过）。
+- 新增 CI 集成黄金回归套件 `tests/golden_baseline.rs`（DOCX/WPS/XLSX/OFD/PDF/MD/TXT/Code；初始含 3 组集成用例/22 条查询断言，后续迭代扩展至 `7/7` 组集成用例），并接入 `ubuntu-latest` / `macos-latest` / `windows-latest` 三端全绿 CI 与发布阻断门禁。
+- 开源可复现 CLI 基准脚本 `benchmarks/run_benchmark.ps1`（1,208 份真实多格式文档实测冷建库 `0.24 s` / `4,998 份/秒`、零变更复扫 `0.02 s`、DB `0.7 MB`、12 条端到端黄金查询 `12/12` 全过）。
 - 新增通过 `winget validate` 校验的多文件社区清单（`en-US` + `zh-CN`）。
 
 ---
