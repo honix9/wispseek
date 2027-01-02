@@ -1650,12 +1650,17 @@ fn run_optimize<S: AsRef<str>>(
     stderr: &mut impl Write,
 ) -> i32 {
     let mut db_path: Option<PathBuf> = None;
+    let mut analyze_only = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_ref() {
             "--db" if i + 1 < args.len() => {
                 db_path = Some(PathBuf::from(args[i + 1].as_ref()));
                 i += 2;
+            }
+            "--analyze" => {
+                analyze_only = true;
+                i += 1;
             }
             "--json" => i += 1,
             unknown => {
@@ -1665,7 +1670,7 @@ fn run_optimize<S: AsRef<str>>(
         }
     }
     let Some(db) = db_path else {
-        let _ = writeln!(stderr, "optimize requires --db <path>");
+        let _ = writeln!(stderr, "optimize requires --db <path> [--analyze]");
         return 2;
     };
     let mut store = match Store::open(&db) {
@@ -1675,6 +1680,20 @@ fn run_optimize<S: AsRef<str>>(
             return 2;
         }
     };
+    if analyze_only {
+        return match store.storage_breakdown() {
+            Ok(bd) => {
+                if let Ok(json) = serde_json::to_string_pretty(&bd) {
+                    let _ = writeln!(stdout, "{json}");
+                }
+                0
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "optimize --analyze failed: {err}");
+                2
+            }
+        };
+    }
     match store.optimize() {
         Ok(rep) => {
             if let Ok(json) = serde_json::to_string_pretty(&rep) {

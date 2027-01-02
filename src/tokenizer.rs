@@ -789,8 +789,16 @@ pub fn fts_tokens(text: &str) -> String {
             let raw_word: String = buf.iter().collect();
             let word: String = buf.iter().flat_map(|c| c.to_lowercase()).collect();
             if !word.is_empty() {
-                out.push(word);
-                if let Some(parts) = split_camel_identifier(&raw_word) {
+                let camel_parts = split_camel_identifier(&raw_word);
+                // Skip unsearchable ultra-long opaque blobs (e.g. >=96-char embedded base64/hex
+                // data URIs in HTML/JSON/JS) that bloat FTS5 dictionaries without helping search.
+                // Standard UUIDs (36), MD5 (32), SHA-1 (40), SHA-256 (64), and camelCase symbols
+                // are always preserved in full.
+                let is_opaque_blob = word.len() >= 96 && camel_parts.is_none();
+                if !is_opaque_blob {
+                    out.push(word);
+                }
+                if let Some(parts) = camel_parts {
                     out.extend(parts);
                 }
                 *prev_ended_cjk = false;

@@ -62,6 +62,7 @@ const SNIPPET_READ_LIMIT: usize = 256 * 1024;
 const DEFAULT_SNIPPET_WINDOW: usize = 80;
 
 const SCHEMA_SQL: &str = r#"
+PRAGMA auto_vacuum=INCREMENTAL;
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA temp_store=MEMORY;
@@ -258,6 +259,47 @@ pub struct ScanProgress {
     pub rate_fps: f64,
 }
 
+/// Read-only storage composition analysis returned by [`Store::storage_breakdown`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StorageBreakdown {
+    /// Main SQLite database file size on disk (bytes).
+    pub file_bytes: u64,
+    /// Companion `-wal` file size on disk (bytes).
+    pub wal_bytes: u64,
+    /// Combined `file_bytes + wal_bytes` (bytes).
+    pub total_bytes: u64,
+    /// SQLite page size (bytes, typically 4096).
+    pub page_size: u64,
+    /// Total allocated SQLite pages.
+    pub page_count: u64,
+    /// Free (dead) pages waiting to be reclaimed by VACUUM / incremental_vacuum.
+    pub freelist_pages: u64,
+    /// Bytes occupied by dead freelist pages (`freelist_pages * page_size`).
+    pub freelist_bytes: u64,
+    /// Percentage of allocated pages currently on the freelist (`0.0..=100.0`).
+    pub freelist_pct: f64,
+    /// Current SQLite `auto_vacuum` mode (`"none"`, `"full"`, `"incremental"`).
+    pub auto_vacuum_mode: String,
+    /// Effective FTS5 `pgsz` block target (bytes, SQLite FTS5 default 4050).
+    pub fts_pgsz: u64,
+    /// Sum of `LENGTH(block)` across FTS5 `docs_data` inverted index blocks (bytes).
+    pub fts_data_bytes: u64,
+    /// Number of rows in `docs_data` (lower after FTS5 merge + pgsz=3800 packing).
+    pub fts_data_rows: usize,
+    /// Approximate number of active FTS5 b-tree segments in `docs_data`.
+    pub fts_segments: usize,
+    /// Sum of raw bytes in FTS5 `docs_idx` b-tree index table.
+    pub fts_idx_bytes: u64,
+    /// Sum of raw bytes in FTS5 `docs_docsize` table.
+    pub fts_docsize_bytes: u64,
+    /// Sum of text metadata bytes stored in `files` (paths, hashes, error strings).
+    pub files_meta_bytes: u64,
+    /// Sum of raw vector blob bytes stored in `doc_vectors`.
+    pub vectors_bytes: u64,
+    /// Count of orphaned rows in `media_meta` / `doc_vectors` referencing deleted `files`.
+    pub orphan_rows: usize,
+}
+
 /// Space reclamation and FTS5 compaction report returned by [`Store::optimize`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OptimizeReport {
@@ -267,6 +309,20 @@ pub struct OptimizeReport {
     pub after_bytes: u64,
     /// Net bytes reclaimed (`before_bytes.saturating_sub(after_bytes)`).
     pub saved_bytes: u64,
+    /// Percentage of disk footprint reclaimed (`0.0..=100.0`).
+    pub saved_pct: f64,
+    /// Number of FTS5 `docs_data` rows before compaction.
+    pub fts_rows_before: usize,
+    /// Number of FTS5 `docs_data` rows after full segment merge.
+    pub fts_rows_after: usize,
+    /// Number of active FTS5 segments before compaction.
+    pub fts_segments_before: usize,
+    /// Number of active FTS5 segments after compaction (1 or 0 when empty).
+    pub fts_segments_after: usize,
+    /// Dead freelist bytes present before compaction.
+    pub freelist_bytes_before: u64,
+    /// Orphaned metadata/vector rows pruned during compaction.
+    pub orphans_pruned: usize,
     /// Total optimization duration in milliseconds.
     pub elapsed_ms: f64,
 }
@@ -1856,7 +1912,11 @@ impl Store {
             done_work += chunk.len();
             since_checkpoint += chunk.len();
             if since_checkpoint >= WAL_CHECKPOINT_INTERVAL {
-                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                let _ = self.conn.execute_batch(
+                    "INSERT INTO docs(docs, rank) VALUES('merge', 200);
+                     PRAGMA incremental_vacuum(2048);
+                     PRAGMA wal_checkpoint(PASSIVE);",
+                );
                 since_checkpoint = 0;
             }
             if let Some(cb) = on_progress {
@@ -2009,6 +2069,16 @@ impl Store {
             // Synchronize filename-only fallback rows in FTS5 when toggling `index_all_filenames`.
             self.sync_filename_fallback_rows()?;
 
+            // Keep FTS5 segments merged and reclaim freed pages incrementally after high-churn scans
+            // so the database never accumulates gigabytes of dead freelist pages between manual optimizes.
+            if stats.removed.saturating_add(stats.updated) >= 500 {
+                let _ = self.conn.execute_batch(
+                    "INSERT INTO docs(docs, rank) VALUES('merge', 500);
+                     PRAGMA incremental_vacuum(8192);
+                     PRAGMA wal_checkpoint(PASSIVE);",
+                );
+            }
+
             // Persist updated NTFS USN checkpoints if clean & complete (no deferred heavy files).
             if stats.deferred_heavy == 0 {
                 for info in &live_usns {
@@ -2034,7 +2104,160 @@ impl Store {
         Ok(stats)
     }
 
-    /// Compacts FTS5 inverted segments, truncates WAL, and runs SQLite `VACUUM` to reclaim space.
+    /// Returns a read-only storage composition breakdown of the SQLite index database
+    /// (dead freelist pages, FTS5 `docs_data` segments/bytes, metadata, vectors, and orphans).
+    pub fn storage_breakdown(&self) -> Result<StorageBreakdown, AppError> {
+        let db_file = Path::new(&self.db_label);
+        let file_bytes = fs::metadata(db_file).map(|m| m.len()).unwrap_or(0);
+        let wal_bytes = fs::metadata(format!("{}-wal", db_file.display()))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let total_bytes = file_bytes.saturating_add(wal_bytes);
+
+        let page_size: u64 = self
+            .conn
+            .query_row("PRAGMA page_size;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(4096)
+            .max(512) as u64;
+        let page_count: u64 = self
+            .conn
+            .query_row("PRAGMA page_count;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        let freelist_pages: u64 = self
+            .conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        let freelist_bytes = freelist_pages.saturating_mul(page_size);
+        let freelist_pct = if page_count > 0 {
+            ((freelist_pages as f64 / page_count as f64) * 10_000.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let auto_vacuum_code: i64 = self
+            .conn
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .unwrap_or(0);
+        let auto_vacuum_mode = match auto_vacuum_code {
+            1 => "full",
+            2 => "incremental",
+            _ => "none",
+        }
+        .to_string();
+
+        let fts_pgsz: u64 = self
+            .conn
+            .query_row(
+                "SELECT CAST(v AS INTEGER) FROM docs_config WHERE k = 'pgsz'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(4050)
+            .max(64) as u64;
+
+        let (fts_data_rows, fts_data_bytes): (usize, u64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(block)), 0) FROM docs_data",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as usize,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .unwrap_or((0, 0));
+
+        let fts_segments: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM docs_data WHERE id >= 10 AND (id & 4294967295) = 1",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+            )
+            .unwrap_or(0);
+
+        let fts_idx_bytes: u64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(segid) + LENGTH(term) + LENGTH(pgno)), 0) FROM docs_idx",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .unwrap_or(0);
+
+        let fts_docsize_bytes: u64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(sz)), 0) FROM docs_docsize",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .unwrap_or(0);
+
+        let files_meta_bytes: u64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(path) + LENGTH(COALESCE(fast_hash, '')) + LENGTH(COALESCE(error_kind, '')) + LENGTH(COALESCE(error_msg, ''))), 0) FROM files",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .unwrap_or(0);
+
+        let vectors_bytes: u64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(vec)), 0) FROM doc_vectors",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .unwrap_or(0);
+
+        let orphan_media: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM media_meta WHERE file_id NOT IN (SELECT id FROM files)",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+            )
+            .unwrap_or(0);
+        let orphan_vecs: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM doc_vectors WHERE file_id NOT IN (SELECT id FROM files)",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+            )
+            .unwrap_or(0);
+
+        Ok(StorageBreakdown {
+            file_bytes,
+            wal_bytes,
+            total_bytes,
+            page_size,
+            page_count,
+            freelist_pages,
+            freelist_bytes,
+            freelist_pct,
+            auto_vacuum_mode,
+            fts_pgsz,
+            fts_data_bytes,
+            fts_data_rows,
+            fts_segments,
+            fts_idx_bytes,
+            fts_docsize_bytes,
+            files_meta_bytes,
+            vectors_bytes,
+            orphan_rows: orphan_media.saturating_add(orphan_vecs),
+        })
+    }
+
+    /// Compacts FTS5 inverted segments, prunes orphan rows, enables `auto_vacuum=INCREMENTAL`,
+    /// truncates WAL, and runs `VACUUM` without altering the database schema or tokenizer version.
     pub fn optimize(&mut self) -> Result<OptimizeReport, AppError> {
         let t0 = Instant::now();
         let db_file = Path::new(&self.db_label);
@@ -2046,12 +2269,57 @@ impl Store {
             main_sz.saturating_add(wal_sz)
         };
         let before_bytes = measure_size(db_file);
+        let page_size: u64 = self
+            .conn
+            .query_row("PRAGMA page_size;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(4096)
+            .max(512) as u64;
+        let freelist_pages_before: u64 = self
+            .conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        let freelist_bytes_before = freelist_pages_before.saturating_mul(page_size);
+        let fts_rows_before: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM docs_data", [], |r| {
+                Ok(r.get::<_, i64>(0)?.max(0) as usize)
+            })
+            .unwrap_or(0);
+        let fts_segments_before: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM docs_data WHERE id >= 10 AND (id & 4294967295) = 1",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+            )
+            .unwrap_or(0);
 
         let _ = self.conn.busy_timeout(std::time::Duration::from_secs(15));
+        let pruned_media = self
+            .conn
+            .execute(
+                "DELETE FROM media_meta WHERE file_id NOT IN (SELECT id FROM files)",
+                [],
+            )
+            .unwrap_or(0);
+        let pruned_vecs = self
+            .conn
+            .execute(
+                "DELETE FROM doc_vectors WHERE file_id NOT IN (SELECT id FROM files)",
+                [],
+            )
+            .unwrap_or(0);
+        let _ = self.conn.execute(
+            "DELETE FROM query_history WHERE id NOT IN (SELECT id FROM query_history ORDER BY used_at DESC LIMIT 500)",
+            [],
+        );
+
         let batch_res = self.conn.execute_batch(
             "INSERT INTO docs(docs) VALUES('optimize');
              PRAGMA optimize;
              PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA auto_vacuum=INCREMENTAL;
              VACUUM;
              PRAGMA wal_checkpoint(TRUNCATE);",
         );
@@ -2059,11 +2327,38 @@ impl Store {
         batch_res
             .map_err(|err| AppError::with_source(ErrorKind::Internal, "optimize database", err))?;
 
+        let fts_rows_after: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM docs_data", [], |r| {
+                Ok(r.get::<_, i64>(0)?.max(0) as usize)
+            })
+            .unwrap_or(0);
+        let fts_segments_after: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM docs_data WHERE id >= 10 AND (id & 4294967295) = 1",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+            )
+            .unwrap_or(0);
         let after_bytes = measure_size(db_file);
+        let saved_bytes = before_bytes.saturating_sub(after_bytes);
+        let saved_pct = if before_bytes > 0 {
+            ((saved_bytes as f64 / before_bytes as f64) * 10_000.0).round() / 100.0
+        } else {
+            0.0
+        };
         Ok(OptimizeReport {
             before_bytes,
             after_bytes,
-            saved_bytes: before_bytes.saturating_sub(after_bytes),
+            saved_bytes,
+            saved_pct,
+            fts_rows_before,
+            fts_rows_after,
+            fts_segments_before,
+            fts_segments_after,
+            freelist_bytes_before,
+            orphans_pruned: pruned_media.saturating_add(pruned_vecs),
             elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
         })
     }
