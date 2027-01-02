@@ -952,41 +952,39 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
         let pal: &Palette = palette(st.dark_mode);
         let d = st.dpi;
 
-        // Window background + crisp 1px outer frame
-        let br_bg = CreateSolidBrush(pal.surface_elevated);
-        FillRect(mem_dc, &cr, br_bg);
-        DeleteObject(br_bg as HGDIOBJ);
+        // Window background + crisp 1px outer frame (RAII GDI brushes)
+        crate::gfx::fill_solid(mem_dc, &cr, pal.surface_elevated);
 
-        let br_border = CreateSolidBrush(pal.border);
-        let top_line = RECT {
-            left: 0,
-            top: 0,
-            right: cw,
-            bottom: 1,
-        };
-        let bot_line = RECT {
-            left: 0,
-            top: ch - 1,
-            right: cw,
-            bottom: ch,
-        };
-        let l_line = RECT {
-            left: 0,
-            top: 0,
-            right: 1,
-            bottom: ch,
-        };
-        let r_line = RECT {
-            left: cw - 1,
-            top: 0,
-            right: cw,
-            bottom: ch,
-        };
-        FillRect(mem_dc, &top_line, br_border);
-        FillRect(mem_dc, &bot_line, br_border);
-        FillRect(mem_dc, &l_line, br_border);
-        FillRect(mem_dc, &r_line, br_border);
-        DeleteObject(br_border as HGDIOBJ);
+        if let Some(br_border) = crate::gdi_raii::OwnedGdiObj::solid_brush(pal.border) {
+            let top_line = RECT {
+                left: 0,
+                top: 0,
+                right: cw,
+                bottom: 1,
+            };
+            let bot_line = RECT {
+                left: 0,
+                top: ch - 1,
+                right: cw,
+                bottom: ch,
+            };
+            let l_line = RECT {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: ch,
+            };
+            let r_line = RECT {
+                left: cw - 1,
+                top: 0,
+                right: cw,
+                bottom: ch,
+            };
+            FillRect(mem_dc, &top_line, br_border.as_brush());
+            FillRect(mem_dc, &bot_line, br_border.as_brush());
+            FillRect(mem_dc, &l_line, br_border.as_brush());
+            FillRect(mem_dc, &r_line, br_border.as_brush());
+        }
 
         SetBkMode(mem_dc, TRANSPARENT as i32);
 
@@ -1037,9 +1035,7 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
                 right: cw - dip(1, d),
                 bottom: y_cur + dip(30, d),
             };
-            let br_soft = CreateSolidBrush(pal.accent_soft);
-            FillRect(mem_dc, &banner_rc, br_soft);
-            DeleteObject(br_soft as HGDIOBJ);
+            crate::gfx::fill_solid(mem_dc, &banner_rc, pal.accent_soft);
 
             SelectObject(mem_dc, st.font_small as HGDIOBJ);
             SetTextColor(mem_dc, pal.accent);
@@ -1092,9 +1088,7 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
                 right: cw - dip(12, d),
                 bottom: y_cur + 1,
             };
-            let br_div = CreateSolidBrush(pal.hairline);
-            FillRect(mem_dc, &div_rc, br_div);
-            DeleteObject(br_div as HGDIOBJ);
+            crate::gfx::fill_solid(mem_dc, &div_rc, pal.hairline);
             y_cur += dip(4, d);
         }
 
@@ -1157,9 +1151,7 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
                 if let Some(ref gp) = st.gdip {
                     gp.round_rect(mem_dc, &row_rc, dip(6, d) as f32, Some(fill), None);
                 } else {
-                    let br = CreateSolidBrush(fill);
-                    FillRect(mem_dc, &row_rc, br);
-                    DeleteObject(br as HGDIOBJ);
+                    crate::gfx::fill_solid(mem_dc, &row_rc, fill);
                 }
             }
             if is_sel {
@@ -1169,9 +1161,7 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
                     right: row_rc.left + dip(5, d),
                     bottom: row_rc.bottom - dip(8, d),
                 };
-                let br = CreateSolidBrush(pal.accent);
-                FillRect(mem_dc, &bar, br);
-                DeleteObject(br as HGDIOBJ);
+                crate::gfx::fill_solid(mem_dc, &bar, pal.accent);
             }
 
             // Badge
@@ -1185,9 +1175,7 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
             if let Some(ref gp) = st.gdip {
                 gp.round_rect(mem_dc, &badge_rc, dip(4, d) as f32, Some(badge.bg), None);
             } else {
-                let br = CreateSolidBrush(badge.bg);
-                FillRect(mem_dc, &badge_rc, br);
-                DeleteObject(br as HGDIOBJ);
+                crate::gfx::fill_solid(mem_dc, &badge_rc, badge.bg);
             }
             SelectObject(mem_dc, st.font_badge as HGDIOBJ);
             SetTextColor(mem_dc, badge.fg);
@@ -1284,9 +1272,7 @@ unsafe fn paint_quick_launcher(hwnd: HWND) {
                 right: cw - 1,
                 bottom: ch - 1,
             };
-            let br_f = CreateSolidBrush(pal.footer_bg);
-            FillRect(mem_dc, &foot_rc, br_f);
-            DeleteObject(br_f as HGDIOBJ);
+            crate::gfx::fill_solid(mem_dc, &foot_rc, pal.footer_bg);
 
             SelectObject(mem_dc, st.font_small as HGDIOBJ);
             SetTextColor(

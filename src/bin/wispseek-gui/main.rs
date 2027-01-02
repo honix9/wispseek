@@ -16,6 +16,8 @@ mod drag;
 #[cfg(windows)]
 mod facets;
 #[cfg(windows)]
+mod format_helpers;
+#[cfg(windows)]
 mod gdi_raii;
 #[cfg(windows)]
 mod gfx;
@@ -952,37 +954,11 @@ mod win_gui {
         );
     }
 
-    fn format_hit_tooltip(hit: &SearchHit, en: bool) -> String {
-        let (fname, location_line) = if let Some((arc, inner)) = hit.path.split_once("!/") {
-            let inner_name = Path::new(inner)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(inner);
-            let loc = if en {
-                format!("Archive: {arc} !/ {inner}")
-            } else {
-                format!("压缩包：{arc} !/ {inner}")
-            };
-            (inner_name.to_string(), loc)
-        } else {
-            let name = Path::new(&hit.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&hit.path);
-            let loc = if en {
-                format!("Path: {}", hit.path)
-            } else {
-                format!("路径：{}", hit.path)
-            };
-            (name.to_string(), loc)
-        };
-        let meta = format!(
-            "{}  ·  {}",
-            format_size(hit.size),
-            format_unix_mtime(hit.mtime)
-        );
-        format!("{fname}\r\n{location_line}\r\n{meta}")
-    }
+    use crate::format_helpers::{
+        analyze_version_families, clean_card_snippet, date_labels, format_count,
+        format_friendly_mtime, format_hit_tooltip, format_size, format_unix_mtime, is_tabular_path,
+        parse_sort_setting, sort_idx_to_setting, sort_labels, sort_menu_labels, tab_labels,
+    };
 
     /// Fits a long filename into `max_width` pixels using Finder-style middle ellipsis
     /// (`丹东港口集团…（纪委书记-钟声）.xlsx`) so shared prefixes stay distinguishable at a glance.
@@ -1055,39 +1031,6 @@ mod win_gui {
         out
     }
 
-    /// Strips ASCII spreadsheet separator noise (`------+------`) from compact 2-line card snippets
-    /// so Excel hits show actual matched cells instead of dashed horizontal rules.
-    fn clean_card_snippet(raw: &str) -> String {
-        let normalized = raw.replace(['\r', '\n', '\t'], " ");
-        normalized
-            .split_whitespace()
-            .filter(|tok| {
-                let is_border = tok.len() >= 3
-                    && tok
-                        .chars()
-                        .all(|c| matches!(c, '-' | '+' | '=' | '_' | '|' | '.' | '…'));
-                !is_border && *tok != "|"
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
-    fn is_tabular_path(raw_path: &str) -> bool {
-        let real = raw_path
-            .split_once("!/")
-            .map(|(_, inner)| inner)
-            .unwrap_or(raw_path);
-        let ext = Path::new(real)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        matches!(
-            ext.as_str(),
-            "xlsx" | "xls" | "xlsb" | "xlsm" | "ods" | "et" | "csv" | "tsv"
-        )
-    }
-
     thread_local! {
         static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
     }
@@ -1132,150 +1075,6 @@ mod win_gui {
         }
     }
 
-    fn format_size(bytes: u64) -> String {
-        const KB: f64 = 1024.0;
-        const MB: f64 = 1024.0 * 1024.0;
-        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-        let b = bytes as f64;
-        if b >= GB {
-            format!("{:.2} GB", b / GB)
-        } else if b >= MB {
-            format!("{:.1} MB", b / MB)
-        } else if b >= KB {
-            format!("{:.1} KB", b / KB)
-        } else {
-            format!("{bytes} B")
-        }
-    }
-
-    fn format_count(n: usize) -> String {
-        let s = n.to_string();
-        let bytes = s.as_bytes();
-        let mut out = String::with_capacity(s.len() + s.len() / 3);
-        for (i, &b) in bytes.iter().enumerate() {
-            if i > 0 && (bytes.len() - i).is_multiple_of(3) {
-                out.push(',');
-            }
-            out.push(b as char);
-        }
-        out
-    }
-
-    fn format_unix_mtime(mtime: f64) -> String {
-        if mtime <= 0.0 {
-            return String::new();
-        }
-        let secs = mtime as i64;
-        let local_secs = secs + 8 * 3600;
-        let days = local_secs.div_euclid(86_400);
-        let tod = local_secs.rem_euclid(86_400);
-        let hh = tod / 3600;
-        let mm = (tod % 3600) / 60;
-        let (y, m, d) = civil_from_days(days);
-        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
-    }
-
-    /// Formats modified time for result cards, highlighting today/yesterday/recent edits
-    /// so users can instantly distinguish the latest revision from historical drafts.
-    fn format_friendly_mtime(mtime: f64, en: bool) -> (String, bool) {
-        if mtime <= 0.0 {
-            return (String::new(), false);
-        }
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let local_now_days = (now_secs + 8 * 3600).div_euclid(86_400);
-        let local_secs = (mtime as i64) + 8 * 3600;
-        let file_days = local_secs.div_euclid(86_400);
-        let tod = local_secs.rem_euclid(86_400);
-        let hh = tod / 3600;
-        let mm = (tod % 3600) / 60;
-        let diff_days = local_now_days - file_days;
-        if diff_days == 0 {
-            let s = if en {
-                format!("Today {hh:02}:{mm:02}")
-            } else {
-                format!("今天 {hh:02}:{mm:02}")
-            };
-            (s, true)
-        } else if diff_days == 1 {
-            let s = if en {
-                format!("Yesterday {hh:02}:{mm:02}")
-            } else {
-                format!("昨天 {hh:02}:{mm:02}")
-            };
-            (s, true)
-        } else if (2..=6).contains(&diff_days) {
-            let s = if en {
-                format!("{diff_days}d ago {hh:02}:{mm:02}")
-            } else {
-                format!("{diff_days} 天前 {hh:02}:{mm:02}")
-            };
-            (s, true)
-        } else {
-            (format_unix_mtime(mtime), false)
-        }
-    }
-
-    #[derive(Default)]
-    struct VersionFamilySummary {
-        latest_ids: std::collections::HashSet<i64>,
-        older_counts: std::collections::HashMap<i64, usize>,
-        prev_version_paths: std::collections::HashMap<i64, PathBuf>,
-        hidden_older_ids: std::collections::HashSet<i64>,
-        total_older_versions: usize,
-    }
-
-    /// Analyzes multi-version document families across `hits` (reusing `diff::normalize_version_stem`),
-    /// identifying each family's newest revision, older revision count, hidden IDs for version
-    /// folding, and the closest previous disk revision for one-click "Diff vs Previous".
-    fn analyze_version_families(hits: &[SearchHit]) -> VersionFamilySummary {
-        let mut groups: std::collections::HashMap<String, Vec<(i64, f64, &str)>> =
-            std::collections::HashMap::new();
-        for h in hits {
-            let effective = h.path.split_once("!/").map(|(_, i)| i).unwrap_or(&h.path);
-            let fname = Path::new(effective)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(effective);
-            let stem = wispseek::diff::normalize_version_stem(fname);
-            if stem.chars().count() < 3 {
-                continue;
-            }
-            groups
-                .entry(stem)
-                .or_default()
-                .push((h.id, h.mtime, &h.path));
-        }
-
-        let mut out = VersionFamilySummary::default();
-        for mut members in groups.into_values() {
-            if members.len() < 2 {
-                continue;
-            }
-            // Sort newest mtime first (stable order preserves relevance rank on equal mtime)
-            members.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let (latest_id, _, latest_path) = members[0];
-            let older_cnt = members.len() - 1;
-            out.latest_ids.insert(latest_id);
-            out.older_counts.insert(latest_id, older_cnt);
-            out.total_older_versions += older_cnt;
-            for &(old_id, _, old_path) in &members[1..] {
-                out.hidden_older_ids.insert(old_id);
-                if !out.prev_version_paths.contains_key(&latest_id)
-                    && !latest_path.contains("!/")
-                    && !old_path.contains("!/")
-                    && !old_path.eq_ignore_ascii_case(latest_path)
-                {
-                    out.prev_version_paths
-                        .insert(latest_id, PathBuf::from(old_path));
-                }
-            }
-        }
-        out
-    }
-
     fn apply_version_families_to_state(st: &mut AppState) {
         let vf = analyze_version_families(&st.raw_hits);
         st.latest_version_ids = vf.latest_ids;
@@ -1313,37 +1112,6 @@ mod win_gui {
         );
         *st.facet_chips.borrow_mut() = chips;
         st.hovered_facet_idx = None;
-    }
-
-    fn sort_idx_to_setting(idx: usize) -> &'static str {
-        match idx {
-            1 => "mtime",
-            2 => "size",
-            3 => "name",
-            _ => "relevance",
-        }
-    }
-
-    fn parse_sort_setting(raw: Option<&str>) -> usize {
-        match raw.unwrap_or("relevance") {
-            "mtime" => 1,
-            "size" => 2,
-            "name" => 3,
-            _ => 0,
-        }
-    }
-
-    fn civil_from_days(z: i64) -> (i64, u32, u32) {
-        let z = z + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-        let y = yoe as i64 + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        (y + i64::from(m <= 2), m as u32, d as u32)
     }
 
     unsafe fn enable_per_monitor_dpi_v2() {
@@ -1493,54 +1261,6 @@ mod win_gui {
             0,
             wface.as_ptr(),
         )
-    }
-
-    fn date_labels(en: bool) -> [&'static str; 5] {
-        if en {
-            [
-                "Any time",
-                "Today",
-                "Past 7 days",
-                "Past 30 days",
-                "Past year",
-            ]
-        } else {
-            ["全部时间", "今天", "近 7 天", "近 30 天", "近 1 年"]
-        }
-    }
-
-    fn sort_labels(en: bool) -> [&'static str; 4] {
-        if en {
-            ["Best Match", "Newest", "Largest", "Filename"]
-        } else {
-            ["综合排序", "最新修改", "文件大小", "按文件名"]
-        }
-    }
-
-    fn sort_menu_labels(en: bool) -> [&'static str; 4] {
-        if en {
-            [
-                "Best Match (Relevance + Time)",
-                "Newest Modified First",
-                "Largest File Size",
-                "Filename A-Z",
-            ]
-        } else {
-            [
-                "综合排序（相关度 + 时间加权）",
-                "最新修改优先",
-                "文件大小降序",
-                "按文件名排序",
-            ]
-        }
-    }
-
-    fn tab_labels(en: bool) -> [&'static str; 5] {
-        if en {
-            ["All", "Documents", "Text & Code", "Images", "Archives"]
-        } else {
-            ["全部", "办公文档", "纯文本", "图片", "压缩包"]
-        }
     }
 
     pub fn run_app() -> Result<(), String> {

@@ -16,12 +16,11 @@ use std::thread;
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentExPointW, GetTextExtentPoint32W,
-    InvalidateRect, LineTo, MoveToEx, RedrawWindow, SelectObject, SetBkMode, SetTextColor,
-    UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_NORMAL,
-    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN, RDW_ERASE,
+    BeginPaint, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    GetTextExtentExPointW, GetTextExtentPoint32W, InvalidateRect, RedrawWindow, SelectObject,
+    SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE,
     RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
@@ -2939,17 +2938,10 @@ unsafe fn paint_centered_state(
 }
 
 unsafe fn fill_solid(hdc: HDC, rc: &RECT, clr: COLORREF) {
-    let br: HBRUSH = CreateSolidBrush(clr);
-    FillRect(hdc, rc, br);
-    DeleteObject(br as HGDIOBJ);
+    crate::gfx::fill_solid(hdc, rc, clr);
 }
 
 #[allow(dead_code)]
 unsafe fn draw_hairline(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, clr: u32) {
-    let pen = CreatePen(PS_SOLID, 1, clr);
-    let old = SelectObject(hdc, pen as HGDIOBJ);
-    MoveToEx(hdc, x1, y1, null_mut());
-    LineTo(hdc, x2, y2);
-    SelectObject(hdc, old);
-    DeleteObject(pen as HGDIOBJ);
+    crate::gfx::draw_hairline(hdc, x1, y1, x2, y2, clr);
 }
