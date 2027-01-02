@@ -1042,12 +1042,21 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
                     || (name.starts_with("word/header") && name.ends_with(".xml"))
                     || (name.starts_with("word/footer") && name.ends_with(".xml"))
                     || name == "word/footnotes.xml"
+                    || name == "word/endnotes.xml"
+                    || name == "word/comments.xml"
+                    || (name.starts_with("word/diagrams/data") && name.ends_with(".xml"))
             }
             "xlsx" | "xlsm" => {
                 name == "xl/sharedStrings.xml"
                     || (name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml"))
+                    || (name.starts_with("xl/comments") && name.ends_with(".xml"))
             }
-            "pptx" | "pptm" => name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
+            "pptx" | "pptm" => {
+                (name.starts_with("ppt/slides/slide") && name.ends_with(".xml"))
+                    || (name.starts_with("ppt/notesSlides/notesSlide") && name.ends_with(".xml"))
+                    || (name.starts_with("ppt/comments/comment") && name.ends_with(".xml"))
+                    || (name.starts_with("ppt/diagrams/data") && name.ends_with(".xml"))
+            }
             "odt" | "ods" | "odp" => name == "content.xml",
             "ofd" => {
                 (name_low.ends_with("/content.xml") || name_low == "content.xml")
@@ -1064,7 +1073,25 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
             target_parts.push(name);
         }
     }
-    // Natural sort so slide2.xml precedes slide10.xml and Page_2 precedes Page_10
+    // Order primary body/slides first, then headers/footers/notes/comments/SmartArt, with natural
+    // numeric sorting so slide2.xml precedes slide10.xml and Page_2 precedes Page_10.
+    let part_priority = |s: &str| -> u8 {
+        if s == "word/document.xml" || s.starts_with("ppt/slides/slide") {
+            0
+        } else if s.starts_with("word/header") || s.starts_with("ppt/notesSlides/") {
+            1
+        } else if s.starts_with("word/footer") {
+            2
+        } else if s == "word/footnotes.xml" || s == "word/endnotes.xml" {
+            3
+        } else if s.contains("comment") {
+            4
+        } else if s.contains("/diagrams/") {
+            5
+        } else {
+            1
+        }
+    };
     target_parts.sort_by(|a, b| {
         let num = |s: &str| -> u64 {
             s.rsplit(|c: char| !c.is_ascii_digit())
@@ -1072,7 +1099,10 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
                 .and_then(|d| d.parse::<u64>().ok())
                 .unwrap_or(0)
         };
-        num(a).cmp(&num(b)).then_with(|| a.cmp(b))
+        part_priority(a)
+            .cmp(&part_priority(b))
+            .then_with(|| num(a).cmp(&num(b)))
+            .then_with(|| a.cmp(b))
     });
 
     if target_parts.is_empty() {
@@ -1114,7 +1144,21 @@ fn extract_zip_xml_document<R: Read + io::Seek>(
                         out.push('\n');
                     }
                     if multi_part && matches!(ext, "pptx" | "pptm") {
-                        out.push_str(&format!("--- [幻灯片 {}] ---\n", idx + 1));
+                        if part_name.starts_with("ppt/notesSlides/") {
+                            out.push_str("--- [演讲者备注] ---\n");
+                        } else if part_name.starts_with("ppt/comments/") {
+                            out.push_str("--- [批注] ---\n");
+                        } else if part_name.starts_with("ppt/diagrams/") {
+                            out.push_str("--- [SmartArt] ---\n");
+                        } else {
+                            out.push_str(&format!("--- [幻灯片 {}] ---\n", idx + 1));
+                        }
+                    } else if multi_part && matches!(ext, "docx" | "docm") {
+                        if part_name == "word/comments.xml" {
+                            out.push_str("--- [批注] ---\n");
+                        } else if part_name.starts_with("word/diagrams/") {
+                            out.push_str("--- [SmartArt] ---\n");
+                        }
                     } else if multi_part && ext == "ofd" {
                         out.push_str(&format!("--- [第 {} 页] ---\n", idx + 1));
                     }
@@ -1386,6 +1430,56 @@ fn extract_spreadsheet_calamine(path: &Path, max_bytes: usize) -> ExtractRespons
                     out.push_str(&format!("--- [工作表: {}] ---\n", sheet.trim()));
                 }
                 out.push_str(&format_aligned_table(&rows, 28));
+            }
+        }
+    }
+    // Append OOXML cell comments (`xl/comments*.xml`) when present so reviewer annotations in
+    // `.xlsx`/`.xlsm` workbooks are searchable alongside worksheet cell values.
+    if out.len() < max_bytes {
+        let ext_low = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext_low.as_str(), "xlsx" | "xlsm") {
+            if let Ok(file) = File::open(path) {
+                if let Ok(mut archive) = ZipArchive::new(file) {
+                    let mut comment_parts: Vec<String> = (0..archive.len())
+                        .filter_map(|i| {
+                            let e = archive.by_index(i).ok()?;
+                            let n = e.name().ok()?.into_owned();
+                            if n.starts_with("xl/comments") && n.ends_with(".xml") {
+                                Some(n)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    comment_parts.sort();
+                    for part in comment_parts {
+                        if out.len() >= max_bytes {
+                            break;
+                        }
+                        if let Ok(entry) = archive.by_name(&part) {
+                            if is_zip_bomb(entry.size(), entry.compressed_size(), max_bytes) {
+                                continue;
+                            }
+                            let mut bytes = Vec::new();
+                            let cap = max_bytes.saturating_sub(out.len()).saturating_add(4096);
+                            if entry.take(cap as u64).read_to_end(&mut bytes).is_ok() {
+                                if let Ok(txt) = extract_xml_text(&bytes, "xlsx") {
+                                    if !txt.is_empty() {
+                                        if !out.is_empty() {
+                                            out.push('\n');
+                                        }
+                                        out.push_str("--- [单元格批注] ---\n");
+                                        out.push_str(&txt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3024,6 +3118,15 @@ fn extract_xml_text(xml_bytes: &[u8], ext: &str) -> Result<String, String> {
                     capture = true;
                 }
             }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let name = e.name();
+                let local = local_xml_name(name.as_ref().as_bytes());
+                if matches!(local, b"br" | b"cr") && !out.ends_with('\n') {
+                    out.push('\n');
+                } else if local == b"tab" && !out.ends_with(' ') && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+            }
             Ok(XmlEvent::End(ref e)) => {
                 let name = e.name();
                 let local = local_xml_name(name.as_ref().as_bytes());
@@ -3090,7 +3193,8 @@ fn local_xml_name(full: &[u8]) -> &[u8] {
 
 fn is_text_element(local: &[u8], ext: &str) -> bool {
     match ext {
-        "docx" | "docm" | "pptx" | "pptm" => local == b"t",
+        "docx" | "docm" => local == b"t",
+        "pptx" | "pptm" => local == b"t" || local == b"text",
         "xlsx" | "xlsm" => local == b"t" || local == b"v",
         "odt" | "ods" | "odp" => matches!(local, b"p" | b"h" | b"span" | b"a"),
         "ofd" => local == b"TextCode",
