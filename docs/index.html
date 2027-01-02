@@ -185,7 +185,7 @@
           <div class="lbl"><span data-lang="zh">16 万×512维向量检索 P95</span><span data-lang="en">160k × 512d Vector Search P95</span></div>
         </div>
         <div class="metric">
-          <div class="num">45 / 45</div>
+          <div class="num">55 / 55</div>
           <div class="lbl"><span data-lang="zh">中文办公排序红蓝对抗全通</span><span data-lang="en">Ranking Red-Team Suite Pass</span></div>
         </div>
       </div>
@@ -252,38 +252,38 @@
             </tr>
             <tr>
               <td><strong><span data-lang="zh">托盘常驻内存</span><span data-lang="en">Tray Idle RAM</span></strong></td>
-              <td><strong>~3.4 MiB</strong> (0% CPU)</td>
+              <td><strong>~2.8 MiB</strong> (0% CPU)</td>
               <td>~15–40 MiB (全盘 MFT)</td>
               <td>~80–250 MiB (常驻服务)</td>
-              <td>~200–600+ MiB (常驻推理/运行时)</td>
+              <td>~8.6 MiB (Tauri 2 销毁 WebView)</td>
             </tr>
             <tr>
               <td><strong><span data-lang="zh">开源与隐私</span><span data-lang="en">License &amp; Privacy</span></strong></td>
               <td><strong>MIT OR Apache-2.0</strong>，零遥测 + Secret Firewall</td>
               <td><span data-lang="zh">免费闭源</span><span data-lang="en">Freeware (closed)</span></td>
               <td><span data-lang="zh">免费/专业版闭源</span><span data-lang="en">Freemium (closed)</span></td>
-              <td><span data-lang="zh">闭源 / 视配置联网或本地模型</span><span data-lang="en">Closed / local or cloud model</span></td>
+              <td><strong>MIT</strong>，<span data-lang="zh">本地离线零遥测</span><span data-lang="en">local offline, zero telemetry</span></td>
             </tr>
             <tr>
               <td><strong><span data-lang="zh">中文办公与多版本</span><span data-lang="en">CJK Office &amp; Diff</span></strong></td>
-              <td><strong>OFD/WPS/PDFium 原页高亮 + 跨格式 Diff + 重复清理</strong></td>
+              <td><strong>OFD/WPS/压缩包穿透/PDFium 原页高亮 + 跨格式 Diff + 重复清理</strong></td>
               <td><span data-lang="zh">仅文件名（1.5a 可选有限正文）</span><span data-lang="en">Filename-first (limited content)</span></td>
               <td><span data-lang="zh">Office/PDF 覆盖成熟，无跨格式 Diff</span><span data-lang="en">Strong Office/PDF; no cross-format diff</span></td>
-              <td><span data-lang="zh">偏重语义问答，国产格式较弱</span><span data-lang="en">Semantic focus; weaker WPS/OFD</span></td>
+              <td><span data-lang="zh">支持 50+ 常见格式；不支持 OFD/压缩包内文及跨格式 Diff</span><span data-lang="en">50+ formats; no OFD/archive body or cross-format diff</span></td>
             </tr>
             <tr>
               <td><strong><span data-lang="zh">离线语义与 OCR</span><span data-lang="en">Offline Semantics &amp; OCR</span></strong></td>
-              <td><span data-lang="zh">Full 版内置 INT8 BGE（纯 CPU，全量 16 万全文约 6 小时）+ WinRT OCR</span><span data-lang="en">Bundled CPU INT8 BGE (~6h for 160k docs) + WinRT OCR</span></td>
+              <td><span data-lang="zh">Full 版内置 AVX2 INT8 BGE（67 docs/s，中文语义 5/5，Q8 向量省 70% 体积）+ WinRT OCR</span><span data-lang="en">Bundled AVX2 INT8 BGE (67 docs/s, 5/5 ZH semantic, compact Q8) + WinRT OCR</span></td>
               <td><span data-lang="zh">无内置语义 / OCR</span><span data-lang="en">No built-in semantics / OCR</span></td>
               <td><span data-lang="zh">内置 OCR，无本地向量语义</span><span data-lang="en">Built-in OCR; no local vector semantics</span></td>
-              <td><strong><span data-lang="zh">强项：更大向量模型与 GPU 加速嵌入</span><span data-lang="en">Stronger: larger models &amp; GPU embed</span></strong></td>
+              <td><strong><span data-lang="zh">强项：极速静态向量嵌入（P95 24 ms）+ 可选多引擎 OCR/CLIP（默认偏英文）</span><span data-lang="en">Stronger: fast static embed (24 ms P95) &amp; optional OCR/CLIP packs (EN-centric)</span></strong></td>
             </tr>
             <tr>
               <td><strong><span data-lang="zh">代码签名 / SmartScreen</span><span data-lang="en">Authenticode Signing</span></strong></td>
               <td><span data-lang="zh" style="color:var(--warn);">当前未签 Authenticode（SignPath 申请材料就绪；提供 Ed25519 验签）</span><span data-lang="en" style="color:var(--warn);">Unsigned Authenticode (SignPath kit ready; Ed25519 signed)</span></td>
               <td><strong><span data-lang="zh">已签名、极高信誉</span><span data-lang="en">Signed, high reputation</span></strong></td>
               <td><strong><span data-lang="zh">已签名、免 SmartScreen</span><span data-lang="en">Signed, no SmartScreen</span></strong></td>
-              <td><span data-lang="zh">视发行渠道签名</span><span data-lang="en">Signed via distributor</span></td>
+              <td><span data-lang="zh">SignPath OSS 测试证书阶段（跨 Win/macOS/Linux GUI）</span><span data-lang="en">SignPath OSS test cert stage (cross-platform GUI)</span></td>
             </tr>
             <tr>
               <td><strong><span data-lang="zh">AI Agent / MCP</span><span data-lang="en">AI Agent / MCP</span></strong></td>

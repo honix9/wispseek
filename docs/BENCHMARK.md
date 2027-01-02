@@ -168,7 +168,23 @@
 
 ---
 
-## 八、本地复现命令
+## 八、AVX2 INT8 神经嵌入提速与 Q8 紧凑向量实测（最新）
+
+在同机（Intel i5-1135G7 / 15.7 GB / Release LTO）上落地 **4 行分块 AVX2 INT8 GEMV**、**末层 CLS 剪枝**、**多线程批量嵌入**、**RRF 先截断再水合** 与向后兼容的 **`Q8` 紧凑 INT8 向量落盘（`schema_version = 3` 不变）** 后复测：
+
+| 指标 | 优化前（标量 + f32 落盘） | 优化后（AVX2 + 多线程 + Q8） | 变化 |
+| --- | ---: | ---: | :---: |
+| `bge-small-zh-v1.5-int8` 吞吐（`v250`） | `7.27 docs/s` | **`67.02 docs/s`** | **9.22× 加速** |
+| 80 万库（16 万全文）全量嵌入预估 | `6.11 小时` | **`39.6 分钟`**（断点续嵌） | **-89.2% 耗时** |
+| `zh-office-v1` 吞吐（`v250`） | `5,896.4 docs/s` | **`7,653.8 docs/s`**（~0.3 min） | **+29.8%** |
+| 225 份混合语料 BGE 嵌入耗时 | `26,072.1 ms` | **`3,380.0 ms`** | **7.71× 加速** |
+| 225 份 BGE 索引库体积（不含模型） | `1,436.0 KB` | **`432.0 KB`** | **-69.9%** |
+| BGE 神经查询延迟（冷 P50 / 冷 P95） | `110.53 ms` / `196.58 ms` | **`66.31 ms`** / **`135.53 ms`** | **-40% / -31%** |
+| 托盘静置私有工作集 / 5 秒 CPU 增量 | `2.74 MB` / `0 ms` | **`2.79 MB`** / **`0 ms`** | 红线零回退 |
+
+---
+
+## 九、本地复现命令
 
 ```powershell
 # 1. 5 万文件合成吞吐与千次查询延迟
@@ -183,4 +199,7 @@ powershell -ExecutionPolicy Bypass -File .\benchmarks\run_benchmark.ps1 -Scale 1
 
 # 4. 80 万行库语义向量规模化压测
 cargo test --release --test v230_semantic_scale_800k -- --ignored --nocapture
+
+# 5. WispSeek vs Kensaku v1.0.20 同语料对标复现
+powershell -ExecutionPolicy Bypass -File .\benchmarks\compare_kensaku.ps1
 ```
