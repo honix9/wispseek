@@ -3,6 +3,8 @@
 //! Pure text-to-page and match-span algorithms live outside `#[cfg(windows)]` so they run
 //! in cross-platform CI (`cargo test`) without requiring `pdfium.dll`.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use regex::RegexBuilder;
 use wispseek::tokenizer::{is_cjk, normalize_cjk_char};
 

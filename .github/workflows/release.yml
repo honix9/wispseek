@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      attach_tag:
+        description: "Optional existing release tag (e.g. v0.4.0) to verify publish / attach Unix tarballs"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -42,20 +48,10 @@ jobs:
       - name: Golden baseline & full test suite
         run: cargo test
 
-  build-release:
-    name: Build (${{ matrix.target }})
+  build-windows:
+    name: Build (x86_64-pc-windows-msvc)
     needs: verify
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -74,7 +70,6 @@ jobs:
         run: cargo build --release
 
       - name: Package Windows Portable ZIPs & Inno Setup Installers (Lite + Full PDFium)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -128,8 +123,50 @@ jobs:
           Copy-Item "dist/$liteSetup", "dist/$fullSetup" release-out/
           Get-ChildItem release-out | Format-Table Name, Length -AutoSize
 
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-assets-x86_64-pc-windows-msvc
+          path: release-out/*
+          if-no-files-found: error
+
+      - name: Upload Windows CLI for signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signing-cli-windows
+          path: signing-tool/wispseek.exe
+          if-no-files-found: error
+
+  build-unix:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          VER="$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build release binaries
+        run: cargo build --release
+
       - name: Package Unix artifact
-        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -143,25 +180,19 @@ jobs:
           fi
           tar -czf "release-out/${ARTIFACT}" -C stage .
 
-      - name: Upload release assets
+      - name: Upload Unix release assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-assets-${{ matrix.target }}
           path: release-out/*
           if-no-files-found: error
 
-      - name: Upload Windows CLI for signing
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: signing-cli-windows
-          path: signing-tool/wispseek.exe
-          if-no-files-found: error
-
   publish-release:
     name: Sign, Atomic GitHub Release & GitCode Mirror Sync
-    needs: build-release
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-unix]
+    # Publish whenever Windows succeeds — never let a flaky/cancelled Linux or macOS runner
+    # block a Windows release, while still bundling any Unix artifacts that succeeded.
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || inputs.attach_tag != '') && needs.build-windows.result == 'success'
     runs-on: windows-latest
     # Protected GitHub Environment: restrict deployment branches/tags to `v*` only
     # (and optionally enable Required Reviewers) so PRs and normal branches never see signing keys.
@@ -174,12 +205,34 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download all platform release assets
+      - name: Resolve target release tag
+        id: rel
+        shell: pwsh
+        run: |
+          $tag = if ('${{ inputs.attach_tag }}'.Trim()) { '${{ inputs.attach_tag }}'.Trim() } else { '${{ github.ref_name }}' }
+          if (-not $tag.StartsWith('v')) { throw "Invalid release tag: $tag" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          Write-Output "Target release tag: $tag"
+
+      - name: Download Windows release assets (required)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: release-assets-*
+          name: release-assets-x86_64-pc-windows-msvc
           path: release-assets
-          merge-multiple: true
+
+      - name: Download Linux release assets (optional)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets-x86_64-unknown-linux-gnu
+          path: release-assets
+
+      - name: Download macOS release assets (optional)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets-aarch64-apple-darwin
+          path: release-assets
 
       - name: Download signing CLI
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -195,7 +248,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:WISPSEEK_ED25519_KEY)) {
-            Write-Output "::warning::WISPSEEK_ED25519_KEY secret is not configured in the 'release' environment yet; skipping CI signing & auto-publish so locally signed releases are preserved."
+            Write-Output "::warning::WISPSEEK_ED25519_KEY secret is not configured in 'release' environment; preserving locally signed Windows assets and attaching CI-built Unix tarballs only."
             "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
             exit 0
           }
@@ -231,12 +284,12 @@ jobs:
           }
           "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
 
-      - name: Atomic Draft -> Publish GitHub Release
+      - name: Atomic Draft -> Publish GitHub Release (Full Signed)
         if: steps.sign.outputs.signed == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.rel.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:TAG
@@ -274,12 +327,51 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "gh release publish failed" }
           }
 
+      - name: Attach Unix tarballs to existing Release (or create unsigned draft when key absent)
+        if: steps.sign.outputs.signed != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $notesFile = "docs/releases/RELEASE_NOTES_$tag.md"
+          if (-not (Test-Path $notesFile)) { $notesFile = "RELEASE_NOTES_$tag.md" }
+          $unixAssets = @(Get-ChildItem release-assets -File -Filter "*.tar.gz" | Sort-Object Name | Select-Object -ExpandProperty FullName)
+          $allAssets = @(Get-ChildItem release-assets -File | Sort-Object Name | Select-Object -ExpandProperty FullName)
+
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch { $exists = $false }
+
+          if ($exists) {
+            if ($unixAssets.Count -gt 0) {
+              Write-Output "Attaching $($unixAssets.Count) Unix tarball(s) to existing release $tag without overwriting locally signed Windows packages:"
+              $unixAssets | ForEach-Object { Write-Output "  + $(Split-Path -Leaf $_)" }
+              gh release upload $tag @unixAssets --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload (unix tarballs) failed" }
+            } else {
+              Write-Output "No Unix tarballs built; existing release $tag preserved untouched."
+            }
+          } else {
+            Write-Output "Release $tag does not exist yet; creating draft release with all built platform packages (awaiting Ed25519 signature)."
+            if (Test-Path $notesFile) {
+              gh release create $tag @allAssets --draft --title "WispSeek $tag" --notes-file $notesFile
+            } else {
+              gh release create $tag @allAssets --draft --title "WispSeek $tag" --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release create (unsigned draft) failed" }
+          }
+
       - name: Sync identical signed assets to GitCode domestic CDN mirror
         if: steps.sign.outputs.signed == 'true'
         shell: pwsh
         env:
           GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.rel.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:GITCODE_TOKEN)) {
