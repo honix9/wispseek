@@ -291,6 +291,9 @@ fn indexes_v030_formats_and_executes_wildcards_filters_and_sorting() {
     );
 
     let mut store = Store::open(db_dir.join("v030.db")).expect("open");
+    store
+        .set_setting("enable_image_ocr", "true")
+        .expect("enable offline ocr");
     store.set_worker_exe(exe);
     store.add_root(&root).expect("add root");
     let stats = store.scan().expect("scan");

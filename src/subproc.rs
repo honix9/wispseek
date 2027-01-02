@@ -35,6 +35,10 @@ const MAX_ZIP_COMPRESSION_RATIO: u64 = 100;
 #[cfg(windows)]
 const MAX_PDF_OCR_PAGES: u32 = 30;
 
+fn default_ocr_enabled() -> bool {
+    true
+}
+
 /// Single-task extraction request sent over stdin using 4-byte LE length framing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractRequest {
@@ -44,6 +48,9 @@ pub struct ExtractRequest {
     pub path: String,
     /// Maximum extracted text byte limit.
     pub max_bytes: usize,
+    /// Whether offline OCR is permitted for images and image-only scanned PDFs.
+    #[serde(default = "default_ocr_enabled")]
+    pub ocr_enabled: bool,
 }
 
 /// Optional metadata returned alongside extracted document text.
@@ -143,10 +150,22 @@ pub fn run_subprocess_extract(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<ExtractResponse, AppError> {
+    run_subprocess_extract_with_ocr(worker_exe, file_path, max_bytes, timeout, true)
+}
+
+/// Runs a single isolated extraction subprocess with explicit control over offline OCR.
+pub fn run_subprocess_extract_with_ocr(
+    worker_exe: &Path,
+    file_path: &Path,
+    max_bytes: usize,
+    timeout: Duration,
+    ocr_enabled: bool,
+) -> Result<ExtractResponse, AppError> {
     let req = ExtractRequest {
         task: "extract".to_string(),
         path: file_path.to_string_lossy().into_owned(),
         max_bytes,
+        ocr_enabled,
     };
 
     let mut child = background_command(worker_exe)
@@ -351,6 +370,17 @@ impl PersistentWorker {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<ExtractResponse, AppError> {
+        self.extract_with_ocr(file_path, max_bytes, timeout, true)
+    }
+
+    /// Extracts `file_path` inside the isolated persistent worker with explicit offline OCR control.
+    pub fn extract_with_ocr(
+        &mut self,
+        file_path: &Path,
+        max_bytes: usize,
+        timeout: Duration,
+        ocr_enabled: bool,
+    ) -> Result<ExtractResponse, AppError> {
         if self
             .live
             .as_ref()
@@ -369,6 +399,7 @@ impl PersistentWorker {
             task: "extract".to_string(),
             path: file_path.to_string_lossy().into_owned(),
             max_bytes,
+            ocr_enabled,
         };
 
         let write_err = {
@@ -461,7 +492,7 @@ pub fn run_worker_stdio() -> i32 {
     };
 
     let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch_extraction(Path::new(&req.path), req.max_bytes)
+        dispatch_extraction_with_ocr(Path::new(&req.path), req.max_bytes, req.ocr_enabled)
     }))
     .unwrap_or_else(|_| err_response("internal", "extractor panicked safely"));
     if write_frame(&mut stdout, &resp).is_err() {
@@ -488,7 +519,7 @@ pub fn run_worker_batch_stdio() -> i32 {
         };
 
         let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dispatch_extraction(Path::new(&req.path), req.max_bytes)
+            dispatch_extraction_with_ocr(Path::new(&req.path), req.max_bytes, req.ocr_enabled)
         }))
         .unwrap_or_else(|_| err_response("internal", "extractor panicked safely"));
 
@@ -500,15 +531,44 @@ pub fn run_worker_batch_stdio() -> i32 {
 
 /// Executes the format-specific extraction inside the worker process without panicking.
 pub fn dispatch_extraction(path: &Path, max_bytes: usize) -> ExtractResponse {
+    dispatch_extraction_with_ocr(path, max_bytes, true)
+}
+
+/// Executes format-specific extraction with explicit control over offline OCR.
+pub fn dispatch_extraction_with_ocr(
+    path: &Path,
+    max_bytes: usize,
+    ocr_enabled: bool,
+) -> ExtractResponse {
     if !path.exists() {
         return err_response("io", format!("file not found: {}", path.display()));
     }
 
     match route_extractor(path) {
         Some(ExtractorKind::Office) => extract_office(path, max_bytes),
-        Some(ExtractorKind::Pdf) => extract_pdf(path, max_bytes),
+        Some(ExtractorKind::Pdf) => extract_pdf_with_ocr(path, max_bytes, ocr_enabled),
         Some(ExtractorKind::Archive) => extract_archive(path, max_bytes),
-        Some(ExtractorKind::Image) => extract_image(path, max_bytes),
+        Some(ExtractorKind::Image) => {
+            if ocr_enabled {
+                extract_image(path, max_bytes)
+            } else {
+                let image_meta = crate::media::parse_image_file(path);
+                ExtractResponse {
+                    ok: false,
+                    text: String::new(),
+                    meta: ExtractMeta {
+                        engine: "image-meta".to_string(),
+                        pages: None,
+                        entries: Vec::new(),
+                        image_meta,
+                    },
+                    error: Some(ExtractErrorPayload {
+                        kind: "ocr_disabled".to_string(),
+                        message: "offline OCR disabled (filename & EXIF indexed only)".to_string(),
+                    }),
+                }
+            }
+        }
         Some(ExtractorKind::Text) => match crate::extractor::extract_text_file(path, max_bytes) {
             Ok(res) => ok_response(res.text, "text", None),
             Err(err) => err_response(err.kind.as_str(), err.to_string()),
@@ -2343,8 +2403,13 @@ fn is_text_element(local: &[u8], ext: &str) -> bool {
 }
 
 /// Extracts embedded text from a PDF file using dynamic PDFium (when `pdfium.dll` is present),
-/// falling back cleanly to pure-Rust `lopdf`, and then automatic offline WinRT PDF OCR for scanned PDFs.
+/// falling back cleanly to pure-Rust `lopdf`, and optionally offline WinRT PDF OCR for scanned PDFs.
 pub fn extract_pdf(path: &Path, max_bytes: usize) -> ExtractResponse {
+    extract_pdf_with_ocr(path, max_bytes, true)
+}
+
+/// Extracts PDF text with explicit control over whether scanned/image-only PDFs invoke offline OCR.
+pub fn extract_pdf_with_ocr(path: &Path, max_bytes: usize, ocr_enabled: bool) -> ExtractResponse {
     #[cfg(windows)]
     if let Some(Ok((mut pdfium_text, pdfium_pages))) = try_extract_pdf_pdfium(path, max_bytes) {
         if !pdfium_text.trim().is_empty() {
@@ -2385,6 +2450,13 @@ pub fn extract_pdf(path: &Path, max_bytes: usize) -> ExtractResponse {
     if !out.trim().is_empty() {
         truncate_utf8(&mut out, max_bytes);
         return ok_response(out, "lopdf", Some(page_count));
+    }
+
+    if !ocr_enabled {
+        return err_response(
+            "ocr_disabled",
+            format!("scanned PDF ({page_count} page(s)): offline OCR disabled"),
+        );
     }
 
     // Automatic offline OCR for scanned/image-only PDFs on Windows via WinRT PdfDocument + OcrEngine.

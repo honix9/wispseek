@@ -175,6 +175,9 @@ for ($i = 0; $i -lt 20; $i++) {
 
         // Index everything via Store (min_image_bytes = 0 so synthetic test images are all scanned)
         let mut store = Store::open(db_dir.join("m5.db")).expect("open db");
+        store
+            .set_setting("enable_image_ocr", "true")
+            .expect("enable offline ocr");
         store.set_worker_exe(exe);
         store.set_min_image_bytes(0);
         store.add_root(&root).expect("add root");

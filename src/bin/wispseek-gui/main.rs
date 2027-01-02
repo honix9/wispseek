@@ -12050,11 +12050,7 @@ mod win_gui {
         );
         let chk_office = mk_chk("Office / WPS / OFD", ID_SET_CHK_OFFICE, 152, y_s2 + 28, 166);
         let chk_pdf = mk_chk(
-            if en {
-                "PDF (+ OCR)"
-            } else {
-                "PDF（含扫描 OCR）"
-            },
+            if en { "PDF documents" } else { "PDF 文档" },
             ID_SET_CHK_PDF,
             326,
             y_s2 + 28,
@@ -12069,14 +12065,14 @@ mod win_gui {
         );
         let chk_ocr = mk_chk(
             if en {
-                "Image offline OCR"
+                "Offline OCR (images/PDF)"
             } else {
-                "图片离线 OCR"
+                "图片与扫描 PDF 离线 OCR"
             },
             ID_SET_CHK_OCR,
             20,
             y_s2 + 56,
-            162,
+            196,
         );
         let chk_batt_defer = mk_chk(
             if en {
@@ -12085,9 +12081,9 @@ mod win_gui {
                 "电池供电时延后 OCR 与 >4 MB 大文件"
             },
             ID_SET_CHK_BATT_DEFER,
-            194,
+            224,
             y_s2 + 56,
-            396,
+            366,
         );
         let chk_all_names = mk_chk(
             if en {

@@ -163,7 +163,7 @@ pub struct EnabledFormats {
     pub pdf: bool,
     /// Index inner text files inside `.zip` archives.
     pub archive: bool,
-    /// Run isolated offline OCR on images.
+    /// Run isolated offline OCR on images and scanned (image-only) PDFs (off by default).
     pub image_ocr: bool,
 }
 
@@ -174,7 +174,7 @@ impl Default for EnabledFormats {
             office: true,
             pdf: true,
             archive: true,
-            image_ocr: true,
+            image_ocr: false,
         }
     }
 }
@@ -482,6 +482,8 @@ struct ExistingMeta {
     mtime: f64,
     inode: i64,
     fast_hash: Option<String>,
+    status: i64,
+    error_kind: Option<String>,
 }
 
 struct PreparedDoc {
@@ -802,7 +804,7 @@ impl Store {
             office: parse_bool("enable_office", true),
             pdf: parse_bool("enable_pdf", true),
             archive: parse_bool("enable_archive", true),
-            image_ocr: parse_bool("enable_image_ocr", true),
+            image_ocr: parse_bool("enable_image_ocr", false),
         };
         self.fast_hash_enabled = parse_bool("fast_hash", false);
         self.index_all_filenames = parse_bool("index_all_filenames", true);
@@ -1608,11 +1610,22 @@ impl Store {
                         self.get_setting(&key).ok().flatten().as_deref() == Some(expected.as_str())
                     });
                     if all_quiet {
+                        let pending_ocr_backfill: i64 = if self.enabled_formats.image_ocr {
+                            self.conn
+                                .query_row(
+                                    "SELECT COUNT(*) FROM files WHERE status = 1 AND (error_kind = 'ocr_disabled' OR (ext_group = 'image' AND error_kind = 'unsupported' AND error_msg LIKE '%disabled%'))",
+                                    [],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
                         let tracked: i64 = self
                             .conn
                             .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
                             .unwrap_or(0);
-                        if tracked > 0 {
+                        if tracked > 0 && pending_ocr_backfill == 0 {
                             return Ok(ScanStats::default());
                         }
                     }
@@ -1713,6 +1726,24 @@ impl Store {
                     }
                 }
                 if unchanged && archives_with_garbled_names.contains(path_str.as_str()) {
+                    unchanged = false;
+                }
+                // Incremental OCR backfill: if the user turned offline OCR ON after indexing,
+                // re-process ONLY previously OCR-skipped images and scanned PDFs without touching
+                // unaffected documents.
+                if unchanged
+                    && needs_body
+                    && self.enabled_formats.image_ocr
+                    && prev.status == STATUS_SKIPPED
+                    && matches!(
+                        prev.error_kind.as_deref(),
+                        Some("ocr_disabled") | Some("unsupported")
+                    )
+                    && matches!(
+                        routed,
+                        Some(ExtractorKind::Image) | Some(ExtractorKind::Pdf)
+                    )
+                {
                     unchanged = false;
                 }
                 if unchanged {
@@ -3815,7 +3846,9 @@ impl Store {
     fn load_existing_files(&self) -> Result<HashMap<String, ExistingMeta>, AppError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, path, size, mtime, inode, fast_hash FROM files")
+            .prepare(
+                "SELECT id, path, size, mtime, inode, fast_hash, status, error_kind FROM files",
+            )
             .map_err(|err| {
                 AppError::with_source(ErrorKind::Internal, "load existing files", err)
             })?;
@@ -3829,6 +3862,8 @@ impl Store {
                         mtime: row.get(3)?,
                         inode: row.get(4)?,
                         fast_hash: row.get(5)?,
+                        status: row.get(6)?,
+                        error_kind: row.get(7)?,
                     },
                 ))
             })
@@ -4699,14 +4734,21 @@ fn prepare_single(
                         image_meta: meta,
                     }
                 } else if persistent_worker.is_some() || opts.worker_exe.is_some() {
+                    let ocr_on = opts.enabled_formats.image_ocr;
                     let extract_res = if let Some(pw) = persistent_worker {
-                        pw.extract(&file.path, opts.max_bytes, opts.subproc_timeout)
+                        pw.extract_with_ocr(
+                            &file.path,
+                            opts.max_bytes,
+                            opts.subproc_timeout,
+                            ocr_on,
+                        )
                     } else if let Some(exe) = opts.worker_exe.as_deref() {
-                        run_subprocess_extract(
+                        crate::subproc::run_subprocess_extract_with_ocr(
                             exe,
                             &file.path,
                             opts.max_bytes,
                             opts.subproc_timeout,
+                            ocr_on,
                         )
                     } else {
                         unreachable!()
@@ -4727,11 +4769,11 @@ fn prepare_single(
                                 message: "unknown worker error".to_string(),
                             });
                             match err.kind.as_str() {
-                                "unsupported" | "no_text" => DocOutcome::Skipped {
-                                    error_kind: if err.kind == "no_text" {
-                                        "no_text"
-                                    } else {
-                                        "unsupported"
+                                "unsupported" | "no_text" | "ocr_disabled" => DocOutcome::Skipped {
+                                    error_kind: match err.kind.as_str() {
+                                        "no_text" => "no_text",
+                                        "ocr_disabled" => "ocr_disabled",
+                                        _ => "unsupported",
                                     },
                                     error_msg: err.message,
                                     image_meta,
