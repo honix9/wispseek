@@ -285,7 +285,15 @@ fn parse_zh_time_token_days(tok: &str, allow_day_words: bool) -> Option<i64> {
         "最近一周" | "近一周" | "本周" => Some(7),
         "上周" | "最近两周" | "近两周" | "最近2周" | "近2周" => Some(14),
         "最近一个月" | "最近一月" | "近一个月" | "近一月" | "本月" => Some(30),
-        "上个月" | "上月" => Some(60),
+        "上个月" | "上月" | "最近两个月" | "近两个月" | "最近2个月" | "近2个月" => {
+            Some(60)
+        }
+        "最近三个月" | "近三个月" | "最近3个月" | "近3个月" | "近一季度" | "最近一季度" => {
+            Some(90)
+        }
+        "最近半年" | "近半年" | "最近六个月" | "近六个月" | "最近6个月" | "近6个月" => {
+            Some(180)
+        }
         "最近一年" | "近一年" | "今年" => Some(365),
         "今天" | "今日" if allow_day_words => Some(1),
         "昨天" | "昨日" if allow_day_words => Some(2),
@@ -340,11 +348,19 @@ fn extract_natural_date_modifiers(
                     consumed = (start_idx + 2) - i;
                 } else if start_idx + 2 < total_tokens {
                     let unit = tokens[start_idx + 2].to_ascii_lowercase();
-                    if (unit == "days" || unit == "day") && !tokens[start_idx + 1].starts_with('"')
-                    {
+                    if !tokens[start_idx + 1].starts_with('"') {
                         if let Ok(n) = next.parse::<i64>() {
-                            if (1..=3650).contains(&n) {
+                            if (unit == "days" || unit == "day") && (1..=3650).contains(&n) {
                                 days_opt = Some(n);
+                                consumed = (start_idx + 3) - i;
+                            } else if (unit == "weeks" || unit == "week") && (1..=520).contains(&n)
+                            {
+                                days_opt = Some(n * 7);
+                                consumed = (start_idx + 3) - i;
+                            } else if (unit == "months" || unit == "month")
+                                && (1..=120).contains(&n)
+                            {
+                                days_opt = Some(n * 30);
                                 consumed = (start_idx + 3) - i;
                             }
                         }
@@ -357,6 +373,9 @@ fn extract_natural_date_modifiers(
                     consumed = (start_idx + 2) - i;
                 } else if next == "month" {
                     days_opt = Some(30);
+                    consumed = (start_idx + 2) - i;
+                } else if next == "year" {
+                    days_opt = Some(365);
                     consumed = (start_idx + 2) - i;
                 }
             } else if (low == "today" || low == "yesterday")
@@ -1145,6 +1164,22 @@ mod tests {
         let m_alone = extract_inline_modifiers("今天");
         assert!(m_alone.min_mtime.is_none());
         assert_eq!(m_alone.residual_query, "今天");
+
+        let m_qtr = extract_inline_modifiers("近三个月的财务报表");
+        assert!(m_qtr.min_mtime.is_some());
+        assert_eq!(m_qtr.residual_query, "财务报表");
+
+        let m_half = extract_inline_modifiers("采购 近半年");
+        assert!(m_half.min_mtime.is_some());
+        assert_eq!(m_half.residual_query, "采购");
+
+        let m_en_w = extract_inline_modifiers("audit past 3 weeks");
+        assert!(m_en_w.min_mtime.is_some());
+        assert_eq!(m_en_w.residual_query, "audit");
+
+        let m_en_y = extract_inline_modifiers("budget this year");
+        assert!(m_en_y.min_mtime.is_some());
+        assert_eq!(m_en_y.residual_query, "budget");
 
         let m_with_term = extract_inline_modifiers("今天 提醒函");
         assert!(m_with_term.min_mtime.is_some());

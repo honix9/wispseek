@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use wispseek::index::{clear_vector_cache, SearchFilter, Store, VectorBuildProgress};
-use wispseek::rerank::{encode_f32_le, l2_normalize, SemanticConfig};
+use wispseek::rerank::{encode_compact_i8_vec, encode_f32_le, l2_normalize, SemanticConfig};
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -354,6 +354,120 @@ fn benchmark_800k_rows_semantic_vector_latency() {
         bq_p95 < 200.0,
         "Expected 800k-scale vector search P95 < 200ms, got {bq_p95:.2}ms"
     );
+
+    clear_vector_cache();
+    drop(ro);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "heavy 800,000-row compact Q8 AVX2 vector benchmark (run with --release -- --ignored --nocapture)"]
+fn benchmark_800k_rows_compact_q8_avx2_latency() {
+    let dir = make_temp_dir("scale800k_q8");
+    let db = dir.join("index_q8.db");
+    let store = Store::open(&db).expect("open");
+    drop(store);
+
+    let dim = 512usize;
+    let model = "builtin:bge-small-zh-v1.5-int8";
+    let n_files = 800_000i64;
+    let n_vecs = 160_000i64;
+    let queries: Vec<Vec<f32>> = (0..20)
+        .map(|qi| random_unit_vec(88_000 + qi as u64, dim))
+        .collect();
+
+    let t_setup = Instant::now();
+    let conn = Connection::open(&db).expect("conn");
+    conn.execute_batch(
+        "PRAGMA synchronous=OFF; PRAGMA journal_mode=WAL; PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE;",
+    )
+    .unwrap();
+    {
+        let mut ins_f = conn
+            .prepare(
+                "INSERT INTO files(id, path, mtime, size, ext_group, status, error_kind, error_msg) \
+                 VALUES(?1, ?2, ?3, 2048, ?4, ?5, '', '')",
+            )
+            .unwrap();
+        let mut ins_v = conn
+            .prepare(
+                "INSERT INTO doc_vectors(file_id, chunk_idx, model, dim, mtime, vec) \
+                 VALUES(?1, 0, ?2, ?3, ?4, ?5)",
+            )
+            .unwrap();
+
+        let base_pool: Vec<Vec<f32>> = (0..256).map(|i| random_unit_vec(2000 + i, dim)).collect();
+        let base_blobs: Vec<Vec<u8>> = base_pool.iter().map(|v| encode_compact_i8_vec(v)).collect();
+
+        for i in 1..=n_files {
+            let is_vec = i <= n_vecs;
+            let status = if is_vec { 0 } else { 1 };
+            let ext_grp = if i % 3 == 0 { "office" } else { "text" };
+            let path = format!(r"D:\Archive\sub_{:03}\doc_{:06}.txt", i % 200, i);
+            ins_f
+                .execute(rusqlite::params![
+                    i,
+                    path,
+                    1_700_000_000.0 + (i % 100_000) as f64,
+                    ext_grp,
+                    status
+                ])
+                .unwrap();
+            if is_vec {
+                let blob = if i <= 20 {
+                    let mut v = queries[(i - 1) as usize].clone();
+                    v[0] += 0.05;
+                    l2_normalize(&mut v);
+                    encode_compact_i8_vec(&v)
+                } else {
+                    base_blobs[(i as usize) & 255].clone()
+                };
+                ins_v
+                    .execute(rusqlite::params![
+                        i,
+                        model,
+                        dim as i64,
+                        1_700_000_000.0 + (i % 100_000) as f64,
+                        blob
+                    ])
+                    .unwrap();
+            }
+        }
+    }
+    conn.execute_batch("COMMIT;").unwrap();
+    drop(conn);
+    let db_mb = fs::metadata(&db).unwrap().len() as f64 / (1024.0 * 1024.0);
+    println!(
+        "SETUP_800K_Q8: {n_files} files, {n_vecs} x {dim}-dim Q8 vectors, db={db_mb:.1} MiB in {:.2}s",
+        t_setup.elapsed().as_secs_f64()
+    );
+
+    let ro = Store::open_readonly(&db).expect("open ro");
+    clear_vector_cache();
+    let t_cold = Instant::now();
+    let cold_hits = ro
+        .search_persistent_vectors_with_vec(&queries[0], model, &SearchFilter::default(), 20)
+        .expect("q8 bq cold");
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cold_hits[0].0, 1);
+
+    let mut bq_ms = Vec::new();
+    for (qi, q) in queries.iter().enumerate() {
+        let t0 = Instant::now();
+        let hits = ro
+            .search_persistent_vectors_with_vec(q, model, &SearchFilter::default(), 20)
+            .expect("q8 bq warm");
+        bq_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(hits[0].0, (qi as i64) + 1);
+    }
+    bq_ms.sort_by(|a, b| a.total_cmp(b));
+    let bq_p50 = bq_ms[bq_ms.len() / 2];
+    let bq_p95 = bq_ms[((bq_ms.len() as f64) * 0.95).ceil() as usize - 1];
+    let bq_max = *bq_ms.last().unwrap();
+    println!(
+        "AFTER_Q8_AVX2_160K_VECS (in 800k DB): db={db_mb:.1} MiB | cold_cache_build={cold_ms:.2}ms | warm P50={bq_p50:.2}ms P95={bq_p95:.2}ms Max={bq_max:.2}ms"
+    );
+    assert!(bq_p95 < 50.0);
 
     clear_vector_cache();
     drop(ro);
