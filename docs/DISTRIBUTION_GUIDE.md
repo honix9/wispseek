@@ -24,20 +24,20 @@
 
 ## 二、上架微软官方 Winget（`winget install WispSeek.WispSeek`）
 
-本仓库已自动维护同步版本的 Winget 单文件清单：[packaging/winget/WispSeek.yaml](../packaging/winget/WispSeek.yaml)。
+本仓库已按官方多文件 Schema `1.6.0` 维护同步版本清单：[`packaging/winget/manifests/w/WispSeek/WispSeek/0.4.0/`](../packaging/winget/manifests/w/WispSeek/WispSeek/0.4.0/)（完整核对记录与提交 PR 指南详见 [WINGET_PUBLISH.md](WINGET_PUBLISH.md)）。
 
 1. 安装微软官方提单工具：
    ```powershell
    winget install Microsoft.WingetCreate
    ```
-2. 一键校验并向 `microsoft/winget-pkgs` 提交 PR：
+2. 本地校验并向 `microsoft/winget-pkgs` 提交多文件清单 PR：
    ```powershell
-   wingetcreate submit --token <你的GitHubPAT> packaging\winget\WispSeek.yaml
+   winget validate --manifest packaging\winget\manifests\w\WispSeek\WispSeek\0.4.0
+   wingetcreate submit --token <你的GitHubPAT> packaging\winget\manifests\w\WispSeek\WispSeek\0.4.0
    ```
-   *(或首次建包运行 `wingetcreate new https://github.com/honix9/wispseek/releases/download/v0.3.3/WispSeek-Setup-0.3.3-x64-Full.exe` 自动生成多文件规范清单并提 PR)*。
 3. 以后每次发新版只需一行同步更新：
    ```powershell
-   wingetcreate update WispSeek.WispSeek -v 0.3.3 -u https://github.com/honix9/wispseek/releases/download/v0.3.3/WispSeek-Setup-0.3.3-x64-Full.exe -s
+   wingetcreate update WispSeek.WispSeek -v 0.4.0 -u https://github.com/honix9/wispseek/releases/download/v0.4.0/WispSeek-Setup-0.4.0-x64-Full.exe -s
    ```
 
 ---
