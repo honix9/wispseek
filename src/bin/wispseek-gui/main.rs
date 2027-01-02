@@ -12186,9 +12186,9 @@ mod win_gui {
                 .unwrap_or((0, 0))
         });
         let s4_title = if en {
-            format!("Enable lightweight concept semantics (30 built-in office clusters · {vec_done}/{vec_total})")
+            format!("Enable lightweight concept semantics (64 built-in office clusters · {vec_done}/{vec_total})")
         } else {
-            format!("启用轻量概念语义（内置 30 组办公概念簇，不含开放域同义 · 已建 {vec_done}/{vec_total} 份）")
+            format!("启用轻量概念语义（内置 64 组办公概念簇，不含开放域同义 · 已建 {vec_done}/{vec_total} 份）")
         };
         let chk_semantic = mk_chk(&s4_title, ID_SET_CHK_SEMANTIC, 20, y_s4 - 2, 576);
         let rc_sem_ep = RECT {

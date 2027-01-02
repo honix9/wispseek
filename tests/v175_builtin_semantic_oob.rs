@@ -9,7 +9,7 @@ use wispseek::cli::run as run_cli;
 use wispseek::index::{SearchFilter, Store};
 use wispseek::rerank::{
     cosine_similarity, embed_text_builtin, verify_model_package, write_wsem_model_package,
-    SemanticConfig, BUILTIN_DIM, BUILTIN_ZH_MODEL, MAX_MODEL_PACKAGE_BYTES,
+    SemanticConfig, BUILTIN_CLUSTER_COUNT, BUILTIN_DIM, BUILTIN_ZH_MODEL, MAX_MODEL_PACKAGE_BYTES,
 };
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -170,4 +170,84 @@ fn wsem_model_package_enforces_sha256_and_100mb_limit_via_api_and_cli() {
     assert_eq!(parsed["dim"], BUILTIN_DIM);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expanded_64_office_concept_clusters_recall_high_frequency_synonyms() {
+    const { assert!(BUILTIN_CLUSTER_COUNT >= 60) };
+    let root = make_temp_dir("sem-64");
+    let db_dir = make_temp_dir("sem-64-db");
+    let pairs: &[(&str, &str, &str)] = &[
+        (
+            "c1_dismiss.txt",
+            "辞退",
+            "关于解除劳动合同及经济补偿金结算的通知",
+        ),
+        (
+            "c2_layoff.txt",
+            "裁员",
+            "集团组织架构精简方案与冗余岗位优化分流预案",
+        ),
+        (
+            "c3_raise.txt",
+            "涨薪",
+            "年度薪酬调整与专业序列薪档晋升评审公示",
+        ),
+        (
+            "c4_power.txt",
+            "停电",
+            "周末配电室电力中断及备用电源柴油发电切换通知",
+        ),
+        (
+            "c5_move.txt",
+            "搬家",
+            "总部办公场所整体迁址及新大楼搬迁工位安排",
+        ),
+        (
+            "c6_net.txt",
+            "网络故障",
+            "生产区局域网交换机丢包及vpn掉线抢修说明",
+        ),
+        (
+            "c7_backup.txt",
+            "数据备份",
+            "核心库异地容灾快照策略与季度恢复演练记录",
+        ),
+        (
+            "c8_delay.txt",
+            "项目延期",
+            "主体工程工期滞后节点延误说明与赶工计划",
+        ),
+    ];
+    for &(fname, _, body) in pairs {
+        fs::write(root.join(fname), body).expect("write doc");
+    }
+
+    let mut store = Store::open(db_dir.join("sem64.db")).expect("open db");
+    store.add_root(&root).expect("add root");
+    store.scan().expect("scan");
+    store.set_semantic_enabled(true).expect("enable semantic");
+    let cfg = SemanticConfig::builtin();
+    let vstats = store
+        .build_vectors(&cfg, 100, None, None)
+        .expect("build vectors");
+    assert_eq!(vstats.embedded, pairs.len());
+
+    let sem_filter = SearchFilter {
+        semantic_rerank: true,
+        ..SearchFilter::default()
+    };
+    for &(fname, query, _) in pairs {
+        let res = store
+            .search_filtered(query, 10, 0, &sem_filter)
+            .expect("semantic search");
+        assert!(
+            res.hits.first().is_some_and(|h| h.path.ends_with(fname)),
+            "expected '{query}' -> '{fname}' at #1, got {:?}",
+            res.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&db_dir);
 }
