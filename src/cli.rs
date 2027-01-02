@@ -847,6 +847,14 @@ fn parse_queries_file(
     default_filter: &SearchFilter,
     default_limit: usize,
 ) -> Result<Vec<BatchQuerySpec>, String> {
+    const MAX_QUERIES_FILE_BYTES: u64 = 1024 * 1024;
+    let meta = fs::metadata(path).map_err(|e| format!("failed to stat queries file: {e}"))?;
+    if meta.len() > MAX_QUERIES_FILE_BYTES {
+        return Err(format!(
+            "queries file size ({} bytes) exceeds 1 MiB limit",
+            meta.len()
+        ));
+    }
     let raw = fs::read_to_string(path).map_err(|e| format!("failed to read queries file: {e}"))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {

@@ -934,6 +934,11 @@ pub fn execute_agent_search_batch(
     }
 }
 
+/// Maximum bytes accepted in a single stdio JSON-RPC line (2 MiB) to guard against OOM DoS.
+const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum query string length accepted by MCP search tools.
+const MAX_MCP_QUERY_CHARS: usize = 2048;
+
 /// Runs the MCP JSON-RPC 2.0 server loop reading newline-delimited requests from `reader`
 /// and writing responses to `writer`.
 pub fn serve_stdio<R: BufRead, W: Write>(
@@ -941,13 +946,32 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> io::Result<()> {
-    let mut line = String::new();
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        buf.clear();
+        let n = {
+            let mut limited = io::Read::take(&mut reader, (MAX_MCP_LINE_BYTES + 1) as u64);
+            limited.read_until(b'\n', &mut buf)?
+        };
         if n == 0 {
             break;
         }
+        if buf.len() > MAX_MCP_LINE_BYTES {
+            // Drain the remainder of the oversized line cleanly before continuing.
+            if !buf.ends_with(b"\n") {
+                let mut sink = Vec::new();
+                let _ = reader.read_until(b'\n', &mut sink);
+            }
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "request line exceeds 2 MiB limit" }
+            });
+            writeln!(writer, "{resp}")?;
+            writer.flush()?;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1232,6 +1256,13 @@ fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
                     "请传入非空搜索关键词（如 {\"query\":\"年度预算\"}），或用 wispseek_recent_files 浏览近期文档。",
                 ));
             }
+            if query.chars().count() > MAX_MCP_QUERY_CHARS {
+                return tool_err_structured(StructuredError::new(
+                    "INVALID_ARGUMENT",
+                    format!("query exceeds maximum length ({MAX_MCP_QUERY_CHARS} chars)"),
+                    "请将查询缩短至 2048 字符以内，拆分为核心短词检索。",
+                ));
+            }
             let opts = AgentSearchOptions {
                 limit: args
                     .get("limit")
@@ -1365,7 +1396,27 @@ fn dispatch_tool(store: &Store, name: &str, args: &Value) -> Value {
                     "请传入 wispseek_search 返回的文件绝对路径（或压缩包虚拟路径 foo.zip!/bar.txt）。",
                 ));
             };
-            if let Some(reason) = crate::secrets::sensitive_path_reason(Path::new(path)) {
+            if path.trim().is_empty() || path.contains('\0') {
+                return tool_err_structured(StructuredError::new(
+                    "INVALID_ARGUMENT",
+                    "invalid 'path' argument (empty or contains NUL byte)",
+                    "请传入合法的文件绝对路径。",
+                ));
+            }
+            let secret_hit = if let Some((arc, inner)) = path.split_once("!/") {
+                if crate::subproc::sanitize_archive_entry_path(inner).is_none() {
+                    return tool_err_structured(StructuredError::new(
+                        "INVALID_ARGUMENT",
+                        "blocked unsafe archive member path traversal",
+                        "压缩包内成员路径不允许包含 ..、驱动器前缀或绝对路径。",
+                    ));
+                }
+                crate::secrets::sensitive_path_reason(Path::new(arc))
+                    .or_else(|| crate::secrets::sensitive_path_reason(Path::new(inner)))
+            } else {
+                crate::secrets::sensitive_path_reason(Path::new(path))
+            };
+            if let Some(reason) = secret_hit {
                 return tool_err_structured(StructuredError::new(
                     "SECRET_BLOCKED",
                     format!(

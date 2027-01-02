@@ -3075,21 +3075,26 @@ fn extract_rar_via_plugin(path: &Path, max_bytes: usize) -> ExtractResponse {
         }
     };
     let mut inner_names: Vec<String> = Vec::new();
+    let push_safe_rar_name = |raw: &str, out: &mut Vec<String>| {
+        // Reject Zip Slip, leading `-` (CLI flag injection to 7z/unrar), and Secret Firewall paths.
+        if let Some(clean) = sanitize_archive_entry_path(raw) {
+            if !clean.starts_with('-')
+                && crate::secrets::sensitive_path_reason(Path::new(&clean)).is_none()
+                && is_text_like(Path::new(&clean))
+            {
+                out.push(clean);
+            }
+        }
+    };
     if is_7z {
         for line in listing.lines() {
             if let Some(p) = line.strip_prefix("Path = ") {
-                let trimmed = p.trim();
-                if !trimmed.is_empty() && is_text_like(Path::new(trimmed)) {
-                    inner_names.push(trimmed.to_string());
-                }
+                push_safe_rar_name(p.trim(), &mut inner_names);
             }
         }
     } else {
         for line in listing.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && is_text_like(Path::new(trimmed)) {
-                inner_names.push(trimmed.to_string());
-            }
+            push_safe_rar_name(line.trim(), &mut inner_names);
         }
     }
 
@@ -3142,6 +3147,39 @@ fn extract_rar_via_plugin(path: &Path, max_bytes: usize) -> ExtractResponse {
     }
 }
 
+/// Maximum number of archive entries inspected per archive to bound CPU on crafted archives.
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+
+/// Sanitizes an archive member path against Zip Slip / path traversal (`..`, leading `/` or `\`,
+/// Windows drive prefixes like `C:\...`, UNC paths, and NUL bytes). Returns `None` if unsafe.
+pub fn sanitize_archive_entry_path(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let norm = raw.replace('\\', "/");
+    if norm.starts_with('/') {
+        return None;
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 /// Decodes raw archive entry path bytes (ZIP/TAR) safely across UTF-8 and Chinese Windows GBK/GB18030.
 ///
 /// Many Windows packers (Explorer, WinRAR, 360Zip) write Chinese ZIP entry names in GBK/GB18030
@@ -3177,7 +3215,10 @@ pub fn extract_archive_inner_preview(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let target_norm = inner_name.replace('\\', "/");
+    let target_norm = sanitize_archive_entry_path(inner_name)?;
+    if crate::secrets::sensitive_path_reason(Path::new(&target_norm)).is_some() {
+        return None;
+    }
 
     let mut raw_bytes: Option<Vec<u8>> = None;
     if ext == "zip" {
@@ -3275,10 +3316,13 @@ pub fn extract_archive_inner_preview(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let suffix = if inner_ext.is_empty() {
-        "bin".to_string()
-    } else {
+    let suffix = if !inner_ext.is_empty()
+        && inner_ext.len() <= 10
+        && inner_ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
         inner_ext
+    } else {
+        "bin".to_string()
     };
     let tmp = std::env::temp_dir().join(format!(
         "wispseek-zip-preview-{}-{nanos}.{suffix}",
@@ -3315,7 +3359,7 @@ pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
     let mut total_uncompressed: u64 = 0;
     let mut encrypted_entries: usize = 0;
 
-    for i in 0..archive.len() {
+    for i in 0..archive.len().min(MAX_ARCHIVE_ENTRIES) {
         let entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(err) => {
@@ -3330,7 +3374,13 @@ pub fn extract_zip_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
             continue;
         }
         let fallback_name = entry.name().map(|c| c.into_owned()).unwrap_or_default();
-        let inner_name = decode_archive_entry_name(entry.name_raw(), &fallback_name);
+        let raw_inner_name = decode_archive_entry_name(entry.name_raw(), &fallback_name);
+        let Some(inner_name) = sanitize_archive_entry_path(&raw_inner_name) else {
+            continue;
+        };
+        if crate::secrets::sensitive_path_reason(Path::new(&inner_name)).is_some() {
+            continue;
+        }
         if is_zip_bomb(entry.size(), entry.compressed_size(), max_bytes) {
             return err_response(
                 "unsupported",
@@ -3436,8 +3486,19 @@ fn extract_7z_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
     let mut total_uncompressed: u64 = 0;
     let mut bomb_error: Option<String> = None;
 
+    let mut entry_count = 0usize;
     let _ = reader.for_each_entries(|entry, reader_stream| {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Ok(false);
+        }
         if entry.is_directory() || bomb_error.is_some() {
+            return Ok(true);
+        }
+        let Some(inner_name) = sanitize_archive_entry_path(entry.name()) else {
+            return Ok(true);
+        };
+        if crate::secrets::sensitive_path_reason(Path::new(&inner_name)).is_some() {
             return Ok(true);
         }
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
@@ -3445,7 +3506,6 @@ fn extract_7z_archive(path: &Path, max_bytes: usize) -> ExtractResponse {
             bomb_error = Some("7z archive rejected: uncompressed size exceeds safety cap".into());
             return Ok(false);
         }
-        let inner_name = entry.name().to_string();
         if !is_text_like(Path::new(&inner_name)) {
             return Ok(true);
         }
@@ -3509,11 +3569,23 @@ fn extract_tar_archive(path: &Path, gzipped: bool, max_bytes: usize) -> ExtractR
     let mut combined = String::new();
     let mut total_uncompressed: u64 = 0;
 
-    for item in iter {
+    for (entry_idx, item) in iter.enumerate() {
+        if entry_idx >= MAX_ARCHIVE_ENTRIES {
+            break;
+        }
         let Ok(entry) = item else {
             break;
         };
         if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let raw_path = entry.path_bytes();
+        let fallback = String::from_utf8_lossy(&raw_path).into_owned();
+        let raw_inner_name = decode_archive_entry_name(&raw_path, &fallback);
+        let Some(inner_name) = sanitize_archive_entry_path(&raw_inner_name) else {
+            continue;
+        };
+        if crate::secrets::sensitive_path_reason(Path::new(&inner_name)).is_some() {
             continue;
         }
         let sz = entry.size();
@@ -3524,9 +3596,6 @@ fn extract_tar_archive(path: &Path, gzipped: bool, max_bytes: usize) -> ExtractR
                 "tar archive rejected: uncompressed size exceeds safety cap",
             );
         }
-        let raw_path = entry.path_bytes();
-        let fallback = String::from_utf8_lossy(&raw_path).into_owned();
-        let inner_name = decode_archive_entry_name(&raw_path, &fallback);
         if !is_text_like(Path::new(&inner_name)) {
             continue;
         }

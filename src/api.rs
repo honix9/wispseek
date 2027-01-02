@@ -20,6 +20,14 @@ use crate::index::{SearchError, SearchFilter, SortOrder, Store};
 
 /// Maximum HTTP request body size accepted by the local control API (1 MiB).
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum HTTP request line length (8 KiB) to prevent memory exhaustion.
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+/// Maximum number of HTTP headers accepted per request.
+const MAX_HEADER_COUNT: usize = 64;
+/// Maximum aggregate HTTP header block size (32 KiB).
+const MAX_HEADERS_BYTES: usize = 32 * 1024;
+/// Maximum search query string length accepted by HTTP API.
+const MAX_QUERY_CHARS: usize = 2048;
 
 /// Default preview slice limit returned by `/api/file?id=` (2 MiB per M3-2).
 const DEFAULT_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
@@ -227,13 +235,40 @@ fn handle_connection(
     write_json(&mut stream, status, &payload)
 }
 
+fn read_bounded_line(reader: &mut BufReader<&TcpStream>, cap: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((cap + 1) as u64);
+    let n = limited
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| format!("read HTTP line failed: {e}"))?;
+    if n > cap {
+        return Err(format!("HTTP line exceeds {cap}-byte limit"));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+    let name = match h.rsplit_once(':') {
+        Some((n, p)) if p.parse::<u16>().is_ok() => n,
+        _ => h.as_str(),
+    };
+    matches!(name, "127.0.0.1" | "localhost")
+}
+
 fn read_request(stream: &TcpStream) -> Result<Option<HttpRequest>, String> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|e| format!("read request line failed: {e}"))?;
-    if n == 0 {
+    let request_line = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)?;
+    if request_line.is_empty() {
         return Ok(None);
     }
 
@@ -254,16 +289,28 @@ fn read_request(stream: &TcpStream) -> Result<Option<HttpRequest>, String> {
     let query = raw_query.map(parse_query_string).unwrap_or_default();
 
     let mut headers = HashMap::new();
+    let mut total_hdr_bytes = 0usize;
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header failed: {e}"))?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let line = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
+        }
+        total_hdr_bytes = total_hdr_bytes.saturating_add(line.len());
+        if total_hdr_bytes > MAX_HEADERS_BYTES {
+            return Err("HTTP headers exceed 32 KiB limit".to_string());
+        }
+        if headers.len() >= MAX_HEADER_COUNT {
+            return Err("too many HTTP headers".to_string());
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    // DNS-rebinding defense: if a Host header is supplied, it must be strictly loopback.
+    if let Some(host_val) = headers.get("host") {
+        if !is_loopback_host_header(host_val) {
+            return Err("rejected non-loopback Host header (DNS rebinding guard)".to_string());
         }
     }
 
@@ -332,6 +379,12 @@ fn route_request(req: &HttpRequest, store: &Arc<Mutex<Store>>, token: &str) -> (
             let q = req.query.get("q").map(String::as_str).unwrap_or("");
             if q.trim().is_empty() {
                 return (400, error_body("bad_query", "missing query parameter q"));
+            }
+            if q.chars().count() > MAX_QUERY_CHARS {
+                return (
+                    400,
+                    error_body("bad_query", "query exceeds 2048 character limit"),
+                );
             }
             let limit: usize = match req.query.get("limit") {
                 Some(raw) => match raw.parse::<usize>() {

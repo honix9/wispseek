@@ -3922,11 +3922,22 @@ impl Store {
         path_str: &str,
         max_bytes: usize,
     ) -> Result<String, AppError> {
-        let real_path = path_str
-            .split_once("!/")
-            .map(|(a, _)| a)
-            .unwrap_or(path_str);
-        if let Some(reason) = crate::secrets::sensitive_path_reason(Path::new(real_path)) {
+        if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
+            if let Some(reason) = crate::secrets::sensitive_path_reason(Path::new(archive_path))
+                .or_else(|| crate::secrets::sensitive_path_reason(Path::new(inner_name)))
+            {
+                return Err(AppError::new(
+                    ErrorKind::Io,
+                    format!("blocked by Secret Firewall ({reason})"),
+                ));
+            }
+            if crate::subproc::sanitize_archive_entry_path(inner_name).is_none() {
+                return Err(AppError::new(
+                    ErrorKind::Io,
+                    "blocked unsafe archive member path",
+                ));
+            }
+        } else if let Some(reason) = crate::secrets::sensitive_path_reason(Path::new(path_str)) {
             return Err(AppError::new(
                 ErrorKind::Io,
                 format!("blocked by Secret Firewall ({reason})"),
@@ -4046,6 +4057,37 @@ impl Store {
         };
 
         if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
+            if let Some(reason) = crate::secrets::sensitive_path_reason(Path::new(archive_path))
+                .or_else(|| crate::secrets::sensitive_path_reason(Path::new(inner_name)))
+            {
+                return Err(AppError::new(
+                    ErrorKind::Io,
+                    format!("blocked by Secret Firewall ({reason})"),
+                ));
+            }
+            if crate::subproc::sanitize_archive_entry_path(inner_name).is_none() {
+                return Err(AppError::new(
+                    ErrorKind::Io,
+                    "blocked unsafe archive member path",
+                ));
+            }
+        } else if let Some(reason) = crate::secrets::sensitive_path_reason(Path::new(&path_str)) {
+            return Err(AppError::new(
+                ErrorKind::Io,
+                format!("blocked by Secret Firewall ({reason})"),
+            ));
+        }
+        if crate::scanner::is_cloud_placeholder_path(Path::new(&path_str)) {
+            return Err(AppError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "{} cloud-only placeholder protected from automatic download",
+                    crate::scanner::CLOUD_PLACEHOLDER_ERR_PREFIX
+                ),
+            ));
+        }
+
+        if let Some((archive_path, inner_name)) = path_str.split_once("!/") {
             if let Some(exe) = self.worker_exe.as_deref() {
                 if let Ok(resp) = run_subprocess_extract(
                     exe,
@@ -4059,7 +4101,8 @@ impl Store {
                         .into_iter()
                         .find(|e| e.virtual_path.ends_with(&format!("!/{inner_name}")))
                     {
-                        return Ok(Some((path_str, found.text)));
+                        let (clean, _) = crate::secrets::redact_secrets(&found.text);
+                        return Ok(Some((path_str, clean)));
                     }
                 }
             }
@@ -4070,13 +4113,15 @@ impl Store {
         match route_extractor(p) {
             Some(ExtractorKind::Text) => {
                 let extracted = extract_text_file(p, max_bytes)?;
-                Ok(Some((path_str, extracted.text)))
+                let (clean, _) = crate::secrets::redact_secrets(&extracted.text);
+                Ok(Some((path_str, clean)))
             }
             Some(ExtractorKind::Office | ExtractorKind::Pdf | ExtractorKind::Image) => {
                 if let Some(exe) = self.worker_exe.as_deref() {
                     let resp = run_subprocess_extract(exe, p, max_bytes, self.subproc_timeout)?;
                     if resp.ok {
-                        return Ok(Some((path_str, resp.text)));
+                        let (clean, _) = crate::secrets::redact_secrets(&resp.text);
+                        return Ok(Some((path_str, clean)));
                     }
                 }
                 Ok(Some((path_str, String::new())))
